@@ -368,7 +368,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
                                    _alloc((mt_rt,), dtypes.int32, d=d_i), _alloc((2,), dtypes.int32, d=d_i)), sel.flatten())
       rb_g = int(prod(int(d0) for d0 in mp_g[1].uop.max_shard_shape))
       rb_u = int(prod(int(d0) for d0 in mp_u[1].uop.max_shard_shape))
-      moe_v3 = bool(getenv("GFX900_MOE_V3", 1))
+      moe_v3 = bool(getenv("GFX900_MOE_V3", 0))
       if moe_dual_pf:
         hf_m = h.float().reshape(T_pad, D).contiguous()
         k_mdu = K.gfx900_moe_q6_dual_swiglu(T_pad, c.num_experts_per_tok, num_experts, int(wg_t.shape[1]), int(wg_t.shape[2]), rb_g, rb_u, mt_rt)
@@ -417,7 +417,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     elif (T_pad >= 512 and tgt == (9, 0, 0) and getenv("GFX900_FAST_PREFILL", 1) and mp_d is not None and mp_d[0] == 14
           and wd_t.uop.axis is None and int(wd_t.shape[1]) % 128 == 0 and int(wd_t.shape[2]) % 256 == 0 and rt_outs is not None):
       rb_d = int(prod(int(d0) for d0 in mp_d[1].uop.max_shard_shape))
-      if getenv("GFX900_MOE_V3", 1):
+      if getenv("GFX900_MOE_V3", 0):
         k_md = K.gfx900_moe_q6_bn128_v3(T_pad, c.num_experts_per_tok, c.num_experts_per_tok, num_experts,
                                         int(wd_t.shape[1]), int(wd_t.shape[2]), rb_d, mt_rt)
         xm_in = (x_mid if x_mid.dtype == dtypes.half else x_mid.half()).reshape(T_pad * c.num_experts_per_tok, int(wd_t.shape[2])).contiguous().bitcast(dtypes.uint16)
