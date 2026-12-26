@@ -31,6 +31,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   layer_devs = [weights[f"blk.{i}.hc_attn_norm.weight"].device for i in range(c.n_blk)]
   out_dev = weights["output.weight"].device
   unique_devs = list(dict.fromkeys([dev, *layer_devs, out_dev]))
+  amd_pipe = not sharded and len(unique_devs) > 1 and all(isinstance(d, str) and d.startswith("AMD") for d in unique_devs)
   attn_i = next((i for i in range(c.n_blk) if not c.ssm_layers[i]), None)
   # may exceed c.n_kv_heads when from_gguf repeats K/V weights for shard > n_kv_heads
   n_kv = int(weights[f"blk.{attn_i}.attn_k.weight"].shape[0]) // c.head_dim if attn_i is not None else c.n_kv_heads
@@ -41,7 +42,10 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   shared_expert_dim = int(weights["blk.0.ffn_gate_shexp.weight"].shape[0])
   use_idx, kp_i, K_pools = c.max_context > c.indexer_top_k, c.indexer_kpool, c.indexer_top_k // c.indexer_kpool
 
-  default_cs = (64, 256, 1024) if c.max_context >= 1024 else ((64, 256) if c.max_context >= 512 else None)
+  if tgt == (9, 0, 0):
+    default_cs: tuple[int, ...]|None = (64, 256, 512, 1024) if c.max_context >= 1024 else ((64, 256, 512) if c.max_context >= 512 else None)
+  else:
+    default_cs = (64, 256, 1024) if c.max_context >= 1024 else ((64, 256) if c.max_context >= 512 else None)
   cs_list, flen, max_phys = prefill_sizes(c.max_context, chunk_sizes if chunk_sizes is not None else default_cs)
   max_cs = max(cs_list, default=1)
   N_kg = round_up(c.max_context, kp_i)
@@ -362,6 +366,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     lg = _lin("output.weight", h_out)[:, 0].float()
     if isinstance(out_dev, tuple): lg = lg.to(out_dev[0])
     out_tok = sample(lg, _pipe_to(temperature, lg.device), c.vocab_size)
+    if T_pad > 1 and amd_pipe: return out_tok
     return out_tok.to("CPU") if out_tok.dtype != dtypes.int32 else _pipe_to(out_tok, tokens.device)
 
   def _write_ple(pt:GGUFPackedTable, li:int, tokens:list[int], sp:int, n_toks:int, chunk_size:int):
@@ -370,4 +375,5 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   ple_writes: list[Callable] = [functools.partial(_write_ple, pt, li) for li, pt in enumerate(ple_tables.values())]
   rec_state_tensors: list[Tensor] = [*conv_states.values(), *rec_states.values(), *ple_states.values()]
   return LLMRunner({cs: TinyJit(_step) for cs in (1, *cs_list)}, weights, c.max_context, recurrent=True, caches=caches,
-                   ple_writes=ple_writes, recurrent_states=rec_state_tensors)
+                   ple_writes=ple_writes, recurrent_states=rec_state_tensors,
+                   pipe_stages=len(unique_devs) if amd_pipe else 1, pipe_out_dev=out_dev if amd_pipe else None)

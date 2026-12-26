@@ -4,10 +4,12 @@ import array, itertools, math, random
 from typing import Callable
 import numpy as np
 from tinygrad import Device, Tensor, UOp, dtypes
-from tinygrad.device import Buffer
-from tinygrad.engine.jit import _TinyJit
-from tinygrad.helpers import getenv
+from tinygrad.device import Buffer, BufferSpec
+from tinygrad.engine.jit import TinyJit, _TinyJit
+from tinygrad.helpers import ContextVar, getenv
 from tinygrad.nn.state import get_state_dict
+
+PIPE_OVERLAP = ContextVar("PIPE_OVERLAP", 1)
 
 def sample_logits(logits:np.ndarray, temperature:float=0.0, top_k:int=0, top_p:float=1.0, min_p:float=0.0,
                   rng:np.random.Generator|None=None) -> int:
@@ -102,7 +104,8 @@ def _restore_states(states:list[Tensor], snap:list[list[memoryview]]) -> None:
 class LLMRunner:
   def __init__(self, jits:dict[int, _TinyJit], weights:dict[str, Tensor], max_context:int, sw:int=0, ring:int=0, recurrent:bool=False,
                caches:list[Tensor]|None=None, ple_writes:list[Callable]|None=None, spec_jit:_TinyJit|None=None, n_draft:int=0, vocab_size:int=0,
-               recurrent_states:list[Tensor]|None=None, max_checkpoints:int|None=None):
+               recurrent_states:list[Tensor]|None=None, max_checkpoints:int|None=None,
+               pipe_stages:int=1, pipe_out_dev:str|None=None):
     assert 1 in jits, "jits must include decode bucket 1"
     self.jits, self.weights, self.max_context = jits, weights, max_context
     self.sw, self.ring, self.recurrent = sw, ring, recurrent
@@ -112,6 +115,10 @@ class LLMRunner:
     self._max_checkpoints = getenv("MAX_CHECKPOINTS", 4) if max_checkpoints is None else max_checkpoints
     self._checkpoints: list[tuple[list[int], list[list[memoryview]]]] = []
     self._tok1_buf: Tensor|None = None
+    self._pipe_stages = pipe_stages
+    self._pipe_out_dev = pipe_out_dev
+    self._pipe_jits: dict[int, list[_TinyJit]] = {}
+    self._pipe_inp_bufs: dict[int, list[Buffer]] = {}
     self.ple_writes, self.spec_jit, self.n_draft, self.vocab_size = ple_writes or [], spec_jit, n_draft, vocab_size
     self._buckets = sorted(cs for cs in jits if cs > 1)
     self._cached_tokens: list[int] = []
@@ -152,13 +159,43 @@ class LLMRunner:
   def __call__(self, tokens:Tensor, start_pos:tuple[int|UOp, ...], temperature:Tensor) -> Tensor:
     return self.jits[tokens.max_shape[1]](tokens.contiguous(), temperature, *start_pos)
 
+  def _pipe_overlap_cs(self, chunk_size:int) -> int|None:
+    if not PIPE_OVERLAP.value or self._pipe_stages < 2 or not self._caches: return None
+    for cs in (512, 256):
+      if cs <= chunk_size and cs in self._buckets and self.jits[cs].fxn is not None: return cs
+    return None
+
+  def _get_pipe_jits(self, cs:int) -> list[_TinyJit]:
+    if cs not in self._pipe_jits:
+      n_slots = min(self._pipe_stages, 3)
+      fxn = self.jits[cs].fxn
+      assert fxn is not None
+      self._pipe_jits[cs] = [self.jits[cs], *(TinyJit(fxn) for _ in range(n_slots - 1))]
+    return self._pipe_jits[cs]
+
+  def _get_pipe_inp_bufs(self, cs:int, count:int) -> list[Buffer]:
+    bufs = self._pipe_inp_bufs.setdefault(cs, [])
+    while len(bufs) < count:
+      bufs.append(Buffer(Device.DEFAULT, cs * 4, options=BufferSpec(host=True, uncached=True, cpu_access=True)).allocate())
+    return bufs
+
   def warmup(self, prefill:int=1):
+    max_cs = self._buckets[-1] if self._buckets else 1
+    pipe_cs = self._pipe_overlap_cs(max_cs)
     for cs in (1, *self._buckets):
+      if pipe_cs is not None and cs > pipe_cs and prefill >= 2 * pipe_cs: continue
       for i in range(2):
         next(self.generate([i] * min(cs, self.max_context - 1), chunk_size=cs, checkpoint=False))
         self._cached_tokens.clear()
         self._checkpoints.clear()
       if prefill != 1 and cs >= prefill: break
+    if pipe_cs is not None and (prefill == 1 or prefill >= 2 * pipe_cs):
+      n_tok = min(min(self._pipe_stages, 3) * pipe_cs, self.max_context - 1)
+      if n_tok >= 2 * pipe_cs:
+        for i in range(3):
+          next(self.generate([i] * n_tok, chunk_size=pipe_cs, checkpoint=False))
+          self._cached_tokens.clear()
+          self._checkpoints.clear()
 
   def get_start_pos(self, tokens:list[int]) -> int:
     if self.recurrent: return self._find_recurrent_match(tokens)[0]
@@ -183,7 +220,11 @@ class LLMRunner:
       start_pos = self.get_start_pos(tokens)
       self._cached_tokens = self._cached_tokens[:start_pos]
     if start_pos == 0: self._ring_hwm = 0
-    out, prompt_len, saved_prefill_cp = None, len(tokens), False
+    out, prompt_len, saved_prefill_cp, ple_written_to, pipe_in_flight = None, len(tokens), False, start_pos, False
+    temp_pf = Tensor([temperature], device=self._pipe_out_dev).realize() if (
+      self._pipe_out_dev is not None and (prompt_len - start_pos > 1 or not self._caches)) else temp
+    pipe_cs = self._pipe_overlap_cs(chunk_size)
+    default_dev = Device.canonicalize(Device.DEFAULT)
     try:
       while len(tokens) < self.max_context:
         if cancelled is not None and cancelled(): return
@@ -193,34 +234,66 @@ class LLMRunner:
           *outs, n = map(int, res.flatten().data())
           start_pos, out, step = start_pos + n + 1, None, outs[:n+1]
         else:
-          n_toks = min(chunk_size, len(tokens) - start_pos)
-          # without given caches the first call sizes them, so a single prompt token must use the prefill jit too
-          prefill = n_toks > 1 or (start_pos < prompt_len and chunk_size > 1 and not self._caches)
-          cs = next((c for c in self._buckets if c >= n_toks), max_cs) if prefill else 1
-          for write in self.ple_writes: write(tokens, start_pos, n_toks, max_cs)
-          if out is None or out.dtype != dtypes.int32 or start_pos < prompt_len:
-            if out is not None and out.dtype != dtypes.int32 and cs == 1 and n_toks == 1 and Device.DEFAULT != "NULL":
-              if self._tok1_buf is None:
-                if Device.DEFAULT == "AMD":
-                  from tinygrad.device import BufferSpec
-                  b = Buffer(Device.DEFAULT, 4, options=BufferSpec(host=True, uncached=True, cpu_access=True)).allocate()
-                  b._host_mv().cast("i")[0] = tokens[start_pos]
-                  self._tok1_buf = Tensor(UOp.from_buffer(b, dtypes.int32).reshape(1, 1))
-                else:
-                  self._tok1_buf = Tensor([[tokens[start_pos]]], dtype="int32").realize()
-              elif (hmv := self._tok1_buf.uop.buffer._host_mv()) is not None:
-                hmv.cast("i")[0] = tokens[start_pos]
-              else: self._tok1_buf.uop.buffer.copy_from(Buffer("NPY", 4, opaque=memoryview(array.array("i", [tokens[start_pos]])).cast("B")))
-              inp = self._tok1_buf
-            else:
-              inp = Tensor([tokens[start_pos:start_pos+n_toks] + [0] * (cs - n_toks)], dtype="int32")
-              if cs > 1: inp = inp[:, :v_toks[cs].bind(n_toks)]
-          else: inp = out
-          self._ring_hwm = max(self._ring_hwm, start_pos + n_toks)
-          if self.recurrent: self._cached_tokens = []
-          out = self(inp, (v_start_pos.bind(start_pos),), temp).realize()
-          start_pos += n_toks
-          if self.recurrent: self._cached_tokens = tokens[:start_pos]
+          if pipe_cs is not None and start_pos < prompt_len and prompt_len - start_pos >= 2 * pipe_cs:
+            n_full = (prompt_len - start_pos) // pipe_cs
+            if prompt_len > ple_written_to:
+              for write in self.ple_writes: write(tokens, start_pos, prompt_len - start_pos, max_cs)
+              ple_written_to = prompt_len
+            slots = self._get_pipe_jits(pipe_cs)
+            n_slots = len(slots)
+            inp_pool = self._get_pipe_inp_bufs(pipe_cs, 2 * n_slots) if Device.DEFAULT == "AMD" else None
+            prev_replayed = [False] * n_slots
+            pipe_in_flight = True
+            for k in range(n_full):
+              if cancelled is not None and cancelled(): return
+              s = k % n_slots
+              slot_jit = slots[s]
+              if inp_pool is not None:
+                if k >= len(inp_pool) and not prev_replayed[s]: Device[Device.DEFAULT].synchronize()
+                b = inp_pool[k % len(inp_pool)]
+                hmv = b._host_mv()
+                assert hmv is not None
+                hmv[:] = memoryview(array.array("i", tokens[start_pos:start_pos + pipe_cs])).cast("B")
+                inp = Tensor(UOp.from_buffer(b, dtypes.int32).reshape(1, pipe_cs))[:, :v_toks[pipe_cs].bind(pipe_cs)]
+              else:
+                inp = Tensor([tokens[start_pos:start_pos + pipe_cs]], dtype="int32")[:, :v_toks[pipe_cs].bind(pipe_cs)].contiguous()
+              self._ring_hwm = max(self._ring_hwm, start_pos + pipe_cs)
+              if self.recurrent: self._cached_tokens = []
+              will_replay = slot_jit.cnt >= 2
+              out = slot_jit(inp, temp_pf, v_start_pos.bind(start_pos)).realize()
+              prev_replayed[s] = will_replay
+              start_pos += pipe_cs
+              if self.recurrent: self._cached_tokens = tokens[:start_pos]
+          else:
+            n_toks = min(chunk_size, len(tokens) - start_pos)
+            # without given caches the first call sizes them, so a single prompt token must use the prefill jit too
+            prefill = n_toks > 1 or (start_pos < prompt_len and chunk_size > 1 and not self._caches)
+            cs = next((c for c in self._buckets if c >= n_toks), max_cs) if prefill else 1
+            if start_pos + n_toks > ple_written_to:
+              for write in self.ple_writes: write(tokens, start_pos, n_toks, max_cs)
+            out_off_dev = out is not None and out.device != default_dev
+            if out is None or out.dtype != dtypes.int32 or start_pos < prompt_len or out_off_dev:
+              if out is not None and (out.dtype != dtypes.int32 or out_off_dev) and cs == 1 and n_toks == 1 and Device.DEFAULT != "NULL":
+                if self._tok1_buf is None:
+                  if Device.DEFAULT == "AMD":
+                    b = Buffer(Device.DEFAULT, 4, options=BufferSpec(host=True, uncached=True, cpu_access=True)).allocate()
+                    b._host_mv().cast("i")[0] = tokens[start_pos]
+                    self._tok1_buf = Tensor(UOp.from_buffer(b, dtypes.int32).reshape(1, 1))
+                  else:
+                    self._tok1_buf = Tensor([[tokens[start_pos]]], dtype="int32").realize()
+                elif (hmv := self._tok1_buf.uop.buffer._host_mv()) is not None:
+                  hmv.cast("i")[0] = tokens[start_pos]
+                else: self._tok1_buf.uop.buffer.copy_from(Buffer("NPY", 4, opaque=memoryview(array.array("i", [tokens[start_pos]])).cast("B")))
+                inp = self._tok1_buf
+              else:
+                inp = Tensor([tokens[start_pos:start_pos+n_toks] + [0] * (cs - n_toks)], dtype="int32")
+                if cs > 1: inp = inp[:, :v_toks[cs].bind(n_toks)]
+            else: inp = out
+            self._ring_hwm = max(self._ring_hwm, start_pos + n_toks)
+            if self.recurrent: self._cached_tokens = []
+            out = self(inp, (v_start_pos.bind(start_pos),), temp_pf if cs > 1 else temp).realize()
+            start_pos += n_toks
+            if self.recurrent: self._cached_tokens = tokens[:start_pos]
           if start_pos < len(tokens): continue
           if checkpoint and self.recurrent and not saved_prefill_cp:
             self._save_checkpoint(tokens[:prompt_len])
@@ -229,10 +302,12 @@ class LLMRunner:
             step = [int(out.item())]
           else:
             step = [sample_logits(out.numpy(), temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p)]
+          pipe_in_flight = False
         for tok in step:
           tokens.append(tok)
           self._cached_tokens = tokens[:-1]
           yield tok
     finally:
+      if pipe_in_flight and Device.DEFAULT == "AMD": Device[self._pipe_out_dev or Device.DEFAULT].synchronize()
       if checkpoint and self.recurrent and self._cached_tokens and sys.meta_path is not None:
         self._save_checkpoint(self._cached_tokens)

@@ -797,6 +797,95 @@ class TestSlopKernelsUIR(unittest.TestCase):
         with self.assertRaises(RuntimeError): Transformer.from_gguf("fake.gguf")
       with self.assertRaises(RuntimeError): load_model("muse-glimmer", {}, {"token_embd.weight": w["w"]})
 
+  def test_pipe_overlap_runner(self):
+    from tinygrad import TinyJit, dtypes
+    from tinygrad.llm.runner import LLMRunner
+    dev = Device.canonicalize(Device.DEFAULT)
+
+    def make_runner(topk_mode:bool=False, pipe_stages:int=3):
+      state = Tensor.zeros(1, 1, 4, dtype=dtypes.float32, device=dev).realize()
+      ple_log: list[tuple[int, int]] = []
+      def _step(tokens:Tensor, temperature:Tensor, start_pos:int|UOp) -> Tensor:
+        T, T_pad = tokens.shape[1], int(tokens.max_shape[1])
+        t_in = tokens.pad_to((1, T_pad)) if isinstance(T, UOp) else tokens
+        # mask out padded positions beyond T
+        valid = (Tensor.arange(T_pad) < T).reshape(1, T_pad)
+        pos = ((Tensor.arange(T_pad) + Tensor(start_pos, device=dev)) % 17 + 1).reshape(1, T_pad)
+        tok_sum = valid.where(t_in * pos, 0).float().sum()
+        prev = Tensor(start_pos, device=dev).eq(0).where(Tensor.zeros(1, 1, 4, dtype=dtypes.float32, device=dev), state)
+        nxt = prev + (tok_sum + temperature.sum()).reshape(1, 1, 1).expand(1, 1, 4)
+        upd = Tensor(nxt.contiguous().uop.after(state.uop.store(nxt.uop)))
+        if topk_mode:
+          # encode deterministic argmax token index in (2, 512) uint32 format (vals f32, idxs i32)
+          tok_id = (upd.sum().cast(dtypes.int32) % 1000).abs().reshape(1)
+          vals = Tensor.full((1, 512), -1e38, dtype=dtypes.float32, device=dev)
+          vals = (Tensor.arange(512).reshape(1, 512) == 0).where(Tensor([10.0], device=dev), vals).bitcast(dtypes.uint32)
+          idxs = (Tensor.arange(512).reshape(1, 512) == 0).where(tok_id, 0).bitcast(dtypes.uint32)
+          return vals.cat(idxs, dim=0).contiguous()
+        return (upd.sum().cast(dtypes.int32) % 1000).abs().reshape(1, 1).contiguous()
+      def ple_write(toks:list[int], sp:int, n:int, max_cs:int): ple_log.append((sp, n))
+      buckets = (1, 64, 256, 512, 1024)
+      m = LLMRunner({cs: TinyJit(_step) for cs in buckets}, {"w": Tensor.zeros(4, 4, device=dev).realize()}, max_context=5000,
+                    recurrent=True, caches=[state], ple_writes=[ple_write], recurrent_states=[state],
+                    pipe_stages=pipe_stages, pipe_out_dev=dev)
+      return m, state, ple_log
+
+    # 1. Warmup with PIPE_OVERLAP=1 warms 3 slots of cs=512 and skips cs=1024 for prefill=2048
+    with Context(PIPE_OVERLAP=1):
+      m1, st1, log1 = make_runner()
+      m1.warmup(2048)
+      self.assertEqual(m1.jits[1].cnt, 2)
+      self.assertEqual(m1.jits[512].cnt, 5)
+      self.assertEqual(m1.jits[1024].cnt, 0)
+      self.assertIn(512, m1._pipe_jits)
+      self.assertEqual(len(m1._pipe_jits[512]), 3)
+      self.assertIs(m1._pipe_jits[512][0], m1.jits[512])
+      self.assertEqual([sj.cnt for sj in m1._pipe_jits[512]], [5, 3, 3])
+      for sj in m1._pipe_jits[512]:
+        self.assertIsNotNone(sj._linked)
+
+    # 2. Exact match between PIPE_OVERLAP=1 and PIPE_OVERLAP=0 across PP2048, PP4096, and PP2100 (tail) + 4 decode steps
+    for plen in (2048, 2100, 4096):
+      for topk_mode in (False, True):
+        prompt = [(i * 7 + 3) % 97 for i in range(plen)]
+        with Context(PIPE_OVERLAP=0):
+          m0, st0, log0 = make_runner(topk_mode=topk_mode)
+          g0 = m0.generate(list(prompt), checkpoint=True)
+          out0 = [next(g0) for _ in range(5)]
+          g0.close()
+        with Context(PIPE_OVERLAP=1):
+          m1, st1, log1 = make_runner(topk_mode=topk_mode)
+          g1 = m1.generate(list(prompt), checkpoint=True)
+          out1 = [next(g1) for _ in range(5)]
+          g1.close()
+        self.assertEqual(out0, out1, f"mismatch for plen={plen} topk={topk_mode}")
+        if Device.DEFAULT != "NULL":
+          self.assertEqual(st0.tolist(), st1.tolist(), f"state mismatch for plen={plen} topk={topk_mode}")
+        # Verify PLE pre-write happened once for full prompt [0:plen], then 1 per decode step (4 decode steps after first yield)
+        self.assertEqual(log1[0], (0, plen))
+        self.assertEqual(log1[1:], [(plen + d, 1) for d in range(4)])
+        # Verify prefill checkpoint saved and prefix-resume matches
+        self.assertTrue(any(len(cp[0]) == plen for cp in m1._checkpoints))
+        with Context(PIPE_OVERLAP=1):
+          log1.clear()
+          g_res = m1.generate(list(prompt) + [out1[0], 42], checkpoint=False)
+          tok_res = next(g_res)
+          g_res.close()
+          # Resumed from checkpoint at plen (or plen+1), not from 0
+          self.assertGreaterEqual(log1[0][0], plen)
+          self.assertIsInstance(tok_res, int)
+
+    # 3. Cancellation mid-overlapped-prefill stops cleanly
+    with Context(PIPE_OVERLAP=1):
+      m_c, _, _ = make_runner()
+      calls = [0]
+      def cancel_after_2():
+        calls[0] += 1
+        return calls[0] > 3  # outer check + chunk 0 + chunk 1 -> cancel before chunk 2
+      g_c = m_c.generate([1] * 2048, cancelled=cancel_after_2, checkpoint=True)
+      self.assertEqual(list(g_c), [])
+      self.assertEqual(len(m_c._cached_tokens), 1024)
+
   def _fake_gguf_builders(self, rng:np.random.Generator):
     entries, w_ref = {}, {}
     def add_q(name:str, outf:int, inf:int):
