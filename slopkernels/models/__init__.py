@@ -17,6 +17,12 @@ def check_supported(arch:str, device:str|tuple[str, ...]|None) -> None:
     raise RuntimeError(f"slopkernels.models ({arch}) requires AMD RDNA3/4 with SLOP enabled (got device={device!r}, target={tgt!r})")
 
 def load_model(arch:str, kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_sizes:tuple[int, ...]|None=None,
-               ple_entry:tuple[Tensor, tuple[int, ...], int]|None=None) -> LLMRunner:
+               ple_entry:tuple[Tensor, tuple[int, ...], int]|None=None,
+               loras:dict[str, tuple[Tensor, Tensor, Tensor]]|None=None) -> LLMRunner:
   check_supported(arch, weights["token_embd.weight"].device)
-  return MODELS[arch](kv, weights, max_context=max_context, chunk_sizes=chunk_sizes, **({"ple_entry": ple_entry} if ple_entry is not None else {}))
+  extra: dict = {}
+  if ple_entry is not None: extra["ple_entry"] = ple_entry
+  if loras:
+    if arch != "qwen4exp": raise NotImplementedError(f"slopkernels.models ({arch}) does not support LoRA adapters yet")
+    extra["loras"] = loras
+  return MODELS[arch](kv, weights, max_context=max_context, chunk_sizes=chunk_sizes, **extra)

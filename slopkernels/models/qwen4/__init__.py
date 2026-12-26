@@ -6,6 +6,7 @@ from tinygrad.dtype import DType
 from tinygrad.helpers import getenv, prod, round_up, unwrap
 from tinygrad.llm import ops
 from tinygrad.llm.gguf import GGUFPackedTable, find_packed
+from tinygrad.llm.lora import apply_embd_lora, apply_lora
 from tinygrad.llm.runner import LLMRunner
 from tinygrad.uop.ops import Ops
 from slopkernels.models import kernels as K
@@ -22,7 +23,9 @@ def _pipe_to(x:Tensor, dst:str|tuple[str, ...]) -> Tensor:
   return x.to(dst)
 
 def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_sizes:tuple[int, ...]|None=None,
-          ple_entry:tuple[Tensor, tuple[int, ...], int]|None=None) -> LLMRunner:
+          ple_entry:tuple[Tensor, tuple[int, ...], int]|None=None,
+          loras:dict[str, tuple[Tensor, Tensor, Tensor]]|None=None) -> LLMRunner:
+  loras = loras or {}
   c, dev = Qwen4Config.from_kv(kv, weights, max_context), weights["token_embd.weight"].device
   tgt = unwrap(ops.amd_target(dev))
   arch = tgt[0]
@@ -59,17 +62,18 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       weights[k] = Tensor(w.uop.src[0]).contiguous()
   _lin_base = make_lin(weights, packed)
   def _lin(key:str, x:Tensor, valid_tokens:int|UOp|None=None) -> Tensor:
+    out: Tensor|None = None
     if tgt == (9, 0, 0) and int(x.max_shape[1]) == 1 and x.ndim == 3 and int(x.max_shape[0]) == 1 and getenv("GFX900_FAST_DEC", 1):
       if (p := packed.get(key)) is not None and p[0] == 8 and p[4] is None and p[2] in (2048, 4096, 8192) and p[3] >= 256:
         rb = int(prod(int(d0) for d0 in p[1].uop.max_shard_shape))
         xf = x if x.dtype == dtypes.float32 else x.float()
-        return ops.run_uop(K.gfx900_q8_lds_gemv(p[3], p[2], rb), (_alloc((1, 1, p[3]), d=p[1].device),), p[1], xf)[0]
-      if key not in packed and (w := weights.get(key)) is not None and w.ndim == 2 and w.uop.axis is None and w.dtype in (dtypes.float32, dtypes.bfloat16):
+        out = ops.run_uop(K.gfx900_q8_lds_gemv(p[3], p[2], rb), (_alloc((1, 1, p[3]), d=p[1].device),), p[1], xf)[0]
+      elif key not in packed and (w := weights.get(key)) is not None and w.ndim == 2 and w.uop.axis is None and w.dtype in (dtypes.float32, dtypes.bfloat16):
         out_f, in_f = int(w.shape[0]), int(w.shape[1])
         if in_f % 512 == 0 and out_f % 2 == 0:
           xf = x if x.dtype == dtypes.float32 else x.float()
-          return ops.run_uop(K.gfx900_dense_gemv(out_f, in_f, w.dtype), (_alloc((1, 1, out_f), w.dtype, d=w.device),), w, xf)[0]
-    if (tgt == (9, 0, 0) and getenv("GFX900_FAST_PREFILL", 1) and x.ndim == 3 and int(x.shape[0]) == 1 and int(x.shape[1]) >= 64
+          out = ops.run_uop(K.gfx900_dense_gemv(out_f, in_f, w.dtype), (_alloc((1, 1, out_f), w.dtype, d=w.device),), w, xf)[0]
+    if (out is None and tgt == (9, 0, 0) and getenv("GFX900_FAST_PREFILL", 1) and x.ndim == 3 and int(x.shape[0]) == 1 and int(x.shape[1]) >= 64
         and int(x.shape[1]) % 64 == 0 and key not in packed and (w := weights.get(key)) is not None and w.ndim == 2
         and w.uop.axis is None and w.dtype in (dtypes.float32, dtypes.bfloat16, dtypes.half)
         and x.dtype in (dtypes.float32, dtypes.bfloat16, dtypes.half)):
@@ -79,9 +83,11 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         w_arg = w.bitcast(dtypes.uint16) if w.dtype in (dtypes.bfloat16, dtypes.half) else w
         x_arg = x.bitcast(dtypes.uint16) if x.dtype in (dtypes.bfloat16, dtypes.half) else x
         out_dt = dtypes.float32 if w.dtype == dtypes.float32 else w.dtype
-        return ops.run_uop(K.gfx900_gemm_dense(M_p, out_f, in_f, w.dtype, x.dtype, out_dt),
-                           (_alloc((1, M_p, out_f), out_dt, d=w.device),), w_arg, x_arg, vt)[0]
-    return _lin_base(key, x, valid_tokens)
+        out = ops.run_uop(K.gfx900_gemm_dense(M_p, out_f, in_f, w.dtype, x.dtype, out_dt),
+                          (_alloc((1, M_p, out_f), out_dt, d=w.device),), w_arg, x_arg, vt)[0]
+    if out is None: out = _lin_base(key, x, valid_tokens)
+    if (lr := loras.get(key)) is not None: out = apply_lora(x, out, lr)
+    return out
   luts_by_dev = {(qt, d): Tensor(ops._iq_lut(qt, d)) for qt in sorted({p[0] for p in packed.values()}) for d in unique_devs}
   q8_up = {k: p for k, p in packed.items()
            if k.endswith(("hc_attn_up.weight", "hc_ffn_up.weight", "output_hc_up.weight")) and p[0] == 8 and p[4] is None}
@@ -141,6 +147,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     return (x.unsqueeze(-2) @ w[sel.clamp(0, int(w.shape[0]) - 1)].transpose(-1, -2)).contiguous().squeeze(-2)
 
   def _dual_dec(k0:str, k1:str, h:Tensor, out_loc:int, do_swiglu:bool) -> tuple[Tensor, ...]|None:
+    if do_swiglu and (k0 in loras or k1 in loras): return None
     if (p0 := packed.get(k0)) is None or (p1 := packed.get(k1)) is None or h.dtype != dtypes.float32: return None
     if p0[4] != p1[4] or p0[2] != D or p1[2] != D: return None
     d = p0[1].device
@@ -149,15 +156,22 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     outs = (_alloc((1, 1, out_loc), ax=ax, d=d),) if do_swiglu else (_alloc((1, 1, out_loc), ax=ax, d=d), _alloc((1, 1, out_loc), ax=ax, d=d))
     if tgt == (9, 0, 0) and p0[0] == p1[0] and p0[0] in (8, 14) and D == 2048 and getenv("GFX900_DUAL_GEMV", 1):
       kd = K.gfx900_dual_quant_gemv(out_loc, D, p0[0], rb0, p1[0], rb1, do_swiglu=do_swiglu)
-      return ops.run_uop(kd, outs, p0[1], p1[1], h)
-    kd = K.dual_quant_gemv(out_loc, D, p0[0], rb0, p1[0], rb1, do_swiglu=do_swiglu, stream_w=True)
-    return ops.run_uop(kd, outs, p0[1], p1[1], h, luts_by_dev[(p0[0], d)], luts_by_dev[(p1[0], d)])
+      res = ops.run_uop(kd, outs, p0[1], p1[1], h)
+    else:
+      kd = K.dual_quant_gemv(out_loc, D, p0[0], rb0, p1[0], rb1, do_swiglu=do_swiglu, stream_w=True)
+      res = ops.run_uop(kd, outs, p0[1], p1[1], h, luts_by_dev[(p0[0], d)], luts_by_dev[(p1[0], d)])
+    if not do_swiglu:
+      out0, out1 = res
+      if (lr0 := loras.get(k0)) is not None: out0 = apply_lora(h, out0, lr0)
+      if (lr1 := loras.get(k1)) is not None: out1 = apply_lora(h, out1, lr1)
+      return (out0, out1)
+    return res
 
   def _hc_mix(xn:Tensor, di_k:str, up_k:str, T:int|UOp, T_pad:int, h_dt:DType) -> tuple[Tensor, Tensor]:
     d = xn.device
     # Split (R+C)x(C*D) down_inject in prefill (T_pad >= 16) via zero-copy slices so the R rows hit WMMA GEMM.
     # On gfx900 with GFX900_FAST_PREFILL, gfx900_gemm_f16 natively supports local_out >= 16 (N=260 in 1 GEMM, avoiding N=4 GEMV+cast).
-    if (T_pad >= 16 and T_pad % 16 == 0 and (pd := packed.get(di_k)) is not None and pd[4] is None
+    if (T_pad >= 16 and T_pad % 16 == 0 and di_k not in loras and (pd := packed.get(di_k)) is not None and pd[4] is None
         and not (tgt == (9, 0, 0) and getenv("GFX900_FAST_PREFILL", 1) and getenv("GFX900_GEMM", 1)
                  and pd[0] in (8, 14) and pd[2] % (32 if pd[0] == 8 else 256) == 0)
         and pd[3] == R_hc + C_hc and R_hc % 16 == 0 and pd[3] % 16 != 0 and int(pd[1].numel()) % pd[3] == 0):
@@ -166,7 +180,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       inj_out = unwrap(ops.linear_quant(pd[1][R_hc * rb:].contiguous(), xn, pd[0], in_features=pd[2], out_features=C_hc, valid_tokens=T))
     else:
       down_in = inj_out = _lin(di_k, xn, T)
-      if T_pad == 1 and (pu := q8_up.get(up_k)) is not None and R_hc % 32 == 0:
+      if T_pad == 1 and up_k not in loras and (pu := q8_up.get(up_k)) is not None and R_hc % 32 == 0:
         rb = int(prod(int(d0) for d0 in pu[1].uop.max_shard_shape))
         if tgt == (9, 0, 0) and C_hc == 4 and R_hc == 256 and down_in.dtype == dtypes.float32 and xn.dtype == dtypes.float32 and getenv("GFX900_FAST_DEC", 1):
           k_up = QK.gfx900_hc_up_mix_q8(C_hc, D, R_hc, int(down_in.shape[-1]), rb, di_dt=down_in.dtype, xn_dt=xn.dtype)
@@ -192,6 +206,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       if pe[4] == 0 and sharded: x0 = x0.sum(0).reshape(1, T_pad, D)
     else:
       x0 = embed(weights["token_embd.weight"], t_in).float().contiguous()
+    if (lr := loras.get("token_embd.weight")) is not None: x0 = apply_embd_lora(t_in, x0, lr)
 
     k_init = QK.hc_res_norm(C_hc, D, T_pad, mode=2, eps=c.norm_eps, x_dt=x0.dtype, w_dt=w_a0_dev.dtype, xn_dt=h_dt)
     x, xn = ops.run_uop(k_init, (_alloc((1, T_pad, C_hc, D), d=dev), _alloc((1, T_pad, C_hc * D), h_dt, d=dev)), x0, w_a0_dev, T)
@@ -475,7 +490,10 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
 
   ple_writes: list[Callable] = [functools.partial(_write_ple, pt, li) for li, pt in enumerate(ple_tables.values())]
   rec_state_tensors: list[Tensor] = [*conv_states.values(), *rec_states.values(), *ple_states.values()]
-  return LLMRunner({cs: TinyJit(_step) for cs in (1, *cs_list)}, weights, c.max_context, recurrent=True, caches=caches,
+  runner_weights = dict(weights)
+  for k, (a, bt, sc) in loras.items():
+    runner_weights[f"__lora__.{k}.a"], runner_weights[f"__lora__.{k}.bt"], runner_weights[f"__lora__.{k}.s"] = a, bt, sc
+  return LLMRunner({cs: TinyJit(_step) for cs in (1, *cs_list)}, runner_weights, c.max_context, recurrent=True, caches=caches,
                    ple_writes=ple_writes, recurrent_states=rec_state_tensors,
                    pipe_stages=len(stages) if pipe_stage_fxns is not None else (len(unique_devs) if amd_pipe else 1),
                    pipe_out_dev=out_dev if amd_pipe else None, pipe_stage_fxns=pipe_stage_fxns)

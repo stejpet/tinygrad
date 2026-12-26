@@ -6,6 +6,7 @@ from tinygrad import Tensor, nn, UOp, TinyJit, getenv, function, dtypes, Device
 from tinygrad.llm import ops
 from tinygrad.llm.gguf import gguf_parse, gguf_shard, gguf_load_devices, GGUFPackedTable, _GGML_QUANT, find_packed
 from tinygrad.llm.hf import hf_load
+from tinygrad.llm.lora import LoraTensors, apply_embd_lora, apply_lora, load_loras
 from tinygrad.llm.ops import amd_custom_kernels_supported
 from tinygrad.llm.runner import LLMRunner
 from tinygrad.uop.ops import resolve, smax, ssimplify
@@ -44,6 +45,7 @@ class Linear(nn.Linear):
   scale:Tensor|None = None
   weight_scale_inv:Tensor|None = None
   weight_block_size:tuple[int, int] = (128, 128)
+  lora:LoraTensors|None = None
   def __init__(self, in_features:int, out_features:int, bias=True, groups:int=1):
     super().__init__(in_features, out_features, bias)
     self.in_features, self.out_features, self.groups = in_features, out_features, groups
@@ -54,7 +56,9 @@ class Linear(nn.Linear):
 
   def __call__(self, x:Tensor) -> Tensor:
     out = self._forward(x)
-    return out if self.scale is None else out * self.scale
+    if self.scale is not None: out = out * self.scale
+    if self.lora is not None: out = apply_lora(x, out, self.lora)
+    return out
 
   def _forward(self, x:Tensor) -> Tensor:
     if self.weight_scale_inv is not None:
@@ -1205,6 +1209,7 @@ class Transformer(LLMRunner):
         if i in config.kv_source_layers: last_kv_source = blk
       else: self.blk.append(GatedDeltaNetBlock(c, config.ssm) if config.ssm and config.ssm_layers[i] else block_cls(c))
     self.token_embd  = nn.Embedding(config.padded_vocab_size or config.vocab_size, config.dim)
+    self.token_embd_lora: LoraTensors|None = None
     if config.token_embd_norm: self.token_embd_norm = nn.RMSNorm(config.dim, config.norm_eps)
     self.output_norm: Callable[[Tensor], Tensor] = nn.RMSNorm(config.dim, config.norm_eps)
     if config.hc and config.hc.head: self.output_hc = HyperConnection(config, head=True)
@@ -1236,6 +1241,7 @@ class Transformer(LLMRunner):
 
   def forward(self, tokens:Tensor, temperature:Tensor, *start_pos:int|UOp, draft_probs:Tensor|None=None) -> Tensor:
     x = self.token_embd(t:=tokens.to(self.token_embd.weight.device)).float()  # (B, T, D)
+    if self.token_embd_lora is not None: x = apply_embd_lora(t, x, self.token_embd_lora)
     if hasattr(self, 'token_embd_norm'): x = self.token_embd_norm(x)
     if (hc:=self.config.hc) is not None: x = x.unsqueeze(2).expand(*x.shape[:2], hc.count, x.shape[-1]).contiguous()
     elif self.config.attn_res_block_size: x = x.unsqueeze(2)
@@ -1288,7 +1294,7 @@ class Transformer(LLMRunner):
   @staticmethod
   def from_gguf(gguf:Tensor|str|pathlib.Path|tuple[dict, dict], max_context:int|None=None, realize=bool(getenv("REALIZE", 0)),
                 shard:int=1, draft:Tensor|str|pathlib.Path|tuple[dict, dict]|None=None, n_draft:int=3,
-                pipeline:int|tuple[int, ...]=1) -> tuple[Transformer|LLMRunner, dict]:
+                pipeline:int|tuple[int, ...]=1, loras:list[tuple[pathlib.Path|str|Tensor, float]]|None=None) -> tuple[Transformer|LLMRunner, dict]:
     load_model: Callable|None = None
     if SLOP == 2:
       assert draft is None, "SLOP=2 is not supported with draft"
@@ -1361,8 +1367,17 @@ class Transformer(LLMRunner):
 
     # some models like Llama 3.2 don't have an output.weight, they just tie to the token_embd.weight
     if 'output.weight' not in state_dict: state_dict['output.weight'] = state_dict['token_embd.weight']
+    lora_map: dict[str, LoraTensors] = {}
+    if loras:
+      target_shapes = {k: tuple(int(s) for s in v.shape) for k, v in state_dict.items()}
+      if len(pipe_splits) > 1:
+        lora_dev_map = {k: v.device for k, v in state_dict.items() if isinstance(v.device, str)}
+        lora_map = load_loras(loras, device_map=lora_dev_map, target_shapes=target_shapes)
+      else:
+        eff_shard_map = {k: v for k, v in ((k, ep_axis if ep and '_exps.' in k else v) for k, v in shard_map.items()) if v is not None}
+        lora_map = load_loras(loras, devices=devices, shard_map=eff_shard_map, repeats=repeats, target_shapes=target_shapes)
     if load_model is not None:
-      m = load_model(arch, kv, state_dict, max_context=max_context, ple_entry=ple_entry)
+      m = load_model(arch, kv, state_dict, max_context=max_context, ple_entry=ple_entry, loras=lora_map or None)
       if realize: Tensor.realize(*(s.replace(s.contiguous()) for s in nn.state.get_parameters(m)))
       return m, kv
 
@@ -1519,6 +1534,16 @@ class Transformer(LLMRunner):
     scales = {k.removesuffix('.scale'): state_dict.pop(k) for k in list(state_dict) if k.endswith('.scale')}
     nn.state.load_state_dict(model, state_dict, verbose=False, consume=True, realize=False)  # NOTE: rope_freqs.weight (32,) is unused
     for k, v in scales.items(): get_child(model, k).scale = v
+    for k, v in lora_map.items():
+      if k == 'token_embd.weight': model.token_embd_lora = v
+      else:
+        mk = re.sub(r'(hc_attn|hc_ffn|output_hc|\.ple)_', r'\1.', k) if hc is not None else k
+        mk = mk.replace('.engram_', '.ple.')
+        if indexer is not None: mk = mk.replace('.indexer_compressor_', '.indexer.compressor_')
+        if arch.startswith('deepseek4'):
+          mk = mk.replace('compressor_', 'compressor.').replace('.indexer.attn_k.', '.indexer.compressor.kv.').replace('.indexer.k_norm.', '.indexer.compressor.norm.')
+        if arch in ('minimax-m3', 'qwen4exp'): mk = mk.replace('.indexer.q_proj', '.indexer.attn_q_b').replace('.indexer.k_proj', '.indexer.attn_k')
+        get_child(model, mk.removesuffix('.weight')).lora = v
     # NOTE: without this contiguous, it unpacks the weights from the model every time. we shouldn't need this, but for now it's faster
     if realize:
       for s in (params:=nn.state.get_parameters(model)): s.replace(s.contiguous())

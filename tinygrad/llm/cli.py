@@ -6,6 +6,7 @@ from tinygrad.engine.jit import jit_load, jit_save
 from tinygrad.uop.ops import UOp, Ops
 from tinygrad.helpers import DEBUG, Timing, GlobalCounters, Context, ContextVar, fetch, profile_marker, getenv, round_up, unwrap
 from tinygrad.llm.gguf import gguf_copy, gguf_parse, GGUFPackedTable
+from tinygrad.llm.lora import parse_lora_specs
 from tinygrad.llm.model import PLEConfig, Transformer
 from tinygrad.llm.runner import LLMRunner
 from tinygrad.llm.tokenizer import SimpleTokenizer
@@ -98,6 +99,8 @@ def main():
   parser.add_argument("--chat_template_kwargs", default=None, help="JSON object of extra kwargs passed to chat template.render()")
   parser.add_argument("--reasoning_effort", default=None, help="Default reasoning_effort passed to chat template (e.g. xhigh, high, low, off)")
   parser.add_argument("--kv_quant", choices=("f16", "q8_0"), default=None, help="KV cache quantization (f16 or q8_0; overrides KV_Q8)")
+  parser.add_argument("--lora", action="append", default=None, metavar="PATH[:SCALE]",
+                      help="LoRA adapter GGUF file or PEFT dir, optionally with :scale (repeatable or comma-separated)")
   args = parser.parse_args()
   chat_template_kwargs: dict[str, Any] = {}
   if args.chat_template_kwargs:
@@ -112,6 +115,7 @@ def main():
     os.environ["TOPK_SAMPLE"] = "1"
     if "TOPK_SAMPLE" in ContextVar._cache: ContextVar._cache["TOPK_SAMPLE"].value = 1
   if args.benchmark: args.max_context = max(args.max_context, round_up(sum(args.benchmark)+1, 1024))
+  loras = parse_lora_specs(args.lora)
 
   # load the model
   st = time.perf_counter()
@@ -141,7 +145,8 @@ def main():
     elif path.is_dir(): model, kv = Transformer.from_hf(path, args.max_context, shard=args.shard)
     else:
       draft = ggufs[1] if args.draft else None
-      model, kv = Transformer.from_gguf(ggufs[0], args.max_context, shard=args.shard, draft=draft, n_draft=args.draft_tokens, pipeline=args.pipeline)
+      model, kv = Transformer.from_gguf(ggufs[0], args.max_context, shard=args.shard, draft=draft, n_draft=args.draft_tokens,
+                                        pipeline=args.pipeline, loras=loras or None)
   model_name = args.alias or kv.get('general.name') or kv.get('general.basename') or kv.get('_name_or_path') or args.model
   file_sizes = [y.nbytes()*args.shard for y in UOp.sink(*[x.uop for x in nn.state.get_parameters(model)]).toposort() if y.op is Ops.BUFFER]
   print(f"loaded model \"{model_name}\" at {sum(file_sizes)*1e-9/(time.perf_counter()-st):.2f} GB/s with {sum(file_sizes):,} bytes "

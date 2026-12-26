@@ -8,6 +8,7 @@ TOPK_SAMPLE = ContextVar("TOPK_SAMPLE", 0)
 KV_Q8 = ContextVar("KV_Q8", 0)
 from tinygrad.llm import ops
 from tinygrad.llm.gguf import find_packed
+from tinygrad.llm.lora import apply_lora
 from slopkernels.models import kernels as K
 from slopkernels.specs.ops import finalize_logits, linear
 
@@ -33,14 +34,18 @@ def packed_weights(weights:dict[str, Tensor]) -> dict[str, tuple[int, Tensor, in
   return {k: (fp[0], fp[1], int(w.shape[1]), int(w.shape[0]), w.uop.axis)
           for k, w in weights.items() if w.ndim == 2 and (fp := find_packed(w, int(w.shape[-1]))) is not None}
 
-def make_lin(weights:dict[str, Tensor], packed:dict[str, tuple[int, Tensor, int, int, int|None]]|None=None) -> Callable[..., Tensor]:
+def make_lin(weights:dict[str, Tensor], packed:dict[str, tuple[int, Tensor, int, int, int|None]]|None=None,
+             loras:dict[str, tuple[Tensor, Tensor, Tensor]]|None=None) -> Callable[..., Tensor]:
   packed = packed_weights(weights) if packed is None else packed
+  loras = loras or {}
   def _lin(key:str, x:Tensor, valid_tokens:int|UOp|None=None) -> Tensor:
     if (p := packed.get(key)) is not None:
-      if (o := ops.linear_quant(p[1], x, p[0], in_features=p[2], out_features=p[3], shard_axis=p[4], valid_tokens=valid_tokens)) is not None:
-        return o
-    elif (o := ops.linear_dense(weights[key], x)) is not None: return o
-    return linear(x, weights[key])
+      o = ops.linear_quant(p[1], x, p[0], in_features=p[2], out_features=p[3], shard_axis=p[4], valid_tokens=valid_tokens)
+      out = o if o is not None else linear(x, weights[key])
+    elif (o := ops.linear_dense(weights[key], x)) is not None: out = o
+    else: out = linear(x, weights[key])
+    if (lr := loras.get(key)) is not None: out = apply_lora(x, out, lr)
+    return out
   return _lin
 
 def sample(lg:Tensor, temperature:Tensor, vocab_size:int, scale:float=1.0, softcap:float=0.0) -> Tensor:
