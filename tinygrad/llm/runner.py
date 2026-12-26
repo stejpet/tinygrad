@@ -1,6 +1,7 @@
 from __future__ import annotations
 import sys
 import array, itertools, math, random
+from dataclasses import dataclass
 from typing import Callable
 import numpy as np
 from tinygrad import Device, Tensor, UOp, dtypes
@@ -8,6 +9,7 @@ from tinygrad.device import Buffer, BufferSpec
 from tinygrad.engine.jit import TinyJit, _TinyJit
 from tinygrad.helpers import Context, ContextVar, getenv
 from tinygrad.nn.state import get_state_dict
+from tinygrad.llm.scheduler import Request as SchedulerRequest, StepResult
 
 PIPE_OVERLAP = ContextVar("PIPE_OVERLAP", 1)
 
@@ -164,10 +166,20 @@ class LLMRunner:
   def __init__(self, jits:dict[int, _TinyJit], weights:dict[str, Tensor], max_context:int, sw:int=0, ring:int=0, recurrent:bool=False,
                caches:list[Tensor]|None=None, ple_writes:list[Callable]|None=None, spec_jit:_TinyJit|None=None, n_draft:int=0, vocab_size:int=0,
                recurrent_states:list[Tensor]|None=None, max_checkpoints:int|None=None,
-               pipe_stages:int=1, pipe_out_dev:str|None=None, pipe_stage_fxns:list[Callable]|None=None, mtp:MTPBundle|None=None):
+               pipe_stages:int=1, pipe_out_dev:str|None=None, pipe_stage_fxns:list[Callable]|None=None, mtp:MTPBundle|None=None,
+               slot_runners:list[LLMRunner]|None=None, batch_decode_jits:dict[tuple[int, ...], _TinyJit]|None=None,
+               batch_decode_factory:Callable[[tuple[int, ...]], _TinyJit]|None=None, max_batch_decode:int=3):
     assert 1 in jits, "jits must include decode bucket 1"
     self.jits, self.weights, self.max_context = jits, weights, max_context
     self.sw, self.ring, self.recurrent = sw, ring, recurrent
+    self._slot_runners: list[LLMRunner]|None = list(slot_runners) if slot_runners is not None else None
+    self.n_slots: int = len(self._slot_runners) if self._slot_runners is not None else 1
+    self.batch_decode_jits: dict[tuple[int, ...], _TinyJit] = dict(batch_decode_jits or {})
+    self._batch_decode_factory = batch_decode_factory
+    self.max_batch_decode: int = max_batch_decode
+    self._batch_tok_bufs: dict[int, Tensor] = {}
+    self._temp_bufs: dict[int, Tensor] = {}
+    self._temp_pf_buf: Tensor|None = None
     self._cache_tensors = list(caches or [])
     self._caches = [t.uop for t in self._cache_tensors]
     self._recurrent_states = list(recurrent_states) if recurrent_states is not None else None
@@ -189,8 +201,23 @@ class LLMRunner:
     self.mtp_stats: dict[str, int] = {"steps": 0, "drafts": 0, "accepted": 0, "tokens": 0, "depth1": 0, "depth2": 0}
 
   @property
+  def slot_runners(self) -> list[LLMRunner]:
+    return self._slot_runners if self._slot_runners is not None else [self]
+
+  @property
   def caches(self) -> list[UOp]:
+    if self._slot_runners is not None:
+      return [t.uop for sr in self._slot_runners for t in sr._cache_tensors] + self._caches
     return self._caches + [t.uop for name, t in get_state_dict(self).items() if "cache_" in name or "_state" in name]
+
+  def get_batch_decode_jit(self, slot_ids:tuple[int, ...]) -> _TinyJit|None:
+    if len(slot_ids) < 2 or len(slot_ids) > self.max_batch_decode: return None
+    if (bj := self.batch_decode_jits.get(slot_ids)) is not None: return bj
+    if self._batch_decode_factory is not None:
+      bj = self._batch_decode_factory(slot_ids)
+      self.batch_decode_jits[slot_ids] = bj
+      return bj
+    return None
 
   def _get_recurrent_states(self) -> list[Tensor]:
     if self._recurrent_states is not None: return self._recurrent_states
@@ -208,14 +235,15 @@ class LLMRunner:
     self._checkpoints.append((list(tokens_snapshot), _snapshot_states(states)))
     while len(self._checkpoints) > self._max_checkpoints: self._checkpoints.pop(0)
 
-  def _find_recurrent_match(self, tokens:list[int]) -> tuple[int, list[list[memoryview]]|None]:
+  def _find_recurrent_match(self, tokens:list[int], max_len:int|None=None) -> tuple[int, list[list[memoryview]]|None]:
+    limit = len(tokens) - 1 if max_len is None else min(max_len, len(tokens))
     best_len, best_snap = 0, None
-    if self._cached_tokens and len(self._cached_tokens) < len(tokens) and tokens[:len(self._cached_tokens)] == self._cached_tokens:
+    if self._cached_tokens and len(self._cached_tokens) <= limit and tokens[:len(self._cached_tokens)] == self._cached_tokens:
       best_len = len(self._cached_tokens)
     hwm = max(self._ring_hwm, len(self._cached_tokens))
     for cp_toks, cp_snap in self._checkpoints:
       clen = len(cp_toks)
-      if best_len < clen < len(tokens) and tokens[:clen] == cp_toks:
+      if best_len < clen <= limit and tokens[:clen] == cp_toks:
         if not self.ring or hwm <= self.ring or hwm - clen <= self.ring - self.sw + 1:
           best_len, best_snap = clen, cp_snap
     return best_len, best_snap
@@ -272,7 +300,200 @@ class LLMRunner:
       buf_t.uop.buffer.copy_from(Buffer("NPY", 4 * k, opaque=memoryview(array.array("i", toks)).cast("B")))
     return buf_t
 
+  def _batch_tok_tensor(self, toks:list[int]) -> Tensor:
+    k = len(toks)
+    if Device.DEFAULT == "NULL": return Tensor([toks], dtype="int32")
+    if (buf_t := self._batch_tok_bufs.get(k)) is None:
+      if Device.DEFAULT.split(":")[0] == "AMD":
+        b = Buffer(Device.DEFAULT, 4 * k, options=BufferSpec(host=True, uncached=True, cpu_access=True)).allocate()
+        mv = b._host_mv().cast("i")
+        for idx, t in enumerate(toks): mv[idx] = t
+        buf_t = Tensor(UOp.from_buffer(b, dtypes.int32).reshape(1, k))
+      else:
+        buf_t = Tensor([toks], dtype="int32").realize()
+      self._batch_tok_bufs[k] = buf_t
+    elif (hmv := buf_t.uop.buffer._host_mv()) is not None:
+      imv = hmv.cast("i")
+      for idx, t in enumerate(toks): imv[idx] = t
+    else:
+      buf_t.uop.buffer.copy_from(Buffer("NPY", 4 * k, opaque=memoryview(array.array("i", toks)).cast("B")))
+    return buf_t
+
+  def _tok1_tensor(self, tok:int) -> Tensor:
+    if Device.DEFAULT == "NULL": return Tensor([[tok]], dtype="int32")
+    if self._tok1_buf is None:
+      if Device.DEFAULT.split(":")[0] == "AMD":
+        b = Buffer(Device.DEFAULT, 4, options=BufferSpec(host=True, uncached=True, cpu_access=True)).allocate()
+        b._host_mv().cast("i")[0] = tok
+        self._tok1_buf = Tensor(UOp.from_buffer(b, dtypes.int32).reshape(1, 1))
+      else:
+        self._tok1_buf = Tensor([[tok]], dtype="int32").realize()
+    elif (hmv := self._tok1_buf.uop.buffer._host_mv()) is not None:
+      hmv.cast("i")[0] = tok
+    else:
+      self._tok1_buf.uop.buffer.copy_from(Buffer("NPY", 4, opaque=memoryview(array.array("i", [tok])).cast("B")))
+    return self._tok1_buf
+
+  def _temp_tensor(self, idx:int, val:float) -> Tensor:
+    fval = float(val)
+    if Device.DEFAULT == "NULL": return Tensor([fval], dtype=dtypes.float32)
+    if (buf_t := self._temp_bufs.get(idx)) is None:
+      if Device.DEFAULT.split(":")[0] == "AMD":
+        b = Buffer(Device.DEFAULT, 4, options=BufferSpec(host=True, uncached=True, cpu_access=True)).allocate()
+        b._host_mv().cast("f")[0] = fval
+        buf_t = Tensor(UOp.from_buffer(b, dtypes.float32).reshape(1))
+      else:
+        buf_t = Tensor([fval], dtype=dtypes.float32).realize()
+      self._temp_bufs[idx] = buf_t
+    elif (hmv := buf_t.uop.buffer._host_mv()) is not None:
+      hmv.cast("f")[0] = fval
+    else:
+      buf_t.uop.buffer.copy_from(Buffer("NPY", 4, opaque=memoryview(array.array("f", [fval])).cast("B")))
+    return buf_t
+
+  def _temp_pf_tensor(self, val:float) -> Tensor:
+    if self._pipe_out_dev is None: return self._temp_tensor(0, val)
+    fval = float(val)
+    if Device.DEFAULT == "NULL": return Tensor([fval], dtype=dtypes.float32, device=self._pipe_out_dev).realize()
+    if self._temp_pf_buf is None:
+      if self._pipe_out_dev.split(":")[0] == "AMD":
+        b = Buffer(self._pipe_out_dev, 4, options=BufferSpec(host=True, uncached=True, cpu_access=True)).allocate()
+        b._host_mv().cast("f")[0] = fval
+        self._temp_pf_buf = Tensor(UOp.from_buffer(b, dtypes.float32).reshape(1))
+      else:
+        self._temp_pf_buf = Tensor([fval], dtype=dtypes.float32, device=self._pipe_out_dev).realize()
+    elif (hmv := self._temp_pf_buf.uop.buffer._host_mv()) is not None:
+      hmv.cast("f")[0] = fval
+    else:
+      self._temp_pf_buf.uop.buffer.copy_from(Buffer("NPY", 4, opaque=memoryview(array.array("f", [fval])).cast("B")))
+    return self._temp_pf_buf
+
+  def prefill_range(self, tokens:list[int], start_pos:int, end:int, temperature:float=0.0, chunk_size:int|None=None) -> Tensor:
+    assert 0 <= start_pos < end <= len(tokens), f"invalid prefill_range [{start_pos}, {end}) for len={len(tokens)}"
+    max_cs = self._buckets[-1] if self._buckets else 1
+    chunk_size = min(chunk_size, max_cs) if chunk_size is not None else max_cs
+    v_start_pos = UOp.variable("start_pos", 0, self.max_context - 1)
+    v_toks = {cs: UOp.variable("toks", 1, cs) for cs in self._buckets}
+    temp = self._temp_tensor(0, temperature)
+    temp_pf = self._temp_pf_tensor(temperature) if (
+      self._pipe_out_dev is not None and (end - start_pos > 1 or not self._caches)) else temp
+    out: Tensor|None = None
+    ple_written_to = start_pos
+    pipe_in_flight = False
+    try:
+      while start_pos < end:
+        pipe_cs = self._pipe_overlap_cs(chunk_size, end - start_pos)
+        if pipe_cs is not None:
+          n_full = (end - start_pos) // pipe_cs
+          if end > ple_written_to:
+            for write in self.ple_writes: write(tokens, start_pos, end - start_pos, max_cs)
+            ple_written_to = end
+          stage_slots = self._get_pipe_stage_jits(pipe_cs) if self._pipe_stage_fxns is not None else None
+          slots = None if stage_slots is not None else self._get_pipe_jits(pipe_cs)
+          n_pipe = len(stage_slots) if stage_slots is not None else len(slots)
+          inp_pool = self._get_pipe_inp_bufs(pipe_cs, 2 * n_pipe) if Device.DEFAULT == "AMD" else None
+          prev_replayed = [False] * n_pipe
+          pipe_in_flight = True
+          for k in range(n_full):
+            s = k % n_pipe
+            if inp_pool is not None:
+              if k >= len(inp_pool) and not prev_replayed[s]: Device[Device.DEFAULT].synchronize()
+              b = inp_pool[k % len(inp_pool)]
+              hmv = b._host_mv()
+              assert hmv is not None
+              hmv[:] = memoryview(array.array("i", tokens[start_pos:start_pos + pipe_cs])).cast("B")
+              inp = Tensor(UOp.from_buffer(b, dtypes.int32).reshape(1, pipe_cs))[:, :v_toks[pipe_cs].bind(pipe_cs)]
+            else:
+              inp = Tensor([tokens[start_pos:start_pos + pipe_cs]], dtype="int32")[:, :v_toks[pipe_cs].bind(pipe_cs)].contiguous()
+            self._ring_hwm = max(self._ring_hwm, start_pos + pipe_cs)
+            if self.recurrent: self._cached_tokens = []
+            sp_b = v_start_pos.bind(start_pos)
+            if stage_slots is not None:
+              st_jits = stage_slots[s]
+              will_replay = st_jits[0].cnt >= 2
+              tok_b = v_toks[pipe_cs].bind(pipe_cs)
+              state = st_jits[0](inp, sp_b)
+              for sj in st_jits[1:-1]:
+                state = sj(*(state if isinstance(state, tuple) else (state,)), sp_b, tok_b)
+              out = st_jits[-1](*(state if isinstance(state, tuple) else (state,)), temp_pf, sp_b, tok_b).realize()
+            else:
+              assert slots is not None
+              slot_jit = slots[s]
+              will_replay = slot_jit.cnt >= 2
+              out = slot_jit(inp, temp_pf, sp_b).realize()
+            prev_replayed[s] = will_replay
+            start_pos += pipe_cs
+            if self.recurrent: self._cached_tokens = list(tokens[:start_pos])
+        else:
+          n_toks = min(chunk_size, end - start_pos)
+          prefill = n_toks > 1 or (chunk_size > 1 and not self._caches)
+          cs = next((c for c in self._buckets if c >= n_toks), max_cs) if prefill else 1
+          if start_pos + n_toks > ple_written_to:
+            for write in self.ple_writes: write(tokens, start_pos, n_toks, max_cs)
+            ple_written_to = start_pos + n_toks
+          if cs == 1 and n_toks == 1:
+            inp = self._tok1_tensor(tokens[start_pos])
+          else:
+            inp = Tensor([tokens[start_pos:start_pos+n_toks] + [0] * (cs - n_toks)], dtype="int32")
+            if cs > 1: inp = inp[:, :v_toks[cs].bind(n_toks)]
+          self._ring_hwm = max(self._ring_hwm, start_pos + n_toks)
+          if self.recurrent: self._cached_tokens = []
+          out = self(inp, (v_start_pos.bind(start_pos),), temp_pf if cs > 1 else temp).realize()
+          start_pos += n_toks
+          if self.recurrent: self._cached_tokens = list(tokens[:start_pos])
+      pipe_in_flight = False
+    finally:
+      if pipe_in_flight and Device.DEFAULT == "AMD": Device[self._pipe_out_dev or Device.DEFAULT].synchronize()
+    assert out is not None
+    return out
+
+  def decode_one(self, token:int, start_pos:int, history:list[int], temperature:float=0.0) -> Tensor:
+    max_cs = self._buckets[-1] if self._buckets else 1
+    for write in self.ple_writes: write(history, start_pos, 1, max_cs)
+    v_start_pos = UOp.variable("start_pos", 0, self.max_context - 1)
+    inp = self._tok1_tensor(token)
+    temp = self._temp_tensor(0, temperature)
+    self._ring_hwm = max(self._ring_hwm, start_pos + 1)
+    if self.recurrent: self._cached_tokens = []
+    out = self(inp, (v_start_pos.bind(start_pos),), temp).realize()
+    self._cached_tokens = list(history[:start_pos + 1])
+    return out
+
+  def decode_batch(self, slot_ids:tuple[int, ...], tokens:list[int], start_poses:list[int],
+                   histories:list[list[int]], temperatures:list[float]) -> tuple[Tensor, ...]:
+    bjit = self.get_batch_decode_jit(slot_ids)
+    assert bjit is not None, f"no batch_decode_jit available for slot_ids={slot_ids}"
+    for bi, s in enumerate(slot_ids):
+      sr = self.slot_runners[s]
+      max_cs = sr._buckets[-1] if sr._buckets else 1
+      for write in sr.ple_writes: write(histories[bi], start_poses[bi], 1, max_cs)
+      sr._ring_hwm = max(sr._ring_hwm, start_poses[bi] + 1)
+      if sr.recurrent: sr._cached_tokens = []
+    inp = self._batch_tok_tensor(tokens)
+    temps = [self._temp_tensor(bi, t) for bi, t in enumerate(temperatures)]
+    sps = [UOp.variable(f"start_pos_{bi}", 0, self.max_context - 1).bind(sp) for bi, sp in enumerate(start_poses)]
+    outs = _realize_ret(bjit(inp, *temps, *sps))
+    if not isinstance(outs, tuple): outs = tuple(outs) if isinstance(outs, list) else (outs,)
+    for bi, s in enumerate(slot_ids):
+      self.slot_runners[s]._cached_tokens = list(histories[bi][:start_poses[bi] + 1])
+    return outs
+
   def warmup(self, prefill:int=1):
+    if self._slot_runners is not None:
+      for sr in self._slot_runners:
+        sr.warmup(prefill)
+        if self.max_context >= 4: sr.decode_one(0, 1, [0, 0], temperature=0.0)
+      if self.max_context >= 4:
+        for b in range(2, min(self.n_slots, self.max_batch_decode) + 1):
+          slot_ids = tuple(range(b))
+          if self.get_batch_decode_jit(slot_ids) is not None:
+            for i in range(2):
+              self.decode_batch(slot_ids, [i] * b, [1] * b, [[i, i]] * b, [0.0] * b)
+      for sr in self._slot_runners:
+        sr._cached_tokens.clear()
+        sr._checkpoints.clear()
+        sr._ring_hwm = 0
+      return
     max_cs = self._buckets[-1] if self._buckets else 1
     pipe_cs = self._pipe_overlap_cs(max_cs, prefill if prefill > 1 else None)
     with Context(PIPE_OVERLAP=0):
@@ -307,9 +528,10 @@ class LLMRunner:
       self._cached_tokens.clear()
       self._checkpoints.clear()
 
-  def get_start_pos(self, tokens:list[int]) -> int:
-    if self.recurrent: return self._find_recurrent_match(tokens)[0]
-    prefix_len = sum(1 for _ in itertools.takewhile(lambda ab: ab[0] == ab[1], zip(tokens[:-1], self._cached_tokens)))
+  def get_start_pos(self, tokens:list[int], max_len:int|None=None) -> int:
+    if self.recurrent: return self._find_recurrent_match(tokens, max_len=max_len)[0]
+    limit = len(tokens) - 1 if max_len is None else min(max_len, len(tokens))
+    prefix_len = sum(1 for _ in itertools.takewhile(lambda ab: ab[0] == ab[1], zip(tokens[:limit], self._cached_tokens)))
     hwm = max(self._ring_hwm, len(self._cached_tokens))
     return prefix_len if not self.ring or hwm <= self.ring or hwm - prefix_len <= self.ring - self.sw + 1 else 0
 
@@ -580,3 +802,114 @@ class LLMRunner:
           mtp.sync_pending_jits[0]()
       if checkpoint and self.recurrent and self._cached_tokens and sys.meta_path is not None:
         self._save_checkpoint(self._cached_tokens)
+
+
+@dataclass
+class _SlotLease:
+  slot: int
+  cached_tokens: int = 0
+  base_checkpoints: int = 0
+
+class RunnerAdapter:
+  """ModelAdapter bridging a single- or multi-slot LLMRunner to tinygrad.llm.scheduler.Scheduler."""
+  def __init__(self, runner:LLMRunner):
+    self.runner = runner
+    self.n_slots = runner.n_slots
+    self.max_context = runner.max_context
+    self.free_slots: list[int] = list(range(runner.n_slots))
+    self.active: dict[int, SchedulerRequest] = {}
+    self.batch_decode_calls: int = 0
+    self.single_decode_calls: int = 0
+
+  def _find_best_slot(self, req:SchedulerRequest) -> tuple[int, int, list[list[memoryview]]|None]:
+    history, target = req.history, req.prefill_target
+    limit = target if req.generated else target - 1
+    best_slot, best_n, best_snap = self.free_slots[0], -1, None
+    for s in self.free_slots:
+      sr = self.runner.slot_runners[s]
+      if sr.recurrent: n, snap = sr._find_recurrent_match(history, max_len=limit)
+      else: n, snap = sr.get_start_pos(history, max_len=limit), None
+      if n > best_n: best_slot, best_n, best_snap = s, n, snap
+    return best_slot, max(best_n, 0), best_snap
+
+  def attach(self, req:SchedulerRequest) -> bool:
+    if not self.free_slots: return False
+    slot, best_n, snap = self._find_best_slot(req)
+    self.free_slots.remove(slot)
+    self.active[slot] = req
+    sr = self.runner.slot_runners[slot]
+    if sr.recurrent:
+      if snap is not None: _restore_states(sr._get_recurrent_states(), snap)
+      sr._checkpoints = [cp for cp in sr._checkpoints if len(cp[0]) <= best_n and req.history[:len(cp[0])] == cp[0]]
+      sr._cached_tokens = list(req.history[:best_n])
+    else:
+      sr._cached_tokens = sr._cached_tokens[:best_n]
+    if best_n == 0: sr._ring_hwm = 0
+    req.n = best_n
+    req.state = _SlotLease(slot=slot, cached_tokens=best_n, base_checkpoints=len(sr._checkpoints))
+    if hasattr(req, "cached_tokens"): req.cached_tokens = best_n
+    return True
+
+  @staticmethod
+  def _sample_out(out:Tensor, req:SchedulerRequest) -> int:
+    if out.dtype == dtypes.int32 and out.numel() == 1: return int(out.item())
+    return sample_logits(out.numpy(), temperature=req.temperature, top_k=req.top_k, top_p=req.top_p, min_p=req.min_p)
+
+  def prefill(self, req:SchedulerRequest, end:int, *, replay:bool=False) -> StepResult:
+    lease: _SlotLease = req.state
+    sr = self.runner.slot_runners[lease.slot]
+    out = sr.prefill_range(req.history, req.n, end, temperature=req.temperature)
+    if end == req.prefill_target and not replay:
+      if sr.recurrent: sr._save_checkpoint(req.ids[:end])
+      return StepResult(tokens=[self._sample_out(out, req)], n=end)
+    return StepResult(tokens=[], n=end)
+
+  def decode(self, reqs:list[SchedulerRequest]) -> list[StepResult]:
+    results: list[StepResult|None] = [None] * len(reqs)
+    ordered = sorted(((req.state.slot, idx, req) for idx, req in enumerate(reqs)), key=lambda x: x[0])
+    i = 0
+    while i < len(ordered):
+      used_batch = False
+      if len(ordered) - i >= 2:
+        max_b = min(len(ordered) - i, self.runner.max_batch_decode)
+        for b in range(max_b, 1, -1):
+          grp = ordered[i:i + b]
+          slot_ids = tuple(s for s, _, _ in grp)
+          if self.runner.get_batch_decode_jit(slot_ids) is not None:
+            outs = self.runner.decode_batch(
+              slot_ids,
+              [r.history[r.n] for _, _, r in grp],
+              [r.n for _, _, r in grp],
+              [r.history for _, _, r in grp],
+              [r.temperature for _, _, r in grp],
+            )
+            self.batch_decode_calls += 1
+            for out_bi, (_, orig_idx, r) in zip(outs, grp):
+              results[orig_idx] = StepResult(tokens=[self._sample_out(out_bi, r)], n=r.n + 1)
+            i += b
+            used_batch = True
+            break
+      if not used_batch:
+        s, orig_idx, r = ordered[i]
+        sr = self.runner.slot_runners[s]
+        out = sr.decode_one(r.history[r.n], r.n, r.history, temperature=r.temperature)
+        self.single_decode_calls += 1
+        results[orig_idx] = StepResult(tokens=[self._sample_out(out, r)], n=r.n + 1)
+        i += 1
+    return [r for r in results if r is not None]
+
+  def release(self, req:SchedulerRequest, *, keep:bool) -> None:
+    lease: _SlotLease = req.state
+    slot = lease.slot
+    sr = self.runner.slot_runners[slot]
+    if keep and req.n > 0:
+      committed = list(req.history[:req.n])
+      sr._cached_tokens = committed
+      if sr.recurrent: sr._save_checkpoint(committed)
+    elif not keep:
+      sr._cached_tokens = []
+      sr._checkpoints = sr._checkpoints[:lease.base_checkpoints]
+      if not sr._checkpoints: sr._ring_hwm = 0
+    self.active.pop(slot, None)
+    if slot not in self.free_slots: self.free_slots.append(slot)
+    req.state = None
