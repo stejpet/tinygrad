@@ -471,11 +471,12 @@ def sdma_copy(devs:tuple[str, ...], dst:UOp, src:UOp, sz:int) -> list[sint]:
   copies = [[op, min(sz-off, max_copy)-1, 0, *(a + UOp.const(off, dtypes.uint64) if off else a for a in addrs)] for off in offs]
   return [w for copy in copies for w in copy]
 
-def sdma_memory_barrier(devs:tuple[str, ...]) -> list[sint]:
+def sdma_memory_barrier(devs:tuple[str, ...], q_idx:int=0) -> list[sint]:
   (req, done), sdma = hdp_flush_for(devs[0]), sdma_for(devs[0])
   op = sdma.SDMA_OP_POLL_REGMEM | sdma.SDMA_PKT_POLL_REGMEM_HEADER_HDP_FLUSH(1) | sdma.SDMA_PKT_POLL_REGMEM_HEADER_FUNC(WAIT_REG_MEM_FUNCTION_EQ)
   dw5 = sdma.SDMA_PKT_POLL_REGMEM_DW5_INTERVAL(10) | sdma.SDMA_PKT_POLL_REGMEM_DW5_RETRY_COUNT(0xfff)
-  return [op, done.addr[0] << 2, req.addr[0] << 2, m:=req.fields_mask('sdma0'), m, dw5]
+  fld = f'sdma{q_idx % 2}' if f'sdma{q_idx % 2}' in req.fields else 'sdma0'
+  return [op, done.addr[0] << 2, req.addr[0] << 2, m:=req.fields_mask(fld), m, dw5]
 
 def sdma_wait(devs:tuple[str, ...], signal:UOp, value:UOp) -> list[sint]:
   sdma = sdma_for(devs[0])
@@ -495,15 +496,18 @@ def sdma_signal(devs:tuple[str, ...], signal:UOp, value:UOp) -> list[sint]:
 
 pm_sdma = PatternMatcher([
   (UPat(Ops.CALL, src=(UPat(Ops.STORE, name="st"), UPat(name="dst"), UPat(name="src")), allow_any_len=True),
-   lambda ctx, st, dst, src: sdma_copy(ctx, dst, src, st.src[1].max_numel() * st.src[1].dtype.itemsize)),
-  (UPat(Ops.BARRIER, arg="system"), lambda ctx: sdma_memory_barrier(ctx)),
+   lambda ctx, st, dst, src: sdma_copy(ctx[0], dst, src, st.src[1].max_numel() * st.src[1].dtype.itemsize)),
+  (UPat(Ops.BARRIER, arg="system"), lambda ctx: sdma_memory_barrier(ctx[0], ctx[1])),
   (UPat.var("sig").after(UPat(Ops.RANGE, name="r")).index(UPat.const(0)).load(name="x").backedge(UPat.var("r"), UPat.var("x") < UPat.var("val")),
-   lambda ctx, sig, x, r, val: sdma_wait(ctx, sig, val)),
-  (UPat.native("timestamp").call(UPat.var("sig")), lambda ctx, sig: sdma_timestamp(ctx, sig)),
-  (UPat.var("sig").index(UPat.const(0)).store(UPat.var("val")), lambda ctx, sig, val: sdma_signal(ctx, sig, val)),
+   lambda ctx, sig, x, r, val: sdma_wait(ctx[0], sig, val)),
+  (UPat.native("timestamp").call(UPat.var("sig")), lambda ctx, sig: sdma_timestamp(ctx[0], sig)),
+  (UPat.var("sig").index(UPat.const(0)).store(UPat.var("val")), lambda ctx, sig, val: sdma_signal(ctx[0], sig, val)),
 ])
 
-class SDMARenderer(QueueRenderer): isel_matcher = pm_sdma
+class SDMARenderer(QueueRenderer):
+  isel_matcher = pm_sdma
+  def ctx(self, q:UOp) -> tuple[tuple[str, ...], int]:
+    return ((q.device,), int(q.arg.name.split(":")[1]) if q.arg.name and ":" in q.arg.name else 0)
 
 @dataclass(frozen=True)
 class AMDProgramData:
@@ -666,13 +670,14 @@ class KFDIface:
       ctl_stack_size=ctl_stack_size, ctx_save_restore_address=cwsr_buffer._buf if cwsr_buffer else 0, ctx_save_restore_size=ctx_save_restore_size,
       write_pointer_address=gart._buf+wptr, read_pointer_address=gart._buf+rptr+8*xcc_id) for xcc_id in range(xccs)]
 
-    if not hasattr(self, 'doorbells'):
-      self.doorbells_base = queues[0].doorbell_offset & (~0x1fff) # doorbell is two pages
-      self.doorbells = cast(FileIOInterface, KFDIface.kfd).mmap(0, 0x2000, mmap.PROT_READ|mmap.PROT_WRITE, mmap.MAP_SHARED, self.doorbells_base)
+    db_base = queues[0].doorbell_offset & (~0x1fff) # doorbell is two pages
+    if not hasattr(self, 'doorbell_maps'): self.doorbell_maps:dict[int, int] = {}
+    if db_base not in self.doorbell_maps:
+      self.doorbell_maps[db_base] = cast(FileIOInterface, KFDIface.kfd).mmap(0, 0x2000, mmap.PROT_READ|mmap.PROT_WRITE, mmap.MAP_SHARED, db_base)
 
     (put_value := Buffer("CPU", 8, preallocate=True)).host.view(fmt='Q')[0] = 0
     doorbell = Buffer("CPU", 8 * xccs,
-      options=BufferSpec(external_ptr=self.doorbells + queues[0].doorbell_offset - self.doorbells_base), preallocate=True)
+      options=BufferSpec(external_ptr=self.doorbell_maps[db_base] + queues[0].doorbell_offset - db_base), preallocate=True)
     return AMDQueueDesc(ring=ring, doorbell=doorbell, read_ptr=gart.view(8, rptr).ensure_allocated(),
       write_ptr=gart.view(8, wptr).ensure_allocated(), put_value=put_value, eop_buffer=eop_buffer, cwsr_buffer=cwsr_buffer)
 
