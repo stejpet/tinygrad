@@ -866,3 +866,116 @@ def gfx900_moe_q6_bn128(M_tok:int, topk:int, x_slots:int, E:int, N:int, K:int, r
   tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
   return tok_r[0].store(_g9_nat(src, raw[0], x[0, 0], tok_idx[0], tile_exp[0], tile_off[0], tile_cnt[0], total_tiles[0], out[0, 0, 0, 0], bid, tid)).end(tid, bid).sink(
     arg=KernelInfo(name="gfx900_moe_q6_bn128", opts_to_apply=()))
+
+@functools.cache
+def gfx900_moe_q6_dual_swiglu(M_tok:int, topk:int, E:int, N:int, K:int, rb_g:int, rb_u:int, mt:int) -> UOp:
+  # Vega 10 Wave64 fused Q6_K MoE prefill gate + up + SwiGLU:
+  # BM=32, BN=32, BK=128, rm=2, rn=2 (4 gate + 4 up outputs/thread), 6.6 KiB LDS, 64 VGPRs (4 WGs/CU = 16 waves/CU), 0 spills!
+  # Threads 0..127 load/dequant gate Q6_K while threads 128..255 load/dequant up Q6_K; shared x tile in LDS; fused SwiGLU epilogue.
+  assert N % 32 == 0 and K % 256 == 0
+  tok_tot = M_tok * topk
+  out = _p(0, (1, M_tok, topk, N), dtypes.float32)
+  raw_g, raw_u = _p(1, (rb_g,), dtypes.uint8), _p(2, (rb_u,), dtypes.uint8)
+  x = _p(3, (M_tok, K), dtypes.float32)
+  tok_idx, tile_exp = _p(4, (tok_tot,), dtypes.int32), _p(5, (mt,), dtypes.int32)
+  tile_off, tile_cnt, total_tiles = _p(6, (mt,), dtypes.int32), _p(7, (mt,), dtypes.int32), _p(8, (2,), dtypes.int32)
+  n_nt = N // 32
+  max_work = mt * n_nt
+  n_wg = min(max_work, 256)
+  max_iters = (max_work + n_wg - 1) // n_wg
+  bid, tid = UOp.range(n_wg, 0, AxisType.GLOBAL), UOp.range(256, 1, AxisType.LOCAL)
+  n_hb, n_sb = K // 128, K // 256
+  exp_u16, row_u16 = N * n_sb * 105, n_sb * 105
+  src = f"""({{ typedef decltype(__builtin_amdgcn_cvt_pkrtz(0.0f, 0.0f)) _h2;
+    typedef unsigned int _u2 __attribute__((ext_vector_type(2), aligned(2)));
+    typedef float _f4 __attribute__((ext_vector_type(4)));
+    const unsigned short* _rg = (const unsigned short*)(@0@); const unsigned short* _ru = (const unsigned short*)(@1@);
+    const float* _x = (const float*)(@2@);
+    const int* _tidx = (const int*)(@3@); const int* _texp = (const int*)(@4@);
+    const int* _toff = (const int*)(@5@); const int* _tcnt = (const int*)(@6@);
+    const int* _ttot = (const int*)(@7@); float* _out = (float*)(@8@);
+    int _bid = (int)(@9@), _tid = (int)(@10@);
+    int _dyn_work = _ttot[0] * {n_nt};
+    int _m0 = (_tid >> 4) * 2, _n0 = (_tid & 15) * 2;
+    __attribute__((shared)) unsigned int _al[16][32];
+    __attribute__((shared)) unsigned int _bl[2][16][32];
+    __attribute__((shared)) float _sl[2][2][32];
+    __attribute__((shared)) int _il[32];
+    int _ar = _tid >> 3, _ag = _tid & 7; int _asw = _ar ^ (_ag << 1);
+    int _is_u = _tid >> 7, _br = (_tid & 127) >> 2, _bg = _tid & 3; int _bsw = _br ^ (_bg << 1);
+    const unsigned short* _raw = _is_u ? _ru : _rg;
+    _h2 _sc = __builtin_bit_cast(_h2, 0x28002800u), _bi = __builtin_bit_cast(_h2, 0xd020d020u);
+    for (int _it = 0; _it < {max_iters}; ++_it) {{
+      int _work = _bid + _it * {n_wg}; if (_work >= _dyn_work) break;
+      int _tl = _work / {n_nt}, _nt = _work % {n_nt};
+      int _exp = _texp[_tl], _off = _toff[_tl], _cnt = _tcnt[_tl];
+      if (_tid < 32) _il[_tid] = (_tid < _cnt) ? _tidx[_off + _tid] : 0;
+      __builtin_amdgcn_s_barrier();
+      int _xrow = _il[_ar] / {topk}, _a_ok = _ar < _cnt, _gn = _nt * 32 + _br;
+      float _acc_g[4] = {{0.0f,0.0f,0.0f,0.0f}}, _acc_u[4] = {{0.0f,0.0f,0.0f,0.0f}};
+      long long _eo = (long long)_exp * {exp_u16} + (long long)_gn * {row_u16};
+      _Pragma("unroll 1") for (int _khb = 0; _khb < {n_hb}; ++_khb) {{
+        int _hb_idx = (_khb + _bid) % {n_hb}; int _blk = _hb_idx >> 1, _hb = _hb_idx & 1;
+        const unsigned short* _rp = _raw + _eo + (long long)_blk * 105;
+        _u2 _q0 = *(const _u2*)(_rp + _hb * 32 + _bg * 4);
+        _u2 _q1 = *(const _u2*)(_rp + _hb * 32 + 16 + _bg * 4);
+        _u2 _qh = *(const _u2*)(_rp + 64 + _hb * 16 + _bg * 4);
+        _u2 _sc2 = {{0u, 0u}}; float _df = 0.0f;
+        if (_bg == 0) {{ _sc2 = *(const _u2*)(_rp + 96 + _hb * 4); _df = (float)__builtin_bit_cast(_Float16, _rp[104]) * 32.0f; }}
+        _Pragma("unroll 1") for (int _sub = 0; _sub < 4; ++_sub) {{
+          int _kt = _hb_idx * 4 + _sub;
+          if (_a_ok) {{
+            _f4 _xv = *(const _f4*)(_x + (long long)_xrow * {K} + _kt * 32 + _ag * 4);
+            _al[_ag * 2 + 0][_asw] = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_xv.x, _xv.y));
+            _al[_ag * 2 + 1][_asw] = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_xv.z, _xv.w)); }}
+          else {{ _al[_ag * 2 + 0][_asw] = 0u; _al[_ag * 2 + 1][_asw] = 0u; }}
+          int _ql_sh = (_sub >= 2) ? 4 : 0, _qh_sh = _sub * 2;
+          _u2 _qa = (_sub & 1) ? _q1 : _q0;
+          unsigned int _u0 = ((_qa.x >> _ql_sh) & 0x0f0f0f0fu) | (((_qh.x >> _qh_sh) & 0x03030303u) << 4);
+          unsigned int _u1 = ((_qa.y >> _ql_sh) & 0x0f0f0f0fu) | (((_qh.y >> _qh_sh) & 0x03030303u) << 4);
+          int _p0 = _bg * 4;
+          _bl[_is_u][_p0 + 0][_bsw] = __builtin_bit_cast(unsigned int, __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _u0, 0x05010500u)), _sc, _bi));
+          _bl[_is_u][_p0 + 1][_bsw] = __builtin_bit_cast(unsigned int, __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _u0, 0x05030502u)), _sc, _bi));
+          _bl[_is_u][_p0 + 2][_bsw] = __builtin_bit_cast(unsigned int, __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _u1, 0x05010500u)), _sc, _bi));
+          _bl[_is_u][_p0 + 3][_bsw] = __builtin_bit_cast(unsigned int, __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _u1, 0x05030502u)), _sc, _bi));
+          if (_bg == 0) {{
+            unsigned int _sw = (_sub >= 2) ? _sc2.y : _sc2.x; int _sh0 = (_sub & 1) * 16;
+            _sl[_is_u][0][_br] = (float)(signed char)(_sw >> _sh0) * _df;
+            _sl[_is_u][1][_br] = (float)(signed char)(_sw >> (_sh0 + 8)) * _df; }}
+          __builtin_amdgcn_s_barrier();
+          _Pragma("unroll 1") for (int _h = 0; _h < 2; ++_h) {{
+            _h2 _hg[4], _hu[4];
+            _Pragma("unroll") for (int _k = 0; _k < 4; ++_k) {{ _hg[_k] = __builtin_bit_cast(_h2, 0u); _hu[_k] = __builtin_bit_cast(_h2, 0u); }}
+            _Pragma("unroll") for (int _pi = 0; _pi < 8; ++_pi) {{
+              int _p = _h * 8 + _pi, _ms = _m0 ^ ((_p >> 1) << 1), _ns = _n0 ^ ((_p >> 2) << 1);
+              _h2 _a0 = __builtin_bit_cast(_h2,_al[_p][_ms+0]), _a1 = __builtin_bit_cast(_h2,_al[_p][_ms+1]);
+              _h2 _bg0 = __builtin_bit_cast(_h2,_bl[0][_p][_ns+0]), _bg1 = __builtin_bit_cast(_h2,_bl[0][_p][_ns+1]);
+              _h2 _bu0 = __builtin_bit_cast(_h2,_bl[1][_p][_ns+0]), _bu1 = __builtin_bit_cast(_h2,_bl[1][_p][_ns+1]);
+              _hg[0] = __builtin_elementwise_fma(_a0, _bg0, _hg[0]); _hg[1] = __builtin_elementwise_fma(_a0, _bg1, _hg[1]);
+              _hg[2] = __builtin_elementwise_fma(_a1, _bg0, _hg[2]); _hg[3] = __builtin_elementwise_fma(_a1, _bg1, _hg[3]);
+              _hu[0] = __builtin_elementwise_fma(_a0, _bu0, _hu[0]); _hu[1] = __builtin_elementwise_fma(_a0, _bu1, _hu[1]);
+              _hu[2] = __builtin_elementwise_fma(_a1, _bu0, _hu[2]); _hu[3] = __builtin_elementwise_fma(_a1, _bu1, _hu[3]); }}
+            float _sg0 = _sl[0][_h][_n0+0], _sg1 = _sl[0][_h][_n0+1];
+            float _su0 = _sl[1][_h][_n0+0], _su1 = _sl[1][_h][_n0+1];
+            _acc_g[0] = __builtin_fmaf((float)_hg[0][0] + (float)_hg[0][1], _sg0, _acc_g[0]);
+            _acc_g[1] = __builtin_fmaf((float)_hg[1][0] + (float)_hg[1][1], _sg1, _acc_g[1]);
+            _acc_g[2] = __builtin_fmaf((float)_hg[2][0] + (float)_hg[2][1], _sg0, _acc_g[2]);
+            _acc_g[3] = __builtin_fmaf((float)_hg[3][0] + (float)_hg[3][1], _sg1, _acc_g[3]);
+            _acc_u[0] = __builtin_fmaf((float)_hu[0][0] + (float)_hu[0][1], _su0, _acc_u[0]);
+            _acc_u[1] = __builtin_fmaf((float)_hu[1][0] + (float)_hu[1][1], _su1, _acc_u[1]);
+            _acc_u[2] = __builtin_fmaf((float)_hu[2][0] + (float)_hu[2][1], _su0, _acc_u[2]);
+            _acc_u[3] = __builtin_fmaf((float)_hu[3][0] + (float)_hu[3][1], _su1, _acc_u[3]); }}
+          __builtin_amdgcn_s_barrier(); }} }}
+      _Pragma("unroll") for (int _i = 0; _i < 2; ++_i) {{
+        if (_m0 + _i < _cnt) {{
+          int _ti = _il[_m0 + _i];
+          _Pragma("unroll") for (int _j = 0; _j < 2; ++_j) {{
+            float _gv = _acc_g[_i*2+_j], _uv = _acc_u[_i*2+_j];
+            float _sig = 1.0f / (1.0f + __builtin_amdgcn_exp2f(-_gv * 1.4426950408889634f));
+            _out[(long long)_ti * {N} + _nt * 32 + _n0 + _j] = _gv * _sig * _uv; }} }} }}
+      __builtin_amdgcn_s_barrier(); }}
+    0; }})"""
+  tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+  return tok_r[0].store(_g9_nat(src, raw_g[0], raw_u[0], x[0, 0], tok_idx[0], tile_exp[0], tile_off[0], tile_cnt[0], total_tiles[0],
+                                out[0, 0, 0, 0], bid, tid)).end(tid, bid).sink(
+    arg=KernelInfo(name="gfx900_moe_q6_dual_swiglu", opts_to_apply=()))

@@ -152,7 +152,10 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   def _hc_mix(xn:Tensor, di_k:str, up_k:str, T:int|UOp, T_pad:int, h_dt:DType) -> tuple[Tensor, Tensor]:
     d = xn.device
     # Split (R+C)x(C*D) down_inject in prefill (T_pad >= 16) via zero-copy slices so the R rows hit WMMA GEMM.
+    # On gfx900 with GFX900_FAST_PREFILL, gfx900_gemm_f16 natively supports local_out >= 16 (N=260 in 1 GEMM, avoiding N=4 GEMV+cast).
     if (T_pad >= 16 and T_pad % 16 == 0 and (pd := packed.get(di_k)) is not None and pd[4] is None
+        and not (tgt == (9, 0, 0) and getenv("GFX900_FAST_PREFILL", 1) and getenv("GFX900_GEMM", 1)
+                 and pd[0] in (8, 14) and pd[2] % (32 if pd[0] == 8 else 256) == 0)
         and pd[3] == R_hc + C_hc and R_hc % 16 == 0 and pd[3] % 16 != 0 and int(pd[1].numel()) % pd[3] == 0):
       rb = int(pd[1].numel()) // pd[3]
       down_in = unwrap(ops.linear_quant(pd[1][:R_hc * rb].contiguous(), xn, pd[0], in_features=pd[2], out_features=R_hc, valid_tokens=T))
@@ -266,9 +269,13 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
               (attn,) = ops.run_uop(QK.qsa_flash_combine(h_loc, c.head_dim, C_qsa),
                                     (_alloc((1, h_loc, 1, c.head_dim), d=d_i),), part, stats)
             else:
-              k_sp = QK.gfx900_qsa_flash_prefill_q8(kv_loc, G_qsa, c.head_dim, T_pad, max_phys, kp_i, K_pools, N_pools)
+              use_fast_sp = bool(getenv("GFX900_FAST_PREFILL", 1)) and 1 <= G_qsa <= 16
+              k_sp = QK.gfx900_qsa_flash_prefill_q8(kv_loc, G_qsa, c.head_dim, T_pad, max_phys, kp_i, K_pools, N_pools, skip_sparse=use_fast_sp)
               (attn,) = ops.run_uop(k_sp, (_alloc((1, h_loc, T_pad, c.head_dim), d=d_i),),
                                     q_f16, assigned_kv, assigned_kv_s, sel_p, start_pos, T)
+              if use_fast_sp:
+                k_sp2 = QK.gfx900_qsa_flash_sparse_prefill_q8(kv_loc, G_qsa, c.head_dim, T_pad, max_phys, kp_i, K_pools, N_pools)
+                (attn,) = ops.run_uop(k_sp2, (attn,), q_f16, assigned_kv, assigned_kv_s, sel_p, start_pos, T)
           elif C_qsa > 1:
             part, stats = ops.run_uop(
               QK.gfx900_qsa_flash_decode_q8(kv_loc, G_qsa, c.head_dim, max_phys, kp_i, K_pools, N_pools, C_qsa, dense_only=True),
@@ -310,9 +317,13 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
             else:
               if (tgt == (9, 0, 0) and getenv("GFX900_FAST_PREFILL", 1) and T_pad >= 64 and T_pad % 64 == 0 and c.head_dim == 256
                   and not sharded):
-                k_sp = QK.gfx900_qsa_flash_prefill(kv_loc, G_qsa, c.head_dim, T_pad, max_phys, kp_i, K_pools, N_pools)
-                (attn,) = ops.run_uop(k_sp, (_alloc((1, h_loc, T_pad, c.head_dim), d=d_i),),
-                                      q_f16.bitcast(dtypes.uint16), assigned_kv.bitcast(dtypes.uint16), sel_p, start_pos, T)
+                use_fast_sp = 1 <= G_qsa <= 16
+                q_u16, kv_u16 = q_f16.bitcast(dtypes.uint16), assigned_kv.bitcast(dtypes.uint16)
+                k_sp = QK.gfx900_qsa_flash_prefill(kv_loc, G_qsa, c.head_dim, T_pad, max_phys, kp_i, K_pools, N_pools, skip_sparse=use_fast_sp)
+                (attn,) = ops.run_uop(k_sp, (_alloc((1, h_loc, T_pad, c.head_dim), d=d_i),), q_u16, kv_u16, sel_p, start_pos, T)
+                if use_fast_sp:
+                  k_sp2 = QK.gfx900_qsa_flash_sparse_prefill(kv_loc, G_qsa, c.head_dim, T_pad, max_phys, kp_i, K_pools, N_pools)
+                  (attn,) = ops.run_uop(k_sp2, (attn,), q_u16, kv_u16, sel_p, start_pos, T)
               else:
                 k_sp = (QK.qsa_flash_wmma(kv_loc, G_qsa, c.head_dim, T_pad, max_phys, kp_i, K_pools, N_pools)
                         if (arch == 11 and T_pad > 1 and 2 <= G_qsa <= 16 and c.head_dim >= 128 and c.head_dim % 128 == 0) else
@@ -346,22 +357,26 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         (x_mid,) = ops.run_uop(k_md, (_alloc((1, 1, c.num_experts_per_tok, h_exp_loc), d=d_i),), mp_g[1], mp_u[1], sel, h)
       elif (T_pad >= 512 and tgt == (9, 0, 0) and getenv("GFX900_FAST_PREFILL", 1) and mp_g is not None and mp_u is not None
             and mp_g[0] == 14 and mp_u[0] == 14 and wg_t.uop.axis is None and wu_t.uop.axis is None
-            and int(wg_t.shape[1]) % 128 == 0 and int(wg_t.shape[2]) % 256 == 0):
+            and int(wg_t.shape[2]) % 256 == 0 and int(wg_t.shape[1]) % (32 if getenv("GFX900_MOE_DUAL_PREFILL", 1) else 128) == 0):
         k_rt, mt_rt = K.gfx900_moe_route(T_pad * c.num_experts_per_tok, num_experts, 32)
         rt_outs = ops.run_uop(k_rt, (_alloc((T_pad * c.num_experts_per_tok,), dtypes.int32, d=d_i),
                                      _alloc((mt_rt,), dtypes.int32, d=d_i), _alloc((mt_rt,), dtypes.int32, d=d_i),
                                      _alloc((mt_rt,), dtypes.int32, d=d_i), _alloc((2,), dtypes.int32, d=d_i)), sel.flatten())
         rb_g = int(prod(int(d0) for d0 in mp_g[1].uop.max_shard_shape))
         rb_u = int(prod(int(d0) for d0 in mp_u[1].uop.max_shard_shape))
-        k_mg = K.gfx900_moe_q6_bn128(T_pad, c.num_experts_per_tok, 1, num_experts, int(wg_t.shape[1]), int(wg_t.shape[2]), rb_g, mt_rt)
-        k_mu = K.gfx900_moe_q6_bn128(T_pad, c.num_experts_per_tok, 1, num_experts, int(wu_t.shape[1]), int(wu_t.shape[2]), rb_u, mt_rt)
         hf_m = h.float().reshape(T_pad, D).contiguous()
-        (ge,) = ops.run_uop(k_mg, (_alloc((1, T_pad, c.num_experts_per_tok, int(wg_t.shape[1])), d=d_i),), mp_g[1], hf_m, *rt_outs)
-        (ue,) = ops.run_uop(k_mu, (_alloc((1, T_pad, c.num_experts_per_tok, int(wu_t.shape[1])), d=d_i),), mp_u[1], hf_m, *rt_outs)
-        h_exp_loc, k_t = int(ge.shape[-1]), T_pad * c.num_experts_per_tok
-        k_sw_e = QK.moe_swiglu(h_exp_loc, c.num_experts_per_tok, T_pad, gate_dt=ge.dtype, up_dt=ue.dtype, out_dt=dtypes.float32)
-        (x_mid_f,) = ops.run_uop(k_sw_e, (_alloc((1, k_t, h_exp_loc), d=d_i),), ge.reshape(1, k_t, -1), ue.reshape(1, k_t, -1), T)
-        x_mid = x_mid_f.reshape(1, T_pad, c.num_experts_per_tok, -1)
+        if getenv("GFX900_MOE_DUAL_PREFILL", 1):
+          k_mdu = K.gfx900_moe_q6_dual_swiglu(T_pad, c.num_experts_per_tok, num_experts, int(wg_t.shape[1]), int(wg_t.shape[2]), rb_g, rb_u, mt_rt)
+          (x_mid,) = ops.run_uop(k_mdu, (_alloc((1, T_pad, c.num_experts_per_tok, int(wg_t.shape[1])), d=d_i),), mp_g[1], mp_u[1], hf_m, *rt_outs)
+        else:
+          k_mg = K.gfx900_moe_q6_bn128(T_pad, c.num_experts_per_tok, 1, num_experts, int(wg_t.shape[1]), int(wg_t.shape[2]), rb_g, mt_rt)
+          k_mu = K.gfx900_moe_q6_bn128(T_pad, c.num_experts_per_tok, 1, num_experts, int(wu_t.shape[1]), int(wu_t.shape[2]), rb_u, mt_rt)
+          (ge,) = ops.run_uop(k_mg, (_alloc((1, T_pad, c.num_experts_per_tok, int(wg_t.shape[1])), d=d_i),), mp_g[1], hf_m, *rt_outs)
+          (ue,) = ops.run_uop(k_mu, (_alloc((1, T_pad, c.num_experts_per_tok, int(wu_t.shape[1])), d=d_i),), mp_u[1], hf_m, *rt_outs)
+          h_exp_loc, k_t = int(ge.shape[-1]), T_pad * c.num_experts_per_tok
+          k_sw_e = QK.moe_swiglu(h_exp_loc, c.num_experts_per_tok, T_pad, gate_dt=ge.dtype, up_dt=ue.dtype, out_dt=dtypes.float32)
+          (x_mid_f,) = ops.run_uop(k_sw_e, (_alloc((1, k_t, h_exp_loc), d=d_i),), ge.reshape(1, k_t, -1), ue.reshape(1, k_t, -1), T)
+          x_mid = x_mid_f.reshape(1, T_pad, c.num_experts_per_tok, -1)
       else:
         ge, ue = _moe(p+"ffn_gate_exps.weight", sel, he), _moe(p+"ffn_up_exps.weight", sel, he)
         h_exp_loc, k_t = int(ge.uop.max_shard_shape[-1]), T_pad * c.num_experts_per_tok
