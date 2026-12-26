@@ -10,7 +10,7 @@ from tinygrad.llm.lora import apply_embd_lora, apply_lora
 from tinygrad.llm.runner import LLMRunner, MTPBundle
 from tinygrad.uop.ops import Ops
 from slopkernels.models import kernels as K
-from slopkernels.models.helpers import KV_Q8, embed, make_lin, packed_weights, prefill_sizes, sample
+from slopkernels.models.helpers import KV_Q8, TOPK_SAMPLE, embed, make_lin, packed_weights, prefill_sizes, sample
 from slopkernels.models.qwen4 import kernels as QK
 from slopkernels.specs.ops import rmsnorm, rope_freqs
 from slopkernels.specs.qwen4 import Qwen4Config, ple_hash_ids
@@ -72,10 +72,9 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     if tgt == (9, 0, 0) and x.ndim == 3 and int(x.max_shape[0]) == 1 and int(x.max_shape[1]) in (1, 2, 3, 4) and getenv("GFX900_FAST_DEC", 1):
       T_x = int(x.max_shape[1])
       if (p := packed.get(key)) is not None and p[0] == 8 and p[4] is None and p[2] in (2048, 4096, 8192) and p[3] >= (256 if T_x == 1 else 64):
-        if T_x * (p[2] // 2) * 4 <= 49152:
-          rb = int(prod(int(d0) for d0 in p[1].uop.max_shard_shape))
-          xf = x if x.dtype == dtypes.float32 else x.float()
-          out = ops.run_uop(K.gfx900_q8_lds_gemv(p[3], p[2], rb, T_x), (_alloc((1, T_x, p[3]), d=p[1].device),), p[1], xf)[0]
+        rb = int(prod(int(d0) for d0 in p[1].uop.max_shard_shape))
+        xf = x if x.dtype == dtypes.float32 else x.float()
+        out = ops.run_uop(K.gfx900_q8_lds_gemv(p[3], p[2], rb, T_x), (_alloc((1, T_x, p[3]), d=p[1].device),), p[1], xf)[0]
       elif key not in packed and (w := weights.get(key)) is not None and w.ndim == 2 and w.uop.axis is None and w.dtype in (dtypes.float32, dtypes.bfloat16):
         out_f, in_f = int(w.shape[0]), int(w.shape[1])
         if in_f % 512 == 0 and out_f % 2 == 0:
@@ -584,6 +583,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       lg_d = _lin("output.weight", h_head)[:, 0].float()
       out_d = sample(lg_d, _pipe_to(temperature, lg_d.device), c.vocab_size)
     out_d = Tensor(out_d.uop.after(dh_st))
+    if isinstance(out_d.device, str) and out_d.device.startswith("AMD"): return out_d
     return out_d.to("CPU") if out_d.dtype != dtypes.int32 else _pipe_to(out_d, t_in.device)
 
   def _mtp_post(x_all:Tensor, xn:Tensor, e_raw:Tensor, start_pos:int|UOp, T:int|UOp, T_pad:int) -> tuple[Tensor, list[UOp]]:
@@ -613,6 +613,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     if isinstance(out_dev, tuple): lg = lg.to(out_dev[0])
     out_tok = sample(lg, _pipe_to(temperature, lg.device), c.vocab_size)
     if deps: out_tok = Tensor(out_tok.uop.after(*deps))
+    if isinstance(out_tok.device, str) and out_tok.device.startswith("AMD"): return out_tok
     if T_pad > 1 and amd_pipe: return out_tok
     return out_tok.to("CPU") if out_tok.dtype != dtypes.int32 else _pipe_to(out_tok, tokens_dev if tokens_dev is not None else dev)
 
@@ -666,6 +667,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
                        *(_make_stage_mid(d_st, blks) for d_st, blks in stages[1:-1]),
                        _make_stage_last(stages[-1][1])]
 
+
   mtp_bundle: MTPBundle|None = None
   if has_mtp:
     assert mtp_pending_h is not None and mtp_verify_h is not None and mtp_draft_h is not None
@@ -680,8 +682,17 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       t_in = tokens.to(dev)
       return _mtp_block(t_in, mtp_draft_h, start_pos, 1, 1, compute_head=True, temperature=temperature)
 
+    def _make_draft2(k:int) -> TinyJit:
+      def _draft2_fn(tokens:Tensor, temperature:Tensor, start_pos:int|UOp, start_pos2:int|UOp) -> tuple[Tensor, Tensor]:
+        t_in, temp_d = tokens.to(dev), _pipe_to(temperature, out_dev).realize()
+        h_in = mtp_verify_h[:, :k].contiguous()
+        d1 = _mtp_block(t_in, h_in, start_pos, k, k, compute_head=True, temperature=temp_d).realize()
+        d2 = _mtp_block(_pipe_to(d1, dev), mtp_draft_h, start_pos2, 1, 1, compute_head=True, temperature=temp_d).realize()
+        return d1, d2
+      return TinyJit(_draft2_fn)
+
     def _make_verify(T_ver:int) -> TinyJit:
-      def _ver_fn(tokens:Tensor, temperature:Tensor, start_pos:int|UOp) -> Tensor:
+      def _ver_fn(tokens:Tensor, temperature:Tensor, start_pos:int|UOp) -> tuple[Tensor, ...]:
         t_in = tokens.to(dev)
         x_all, xn_all, _ = _run_trunk(t_in, T_ver, T_ver, start_pos, save_snaps=True, keep_all_last=True)
         assert x_all is not None
@@ -692,12 +703,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         lg_all = _lin("output.weight", h_out).float()  # (1, T_ver, vocab_pad)
         temp_d = _pipe_to(temperature, lg_all.device)
         outs = [sample(lg_all[:, ti].contiguous(), temp_d, c.vocab_size) for ti in range(T_ver)]
-        if outs[0].dtype == dtypes.int32:
-          out_ver = Tensor.cat(*(o.contiguous() for o in outs), dim=1).contiguous()  # (1, T_ver) int32
-        else:
-          out_ver = Tensor.stack(*(o.contiguous() for o in outs), dim=0).contiguous()  # (T_ver, 2, 512) uint32
-        out_ver = Tensor(out_ver.uop.after(vh_st))
-        return out_ver.to("CPU")
+        outs[0] = Tensor(outs[0].uop.after(vh_st))
+        return tuple(outs)
       return TinyJit(_ver_fn)
 
     def _make_rollback(slot:int) -> TinyJit:
@@ -715,11 +722,12 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
 
     draft_jits = {k: _make_draft(k) for k in range(1, max_draft + 2)}
     draft_chain_jit = TinyJit(_draft_chain_fn) if max_draft >= 2 else None
+    draft2_jits = {k: _make_draft2(k) for k in range(1, max_draft + 2)} if max_draft >= 2 and not TOPK_SAMPLE.value else None
     verify_jits = {T_v: _make_verify(T_v) for T_v in range(2, max_draft + 2)}
     rollback_jits = {s: _make_rollback(s) for s in range(max_draft)}
     sync_pending_jits = {s: _make_sync_pending(s) for s in range(max_draft + 1)}
     tok_dev = dev if isinstance(dev, str) else dev[0]
-    mtp_bundle = MTPBundle(max_draft, draft_jits, draft_chain_jit, verify_jits, rollback_jits, sync_pending_jits, tok_dev)
+    mtp_bundle = MTPBundle(max_draft, draft_jits, draft_chain_jit, verify_jits, rollback_jits, sync_pending_jits, tok_dev, draft2_jits=draft2_jits)
 
   def _write_ple(pt:GGUFPackedTable, li:int, tokens:list[int], sp:int, n_toks:int, chunk_size:int):
     pt.write(sp, ple_hash_ids(tokens, sp, n_toks, c, li), c.max_context + chunk_size)

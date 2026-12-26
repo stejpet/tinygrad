@@ -328,5 +328,83 @@ class TestQwen4TrackA(unittest.TestCase):
       self.assertIn(("timeline", "NULL:1"), [bname(c.src[0]) for c in qs2[("NULL:1", "COPY:0")] if c.op is Ops.STORE])
       self.assertNotIn(("slots", "NULL:2"), [bname(c.src[0].src[0]) for c in qs2[("NULL:1", "COPY:0")] if c.op is Ops.BACKEDGE])
 
+  def test_mtp_draft2_and_tuple_verify(self):
+    from tinygrad import TinyJit, UOp
+    from tinygrad.llm.runner import MTPBundle
+    VOCAB = 64
+    class _JitMTP:
+      def __init__(self, bias:int):
+        self.state = Tensor([0], dtype=dtypes.int32).realize()
+        self.snaps = [Tensor([0], dtype=dtypes.int32).realize(), Tensor([0], dtype=dtypes.int32).realize()]
+        self.bias, self.draft2_calls, self.draft_chain_calls = bias, 0, 0
+      def _next(self, st:Tensor, tok:Tensor, pos:Tensor) -> Tensor:
+        return ((st * 31 + tok * 17 + pos * 7 + 13) % 997).cast(dtypes.int32).contiguous()
+      def _pred(self, st:Tensor, bias:int=0) -> Tensor:
+        return ((st * 13 + 5 + bias) % VOCAB).cast(dtypes.int32).reshape(1, 1).contiguous()
+      def runner(self, with_mtp:bool=True) -> LLMRunner:
+        def _step(tokens:Tensor, temp:Tensor, sp:UOp) -> Tensor:
+          sp_t = Tensor(sp)
+          st = sp_t.eq(0).where(Tensor([0], dtype=dtypes.int32), self.state)
+          for i in range(tokens.shape[1]): st = self._next(st, tokens[0, i:i+1], sp_t + i)
+          return Tensor(self._pred(st).uop.after(self.state.assign(st).uop))
+        if not with_mtp: return LLMRunner({1: TinyJit(_step)}, {}, max_context=64, recurrent=True)
+        def _mk_d1(k:int):
+          return TinyJit(lambda tokens, temp, sp: self._pred(self._next(self.state, tokens[0, k-1:k], Tensor(sp) + (k - 1)), self.bias))
+        def _mk_d2(k:int):
+          def _fn(tokens:Tensor, temp:Tensor, sp:UOp, sp2:UOp) -> tuple[Tensor, Tensor]:
+            self.draft2_calls += 1
+            st1 = self._next(self.state, tokens[0, k-1:k], Tensor(sp) + (k - 1)).realize()
+            d1 = self._pred(st1, self.bias).realize()
+            st2 = self._next(st1, d1[0, 0:1], Tensor(sp2)).realize()
+            return d1, self._pred(st2).realize()
+          return TinyJit(_fn)
+        def _dchain(tokens:Tensor, temp:Tensor, sp:UOp) -> Tensor:
+          self.draft_chain_calls += 1
+          return self._pred(self._next(self.state, tokens[0, 0:1], Tensor(sp)))
+        def _mk_ver(tv:int):
+          def _fn(tokens:Tensor, temp:Tensor, sp:UOp) -> tuple[Tensor, ...]:
+            sp_t, st, outs, deps = Tensor(sp), self.state, [], []
+            for i in range(tv):
+              st = self._next(st, tokens[0, i:i+1], sp_t + i)
+              if i < tv - 1: deps.append(self.snaps[i].assign(st).uop)
+              outs.append(self._pred(st))
+            deps.append(self.state.assign(st).uop)
+            outs[0] = Tensor(outs[0].uop.after(*deps))
+            return tuple(outs)
+          return TinyJit(_fn)
+        bundle = MTPBundle(
+          max_draft=2, draft_jits={k: _mk_d1(k) for k in (1, 2, 3)}, draft_chain_jit=TinyJit(_dchain),
+          verify_jits={tv: _mk_ver(tv) for tv in (2, 3)},
+          rollback_jits={s: TinyJit(lambda s=s: self.state.assign(self.snaps[s]).realize()) for s in (0, 1)},
+          sync_pending_jits={s: (lambda: None) for s in (0, 1, 2)}, tok_dev=Device.DEFAULT,
+          draft2_jits={k: _mk_d2(k) for k in (1, 2, 3)},
+        )
+        return LLMRunner({1: TinyJit(_step)}, {}, max_context=64, recurrent=True, mtp=bundle)
+    prompt = [3, 7, 11, 5]
+    ref_gen = _JitMTP(0).runner(with_mtp=False).generate(list(prompt), checkpoint=False)
+    ref_toks = [next(ref_gen) for _ in range(18)]
+    for bias in (0, 1):
+      m = _JitMTP(bias)
+      r = m.runner(with_mtp=True)
+      r.warmup()
+      gen = r.generate(list(prompt), checkpoint=False)
+      self.assertEqual([next(gen) for _ in range(18)], ref_toks)
+      self.assertGreater(m.draft2_calls, 0)
+      self.assertEqual(m.draft_chain_calls, 2)  # warmup only; greedy MTP=2 uses fused draft2_jits
+
+  def test_gfx900_q8_lds_gemv_chunked_k_spec(self):
+    import re
+    from slopkernels.models import kernels as K
+    for out_f, in_f in ((260, 8192), (256, 8192), (2048, 4096), (8192, 4096), (248320, 2048)):
+      rb = out_f * (in_f // 32) * 34
+      for T in (1, 2, 3, 4):
+        u = K.gfx900_q8_lds_gemv(out_f, in_f, rb, T)
+        custom = [x.arg.code for x in u.toposort(enter_calls=True) if hasattr(x.arg, "code") and "_xl[" in x.arg.code]
+        self.assertEqual(len(custom), 1)
+        m = re.search(r"_xl\[(\d+)\]", custom[0])
+        self.assertIsNotNone(m)
+        lds_bytes = int(m.group(1)) * 4
+        self.assertLessEqual(lds_bytes, 16384, f"LDS > 16 KiB for ({out_f}, {in_f}, T={T}): {lds_bytes}")
+
 if __name__ == "__main__":
   unittest.main()

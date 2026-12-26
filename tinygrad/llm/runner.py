@@ -141,13 +141,20 @@ def _sample_from_dist(idxs:np.ndarray, probs:np.ndarray, rng:np.random.Generator
   r = float(rng.random()) if rng is not None else random.random()
   return int(idxs[min(int(np.searchsorted(cumsum, r, side="right")), idxs.size - 1)])
 
+def _realize_ret(x):
+  if isinstance(x, (tuple, list)): Tensor.realize(*(t for t in x if isinstance(t, Tensor)))
+  elif isinstance(x, Tensor): x.realize()
+  return x
+
 class MTPBundle:
   def __init__(self, max_draft:int, draft_jits:dict[int, _TinyJit], draft_chain_jit:_TinyJit|None,
                verify_jits:dict[int, _TinyJit], rollback_jits:dict[int, _TinyJit],
-               sync_pending_jits:dict[int, _TinyJit], tok_dev:str):
+               sync_pending_jits:dict[int, _TinyJit], tok_dev:str,
+               draft2_jits:dict[int, _TinyJit]|None=None):
     self.max_draft = max_draft
     self.draft_jits = draft_jits
     self.draft_chain_jit = draft_chain_jit
+    self.draft2_jits = draft2_jits
     self.verify_jits = verify_jits
     self.rollback_jits = rollback_jits
     self.sync_pending_jits = sync_pending_jits
@@ -287,11 +294,14 @@ class LLMRunner:
             self._checkpoints.clear()
     if self.mtp is not None and self.max_context >= 16:
       v_sp = UOp.variable("start_pos", 0, self.max_context - 1)
+      v_sp2 = UOp.variable("start_pos2", 0, self.max_context - 1)
       temp = Tensor([0.0])
       for _ in range(2):
-        for k, dj in self.mtp.draft_jits.items(): dj(self._mtp_tok_tensor([0] * k), temp, v_sp.bind(1)).realize()
-        if self.mtp.draft_chain_jit is not None: self.mtp.draft_chain_jit(self._mtp_tok_tensor([0]), temp, v_sp.bind(2)).realize()
-        for T_v, vj in self.mtp.verify_jits.items(): vj(self._mtp_tok_tensor([0] * T_v), temp, v_sp.bind(1)).realize()
+        for k, dj in self.mtp.draft_jits.items(): _realize_ret(dj(self._mtp_tok_tensor([0] * k), temp, v_sp.bind(1)))
+        if self.mtp.draft_chain_jit is not None: _realize_ret(self.mtp.draft_chain_jit(self._mtp_tok_tensor([0]), temp, v_sp.bind(2)))
+        if self.mtp.draft2_jits is not None:
+          for k, d2j in self.mtp.draft2_jits.items(): _realize_ret(d2j(self._mtp_tok_tensor([0] * k), temp, v_sp.bind(1), v_sp2.bind(1 + k)))
+        for T_v, vj in self.mtp.verify_jits.items(): _realize_ret(vj(self._mtp_tok_tensor([0] * T_v), temp, v_sp.bind(1)))
         for rj in self.mtp.rollback_jits.values(): rj()
         for sj in self.mtp.sync_pending_jits.values(): sj()
       self._cached_tokens.clear()
@@ -307,7 +317,9 @@ class LLMRunner:
                cancelled:Callable[[], bool]|None=None, checkpoint:bool=True):
     max_cs = self._buckets[-1] if self._buckets else 1
     chunk_size = min(chunk_size, max_cs) if chunk_size is not None else max_cs
+    default_dev = Device.canonicalize(Device.DEFAULT)
     v_start_pos = UOp.variable("start_pos", 0, self.max_context - 1)
+    v_start_pos2 = UOp.variable("start_pos2", 0, self.max_context - 1)
     v_toks = {cs: UOp.variable("toks", 1, cs) for cs in self._buckets}
     temp = Tensor([temperature])
     if self.recurrent:
@@ -358,32 +370,38 @@ class LLMRunner:
           else:
             depth = mtp.max_draft
           depth = min(depth, self.max_context - start_pos - 2)
-          # 1. Draft token 1 (also catches up blk.40 KV for any accepted drafts from previous step!)
+          # 1. Draft token(s) (also catches up blk.40 KV for any accepted drafts from previous step!)
           k_catch = mtp_prev_acc + 1
           d_in_toks = [*mtp_prev_toks, tokens[-1]]
           d_pos = start_pos - mtp_prev_acc
-          d1_out = mtp.draft_jits[k_catch](self._mtp_tok_tensor(d_in_toks), temp, v_start_pos.bind(d_pos)).realize()
-          use_cands = d1_out.dtype != dtypes.int32
           draft_toks: list[int] = []
           draft_dists: list[tuple[np.ndarray, np.ndarray]] = []
-          if use_cands:
-            d1_idxs, d1_probs = _cands_dist(d1_out.numpy(), temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p)
-            d1_tok = _sample_from_dist(d1_idxs, d1_probs)
-            draft_toks.append(d1_tok)
-            draft_dists.append((d1_idxs, d1_probs))
+          if depth >= 2 and is_greedy and mtp.draft2_jits is not None and (out is None or out.dtype == dtypes.int32):
+            d1_out, d2_out = _realize_ret(mtp.draft2_jits[k_catch](
+              self._mtp_tok_tensor(d_in_toks), temp, v_start_pos.bind(d_pos), v_start_pos2.bind(start_pos + 1)))
+            use_cands = False
+            draft_toks = [int(d1_out.item()), int(d2_out.item())]
           else:
-            d1_tok = int(d1_out.item())
-            draft_toks.append(d1_tok)
-          # 2. Optional chained draft token 2 (MTP=2)
-          if depth >= 2 and mtp.draft_chain_jit is not None:
-            d2_out = mtp.draft_chain_jit(self._mtp_tok_tensor([d1_tok]), temp, v_start_pos.bind(start_pos + 1)).realize()
+            d1_out = _realize_ret(mtp.draft_jits[k_catch](self._mtp_tok_tensor(d_in_toks), temp, v_start_pos.bind(d_pos)))
+            use_cands = d1_out.dtype != dtypes.int32
             if use_cands:
-              d2_idxs, d2_probs = _cands_dist(d2_out.numpy(), temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p)
-              d2_tok = _sample_from_dist(d2_idxs, d2_probs)
-              draft_toks.append(d2_tok)
-              draft_dists.append((d2_idxs, d2_probs))
+              d1_idxs, d1_probs = _cands_dist(d1_out.numpy(), temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p)
+              d1_tok = _sample_from_dist(d1_idxs, d1_probs)
+              draft_toks.append(d1_tok)
+              draft_dists.append((d1_idxs, d1_probs))
             else:
-              draft_toks.append(int(d2_out.item()))
+              d1_tok = int(d1_out.item())
+              draft_toks.append(d1_tok)
+            # 2. Optional chained draft token 2 (MTP=2 stochastic or fallback)
+            if depth >= 2 and mtp.draft_chain_jit is not None:
+              d2_out = _realize_ret(mtp.draft_chain_jit(self._mtp_tok_tensor([d1_tok]), temp, v_start_pos.bind(start_pos + 1)))
+              if use_cands:
+                d2_idxs, d2_probs = _cands_dist(d2_out.numpy(), temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p)
+                d2_tok = _sample_from_dist(d2_idxs, d2_probs)
+                draft_toks.append(d2_tok)
+                draft_dists.append((d2_idxs, d2_probs))
+              else:
+                draft_toks.append(int(d2_out.item()))
           # 3. Verify [last_tok, d1, ...] in ONE multi-token weight-reusing trunk pass!
           T_ver = depth + 1
           ver_toks = [tokens[-1], *draft_toks]
@@ -391,12 +409,12 @@ class LLMRunner:
           for write in self.ple_writes: write(cand_seq, start_pos, T_ver, max_cs)
           self._ring_hwm = max(self._ring_hwm, start_pos + T_ver)
           if self.recurrent: self._cached_tokens = []
-          ver_out = mtp.verify_jits[T_ver](self._mtp_tok_tensor(ver_toks), temp, v_start_pos.bind(start_pos)).realize()
+          ver_out = _realize_ret(mtp.verify_jits[T_ver](self._mtp_tok_tensor(ver_toks), temp, v_start_pos.bind(start_pos)))
           # 4. Lossless verification (greedy exact match OR stochastic exact rejection sampling)
           step = []
           n_acc = 0
           if use_cands:
-            ver_np = ver_out.numpy()  # (T_ver, 2, 512)
+            ver_np = [o.numpy() for o in ver_out] if isinstance(ver_out, (tuple, list)) else ver_out.numpy()
             for j in range(depth):
               p_idxs, p_probs = _cands_dist(ver_np[j], temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p)
               dj = draft_toks[j]
@@ -425,7 +443,7 @@ class LLMRunner:
               pb_idxs, pb_probs = _cands_dist(ver_np[depth], temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p)
               step.append(_sample_from_dist(pb_idxs, pb_probs))
           else:
-            ver_ids = [int(x) for x in ver_out.numpy().reshape(-1)]
+            ver_ids = [int(o.item()) for o in ver_out] if isinstance(ver_out, (tuple, list)) else [int(x) for x in ver_out.numpy().reshape(-1)]
             for j in range(depth):
               if draft_toks[j] == ver_ids[j]:
                 step.append(draft_toks[j]); n_acc += 1
@@ -553,10 +571,10 @@ class LLMRunner:
           keep_acc = max(0, mtp_step_yielded - 1)
           if keep_acc < mtp_step_depth: mtp.rollback_jits[keep_acc]()
           if keep_acc > 0:
-            mtp.draft_jits[keep_acc](self._mtp_tok_tensor(mtp_prev_toks[:keep_acc]), temp, v_start_pos.bind(mtp_prev_pos)).realize()
+            _realize_ret(mtp.draft_jits[keep_acc](self._mtp_tok_tensor(mtp_prev_toks[:keep_acc]), temp, v_start_pos.bind(mtp_prev_pos)))
           mtp.sync_pending_jits[keep_acc]()
         elif mtp_prev_acc > 0:
-          mtp.draft_jits[mtp_prev_acc](self._mtp_tok_tensor(mtp_prev_toks), temp, v_start_pos.bind(mtp_prev_pos)).realize()
+          _realize_ret(mtp.draft_jits[mtp_prev_acc](self._mtp_tok_tensor(mtp_prev_toks), temp, v_start_pos.bind(mtp_prev_pos)))
           mtp.sync_pending_jits[mtp_prev_acc]()
         elif self.mtp_stats["steps"] > 0:
           mtp.sync_pending_jits[0]()
