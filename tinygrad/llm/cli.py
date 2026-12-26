@@ -65,6 +65,7 @@ class FallbackTemplate:
       elif isinstance(content, list):
         for c in content:
           if c["type"] == "text": out += c["text"]
+          elif c["type"] in ("image", "image_url"): out += "<|vision_start|><|image_pad|><|vision_end|>"
           else: raise RuntimeError(f"unhandled type: {c['type']}")
       elif content is not None: raise RuntimeError(f"unknown content type: {type(content)}")
       out += self.end_turn()
@@ -102,6 +103,12 @@ def main():
   parser.add_argument("--kv_quant", choices=("f16", "q8_0"), default=None, help="KV cache quantization (f16 or q8_0; overrides KV_Q8)")
   parser.add_argument("--lora", action="append", default=None, metavar="PATH[:SCALE]",
                       help="LoRA adapter GGUF file or PEFT dir, optionally with :scale (repeatable or comma-separated)")
+  parser.add_argument("--mmproj", default=None, metavar="PATH",
+                      help="Multimodal vision projector GGUF file (e.g. mmproj-F16.gguf)")
+  parser.add_argument("--image-min-tokens", dest="image_min_tokens", type=int, default=1024,
+                      help="Minimum merged image tokens per image (default 1024)")
+  parser.add_argument("--image-max-tokens", dest="image_max_tokens", type=int, default=1120,
+                      help="Maximum merged image tokens per image (default 1120)")
   args = parser.parse_args()
   chat_template_kwargs: dict[str, Any] = {}
   if args.chat_template_kwargs:
@@ -184,11 +191,22 @@ def main():
     if model.spec_jit is not None: jits["spec"] = model.spec_jit
     return jit_save(jits, args.export, metadata, refs={**refs, "caches":caches})
 
+  mmproj = None
+  if args.mmproj:
+    from tinygrad.llm.mmproj import Qwen3VLVisionEncoder
+    mm_st = time.perf_counter()
+    first_dev = nn.state.get_parameters(model)[0].device
+    mm_dev = first_dev[0] if isinstance(first_dev, tuple) else first_dev
+    mmproj = Qwen3VLVisionEncoder.from_gguf(args.mmproj, device=mm_dev,
+                                            min_tokens=args.image_min_tokens, max_tokens=args.image_max_tokens, gfx900_kernels=getattr(model, "vision_kernels", None))
+    print(f"loaded mmproj \"{args.mmproj}\" ({mmproj.cfg.projector_type}, {mmproj.cfg.n_layers}L, dim={mmproj.cfg.dim}) "
+          f"on {mmproj.device} in {time.perf_counter()-mm_st:.2f}s (image tokens {args.image_min_tokens}..{args.image_max_tokens})")
+
   # start server
   if args.serve:
     LLMServer((args.host, args.serve), model, model_name, tok, template,
               default_temp=args.temp, default_top_p=args.top_p, default_top_k=args.top_k, default_min_p=args.min_p,
-              api_key=args.api_key, chat_template_kwargs=chat_template_kwargs).serve_forever()
+              api_key=args.api_key, chat_template_kwargs=chat_template_kwargs, mmproj=mmproj).serve_forever()
 
   # do benchmark
   if args.benchmark is not None:

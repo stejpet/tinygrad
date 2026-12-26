@@ -1,13 +1,15 @@
 from __future__ import annotations
 import functools
 from typing import Callable, Sequence
-from tinygrad import Tensor, TinyJit, UOp, dtypes
+from tinygrad import Device, Tensor, TinyJit, UOp, dtypes
+from tinygrad.device import Buffer
 from tinygrad.dtype import DType
 from tinygrad.helpers import getenv, prod, round_up, unwrap
 from tinygrad.llm import ops
 from tinygrad.llm.gguf import GGUFPackedTable, find_packed
 from tinygrad.llm.lora import apply_embd_lora, apply_lora
-from tinygrad.llm.runner import LLMRunner, MTPBundle
+from tinygrad.llm.mmproj import compute_mrope_table
+from tinygrad.llm.runner import LLMRunner, MTPBundle, _tensor_buffers
 from tinygrad.uop.ops import Ops
 from slopkernels.models import kernels as K
 from slopkernels.models.helpers import KV_Q8, TOPK_SAMPLE, embed, make_lin, packed_weights, prefill_sizes, sample
@@ -237,14 +239,18 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     if (lr := loras.get("token_embd.weight")) is not None: x0 = apply_embd_lora(t_in, x0, lr)
     return x0
 
+  def _embed_from_x0(x0:Tensor, T:int|UOp, T_pad:int) -> tuple[Tensor, Tensor]:
+    h_dt = dtypes.half if T_pad >= 16 and T_pad % 16 == 0 else dtypes.float32
+    k_init = QK.hc_res_norm(C_hc, D, T_pad, mode=2, eps=c.norm_eps, x_dt=x0.dtype, w_dt=w_a0_dev.dtype, xn_dt=h_dt)
+    x, xn = ops.run_uop(k_init, (_alloc((1, T_pad, C_hc, D), d=dev), _alloc((1, T_pad, C_hc * D), h_dt, d=dev)), x0, w_a0_dev, T)
+    return x, xn
+
   def _embed(tokens:Tensor) -> tuple[Tensor, Tensor, Tensor, int|UOp, int]:
     T, T_pad = tokens.shape[1], int(tokens.max_shape[1])
     symbolic = isinstance(T, UOp)
-    h_dt = dtypes.half if T_pad >= 16 and T_pad % 16 == 0 else dtypes.float32
     t_in = (tokens.pad_to((1, T_pad)) if symbolic else tokens).to(dev)
     x0 = _embed_toks(t_in, T, T_pad)
-    k_init = QK.hc_res_norm(C_hc, D, T_pad, mode=2, eps=c.norm_eps, x_dt=x0.dtype, w_dt=w_a0_dev.dtype, xn_dt=h_dt)
-    x, xn = ops.run_uop(k_init, (_alloc((1, T_pad, C_hc, D), d=dev), _alloc((1, T_pad, C_hc * D), h_dt, d=dev)), x0, w_a0_dev, T)
+    x, xn = _embed_from_x0(x0, T, T_pad)
     return x, xn, x0, T, T_pad
 
   def _attn_sub(i:int, p:str, h:Tensor, d_i:str|tuple[str, ...], frq_t:Tensor, T:int|UOp, T_pad:int, h_dt:DType, start_pos:int|UOp) -> Tensor:
@@ -510,17 +516,19 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       else: x, xn = ops.run_uop(k_mr, (_alloc((1, T_pad, C_hc, D), d=d_i), _alloc((1, T_pad, C_hc * D), xn_next_dt, d=d_i)), *mr_in)
     return x, xn
 
-  def _run_trunk(t_in:Tensor, T:int|UOp, T_pad:int, start_pos:int|UOp, save_snaps:bool=False,
-                 keep_all_last:bool=False) -> tuple[Tensor|None, Tensor, Tensor]:
-    h_dt = dtypes.half if T_pad >= 16 and T_pad % 16 == 0 else dtypes.float32
-    x0 = _embed_toks(t_in, T, T_pad)
-    k_init = QK.hc_res_norm(C_hc, D, T_pad, mode=2, eps=c.norm_eps, x_dt=x0.dtype, w_dt=w_a0_dev.dtype, xn_dt=h_dt)
-    x, xn = ops.run_uop(k_init, (_alloc((1, T_pad, C_hc, D), d=dev), _alloc((1, T_pad, C_hc * D), h_dt, d=dev)), x0, w_a0_dev, T)
+  def _run_trunk_x0(x0:Tensor, T:int|UOp, T_pad:int, start_pos:int|UOp, save_snaps:bool=False,
+                    keep_all_last:bool=False) -> tuple[Tensor|None, Tensor, Tensor]:
+    x, xn = _embed_from_x0(x0, T, T_pad)
     x, xn = _run_blocks(x, xn, range(c.n_blk), start_pos, T, T_pad, save_snaps=save_snaps, keep_all_last=keep_all_last)
     if xn.device != out_dev:
       xn = _pipe_to(xn, out_dev)
       if keep_all_last: x = _pipe_to(x, out_dev)
     return (x if keep_all_last else None), xn, x0
+
+  def _run_trunk(t_in:Tensor, T:int|UOp, T_pad:int, start_pos:int|UOp, save_snaps:bool=False,
+                 keep_all_last:bool=False) -> tuple[Tensor|None, Tensor, Tensor]:
+    x0 = _embed_toks(t_in, T, T_pad)
+    return _run_trunk_x0(x0, T, T_pad, start_pos, save_snaps=save_snaps, keep_all_last=keep_all_last)
 
   def _mtp_block(t_in:Tensor|None, h_in:Tensor, start_pos:int|UOp, T:int|UOp, T_pad_d:int, compute_head:bool,
                  temperature:Tensor|None=None, e_raw:Tensor|None=None) -> Tensor:
@@ -633,7 +641,36 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     for i, d_i in enumerate(layer_devs):
       if stages and stages[-1][0] == d_i: stages[-1][1].append(i)
       else: stages.append((d_i, [i]))
+  def _embed_toks_pub(tokens:Tensor, T:int|UOp) -> Tensor:
+    T_pad = int(tokens.max_shape[1])
+    t_in = tokens.to(dev)
+    return _embed_toks(t_in, T, T_pad).realize()
+
+  def _embd_step(x0:Tensor, temperature:Tensor, start_pos:int|UOp, T:int|UOp) -> Tensor:
+    T_pad = int(x0.max_shape[1])
+    x0_d = x0.shard(dev) if sharded and x0.device != dev else (x0 if x0.device == dev else x0.to(dev))
+    x_all, xn, x0_r = _run_trunk_x0(x0_d, T, T_pad, start_pos, save_snaps=False, keep_all_last=has_mtp)
+    deps: list[UOp]|None = None
+    if has_mtp:
+      assert x_all is not None
+      xn, deps = _mtp_post(x_all, xn, x0_r, start_pos, T, T_pad)
+    return _head(xn, temperature, T_pad, x0.device, deps=deps)
+
+  mrope_sections = tuple(int(x) for x in kv.get("qwen4exp.rope.dimension_sections", (11, 11, 10, 0)))
+  def _set_mrope(image_spans:Sequence[tuple[int, int, int]]|None, prompt_len:int=0) -> None:
+    if c.rope_dim <= 0: return
+    tbl = compute_mrope_table(f_len, image_spans or (), rope_dim=c.rope_dim, sections=mrope_sections, theta=c.rope_theta)
+    raw = memoryview(tbl).cast("B")
+    for frq_t in frq_by_dev.values():
+      for b in _tensor_buffers(frq_t):
+        b.ensure_allocated()
+        if Device.DEFAULT == "NULL" or (isinstance(b.device, str) and b.device.startswith("NULL")): continue
+        b.allocator.dev.synchronize()
+        if (host := b._host_mv()) is not None: host[:] = raw
+        else: b.copy_from(Buffer("NPY", b.nbytes, opaque=raw))
+
   pipe_stage_fxns: list[Callable]|None = None
+  embd_stage0_fxn: Callable|None = None
   if amd_pipe and len(stages) >= 2 and len(stages) == len({d for d, _ in stages}):
     def _make_stage0(blks:list[int]) -> Callable:
       def _s0(tokens:Tensor, start_pos:int|UOp) -> tuple[Tensor, ...]:
@@ -641,6 +678,14 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         x, xn = _run_blocks(x, xn, blks, start_pos, T, T_pad)
         return (x, xn, x0) if has_mtp else (x, xn)
       return _s0
+    def _make_embd_stage0(blks:list[int]) -> Callable:
+      def _es0(x0:Tensor, start_pos:int|UOp, T:int|UOp) -> tuple[Tensor, ...]:
+        T_pad = int(x0.max_shape[1])
+        x, xn = _embed_from_x0(x0, T, T_pad)
+        x, xn = _run_blocks(x, xn, blks, start_pos, T, T_pad)
+        return (x, xn, x0) if has_mtp else (x, xn)
+      return _es0
+    embd_stage0_fxn = _make_embd_stage0(stages[0][1])
     def _make_stage_mid(d_st:str, blks:list[int]) -> Callable:
       if has_mtp:
         def _sm_mtp(x:Tensor, xn:Tensor, x0:Tensor, start_pos:int|UOp, T:int|UOp) -> tuple[Tensor, Tensor, Tensor]:
@@ -742,4 +787,6 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   return LLMRunner({cs: TinyJit(_step) for cs in (1, *cs_list)}, runner_weights, c.max_context, recurrent=True, caches=caches,
                    ple_writes=ple_writes, recurrent_states=rec_state_tensors,
                    pipe_stages=len(stages) if pipe_stage_fxns is not None else (len(unique_devs) if amd_pipe else 1),
-                   pipe_out_dev=out_dev if amd_pipe else None, pipe_stage_fxns=pipe_stage_fxns, mtp=mtp_bundle)
+                   pipe_out_dev=out_dev if amd_pipe else None, pipe_stage_fxns=pipe_stage_fxns, mtp=mtp_bundle,
+                   embed_toks_fn=_embed_toks_pub, embd_stage0_fxn=embd_stage0_fxn, embd_step_fxn=_embd_step, set_mrope_fn=_set_mrope,
+                   vision_kernels=(K.gfx900_gemm_dense, K.gfx900_vit_flash_attn) if tgt == (9, 0, 0) else None)
