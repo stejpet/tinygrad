@@ -18,7 +18,7 @@ def check_supported(arch:str, device:str|tuple[str, ...]|None) -> None:
 
 def load_model(arch:str, kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_sizes:tuple[int, ...]|None=None,
                ple_entry:tuple[Tensor, tuple[int, ...], int]|None=None,
-               loras:dict[str, tuple[Tensor, Tensor, Tensor]]|None=None, mtp:int=0) -> LLMRunner:
+               loras:dict[str, tuple[Tensor, Tensor, Tensor]]|None=None, mtp:int=0, n_slots:int=1) -> LLMRunner:
   check_supported(arch, weights["token_embd.weight"].device)
   extra: dict = {}
   if ple_entry is not None: extra["ple_entry"] = ple_entry
@@ -26,4 +26,7 @@ def load_model(arch:str, kv:dict, weights:dict[str, Tensor], max_context:int|Non
     if arch != "qwen4exp": raise NotImplementedError(f"slopkernels.models ({arch}) does not support LoRA adapters yet")
     extra["loras"] = loras
   if mtp and arch == "qwen4exp": extra["mtp"] = mtp
+  if n_slots > 1:
+    if arch != "qwen4exp": raise NotImplementedError(f"slopkernels.models ({arch}) does not support n_slots > 1 yet")
+    extra["n_slots"] = n_slots
   return MODELS[arch](kv, weights, max_context=max_context, chunk_sizes=chunk_sizes, **extra)

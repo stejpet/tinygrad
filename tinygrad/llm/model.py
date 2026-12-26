@@ -1294,7 +1294,8 @@ class Transformer(LLMRunner):
   @staticmethod
   def from_gguf(gguf:Tensor|str|pathlib.Path|tuple[dict, dict], max_context:int|None=None, realize=bool(getenv("REALIZE", 0)),
                 shard:int=1, draft:Tensor|str|pathlib.Path|tuple[dict, dict]|None=None, n_draft:int=3,
-                pipeline:int|tuple[int, ...]=1, loras:list[tuple[pathlib.Path|str|Tensor, float]]|None=None, mtp:int|None=None) -> tuple[Transformer|LLMRunner, dict]:
+                pipeline:int|tuple[int, ...]=1, loras:list[tuple[pathlib.Path|str|Tensor, float]]|None=None, mtp:int|None=None,
+                n_slots:int=1) -> tuple[Transformer|LLMRunner, dict]:
     load_model: Callable|None = None
     if SLOP == 2:
       assert draft is None, "SLOP=2 is not supported with draft"
@@ -1341,7 +1342,7 @@ class Transformer(LLMRunner):
       shard_map = {name: rules[k] for name in entries if (k:=re.sub(r"^blk\.\d+\.", "", name)) in rules}
     num_blocks_load = kv[f'{arch}.block_count'] - kv.get(f'{arch}.nextn_predict_layers', 0)
     mtp_depth = getenv("MTP", 0) if mtp is None else mtp
-    keep_mtp = mtp_depth > 0 and arch == 'qwen4exp' and kv.get(f'{arch}.nextn_predict_layers', 0) > 0 and load_model is not None and shard == 1
+    keep_mtp = mtp_depth > 0 and n_slots == 1 and arch == 'qwen4exp' and kv.get(f'{arch}.nextn_predict_layers', 0) > 0 and load_model is not None and shard == 1
     if draft is None and not keep_mtp:
       entries = {k: v for k, v in entries.items() if not k.startswith('nextn.') and (not k.startswith('blk.') or int(k.split('.')[1]) < num_blocks_load)}
     pipe_splits: tuple[int, ...] = (tuple(pipeline) if isinstance(pipeline, (tuple, list)) else
@@ -1379,9 +1380,11 @@ class Transformer(LLMRunner):
         eff_shard_map = {k: v for k, v in ((k, ep_axis if ep and '_exps.' in k else v) for k, v in shard_map.items()) if v is not None}
         lora_map = load_loras(loras, devices=devices, shard_map=eff_shard_map, repeats=repeats, target_shapes=target_shapes)
     if load_model is not None:
-      m = load_model(arch, kv, state_dict, max_context=max_context, ple_entry=ple_entry, loras=lora_map or None, mtp=mtp_depth if keep_mtp else 0)
+      m = load_model(arch, kv, state_dict, max_context=max_context, ple_entry=ple_entry, loras=lora_map or None,
+                     mtp=mtp_depth if keep_mtp else 0, n_slots=n_slots)
       if realize: Tensor.realize(*(s.replace(s.contiguous()) for s in nn.state.get_parameters(m)))
       return m, kv
+    if n_slots > 1: raise NotImplementedError("n_slots > 1 requires SLOP=2 with a supported model architecture")
 
     hc = HCConfig(kv[f'{arch}.hyper_connection.count'], kv.get(f'{arch}.hyper_connection.sinkhorn_iterations', 0),
                   kv.get(f'{arch}.hyper_connection.epsilon', 0.0),

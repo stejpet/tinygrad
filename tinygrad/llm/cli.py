@@ -102,7 +102,10 @@ def main():
   parser.add_argument("--kv_quant", choices=("f16", "q8_0"), default=None, help="KV cache quantization (f16 or q8_0; overrides KV_Q8)")
   parser.add_argument("--lora", action="append", default=None, metavar="PATH[:SCALE]",
                       help="LoRA adapter GGUF file or PEFT dir, optionally with :scale (repeatable or comma-separated)")
+  parser.add_argument("--parallel", "-np", type=int, default=1,
+                      help="Number of parallel request slots for continuous batching (default 1)")
   args = parser.parse_args()
+  if args.parallel < 1: parser.error("--parallel/-np must be at least 1")
   chat_template_kwargs: dict[str, Any] = {}
   if args.chat_template_kwargs:
     chat_template_kwargs = json.loads(args.chat_template_kwargs)
@@ -147,7 +150,7 @@ def main():
     else:
       draft = ggufs[1] if args.draft else None
       model, kv = Transformer.from_gguf(ggufs[0], args.max_context, shard=args.shard, draft=draft, n_draft=args.draft_tokens,
-                                        pipeline=args.pipeline, loras=loras or None, mtp=args.mtp)
+                                        pipeline=args.pipeline, loras=loras or None, mtp=args.mtp, n_slots=args.parallel)
   model_name = args.alias or kv.get('general.name') or kv.get('general.basename') or kv.get('_name_or_path') or args.model
   file_sizes = [y.nbytes()*args.shard for y in UOp.sink(*[x.uop for x in nn.state.get_parameters(model)]).toposort() if y.op is Ops.BUFFER]
   print(f"loaded model \"{model_name}\" at {sum(file_sizes)*1e-9/(time.perf_counter()-st):.2f} GB/s with {sum(file_sizes):,} bytes "
@@ -188,7 +191,7 @@ def main():
   if args.serve:
     LLMServer((args.host, args.serve), model, model_name, tok, template,
               default_temp=args.temp, default_top_p=args.top_p, default_top_k=args.top_k, default_min_p=args.min_p,
-              api_key=args.api_key, chat_template_kwargs=chat_template_kwargs).serve_forever()
+              api_key=args.api_key, chat_template_kwargs=chat_template_kwargs, n_slots=args.parallel).serve_forever()
 
   # do benchmark
   if args.benchmark is not None:
