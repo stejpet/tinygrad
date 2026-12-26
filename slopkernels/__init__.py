@@ -69,7 +69,8 @@ def _b_qgemv() -> UOp:
   qt, tok, inf, outf = _t("qtype", 8, 40), _t("tokens"), _t("in_features", 32), _t("out_features")
   rb, gr = _t("raw_bytes", 1, 1 << 40), _t("group_rows", 0)
   use_sel, xrows, xs, nd = _t("use_sel", 0, 1), _t("x_rows"), _t("x_share", 1, 1024), _t("ndev", 1, 64)
-  arch, ne, gl = _t("arch", 0, 12), _t("num_experts", 0, 512), _grid_len(qt)
+  arch, ne, gl = _t("arch", 0, 90), _t("num_experts", 0, 512), _grid_len(qt)
+  is_rdna = arch.eq(11) | arch.eq(12)
   p_out, p_raw, p_x = _p(0, (tok, outf), "f32"), _p(1, (rb,), "u8"), _p(2, (xrows, inf), "f32")
   is_moe = use_sel.eq(1)
   p_sel, p_grid = _p(3, (is_moe.where(tok, gl),), "i32"), _p(4, (gl,), "u32")
@@ -89,7 +90,7 @@ def _b_qgemv() -> UOp:
     return base + is_moe.where(expert(row).maximum(0).minimum(local_experts - 1), 0) * (outf * inf * (_gguf.QUANT_SIZES[q] // isz) // 256)
   k_direct = _gguf._direct_gemv_body(
     p_out, p_raw, p_x, (p_grid,), outf, inf, qt, rpw=rpw, wk_cap=wk_cap, w_rows=r3_w2.where(2, 1), w1_cond=w1,
-    stream_w=r3_1t, lds_grid=True, group_rows=gr, gate=_gate, dpp=(arch >= 11),
+    stream_w=r3_1t, lds_grid=True, group_rows=gr, gate=_gate, dpp=is_rdna,
     xtoken=lambda row: row // xs, row_mask=lambda row: is_moe.logical_not() | ((expert(row) >= 0) & (expert(row) < local_experts)))
   # 2-kernel SDOT4 pipeline for dense small-batch (4..24 tokens) on RDNA3/4
   eff_tok = (gr > 0).where(gr, tok)
@@ -106,7 +107,7 @@ def _b_qgemv() -> UOp:
                                   w_rows=wr_s, waves_k=wk_s, group_rows=gr, rpw=rpw_s)
   cq8 = k_q8.call(xq, xds, p_x)
   k_sdot4_pipe = UOp.sink(k_sd.call(p_out, p_raw, xq.after(cq8), xds.after(cq8), p_grid))
-  cond_sdot4 = ((arch >= 11) & is_moe.logical_not() & (inf >= 1024) & (outf % 4).eq(0) & (eff_tok >= 4) &
+  cond_sdot4 = (is_rdna & is_moe.logical_not() & (inf >= 1024) & (outf % 4).eq(0) & (eff_tok >= 4) &
                 (eff_tok <= gr.eq(0).where(24, 15)) & (xrows >= tok) & xs.eq(1))
   # Routed MoE prefill pipelines: shared amd_moe_route + RDNA4 FP8 WMMA / RDNA3 SDOT4 MoE / RDNA3 FP16 WMMA / CDNA MFMA
   ne_safe = ne.maximum(1)
@@ -131,11 +132,17 @@ def _b_qgemv() -> UOp:
   bm_r3m = wm_r3m * tm_r3m * 16
   bk_r3m = ((inf % 128).eq(0) & use_r3_lg.logical_not() & use_r3_bm32.logical_not() & is_r3_iq3.logical_not()).where(128, 64)
   tm_cdna = (tok >= ne_safe * 12).where(2, 1)
-  bm_rt = cond_moe_cdna.where(tm_cdna * 16, cond_moe_fp8.where((inf % 128).eq(0).where(32 * tm_m128, 16), cond_moe_sdot.where(8, bm_r3m)))
+  is_gfx900_q = qt.eq(_gguf.Q8_0) | (qt.eq(_gguf.Q6_K) & (inf % 256).eq(0))
+  cond_moe_gfx900 = (arch.eq(90) & is_moe & nd.eq(1) & ((tok // xs) >= 16) & (ne >= 1) & (ne <= 512) &
+                     (outf >= 16) & (outf % 16).eq(0) & (inf >= 32) & (inf % 32).eq(0) & is_gfx900_q)
+  cond_gemv_gfx900 = arch.eq(90) & cond_moe_gfx900.logical_not() & gr.eq(0) & is_gfx900_q
+  use_g9_m32 = cond_moe_gfx900 & (tok >= 4096)
+  bm_rt = cond_moe_gfx900.where(use_g9_m32.where(32, 16), cond_moe_cdna.where(tm_cdna * 16, cond_moe_fp8.where((inf % 128).eq(0).where(32 * tm_m128, 16),
+                                                                                          cond_moe_sdot.where(8, bm_r3m))))
   mt_rt = (tok // bm_rt + ne).maximum(1)
   k_rt = _gguf._amd_moe_route_kernel(_p(0, (tok,), "i32"), _p(1, (mt_rt,), "i32"), _p(2, (mt_rt,), "i32"),
                                      _p(3, (mt_rt,), "i32"), _p(4, (2,), "i32"), _p(5, (tok,), "i32"),
-                                     num_experts=ne_safe, ndev=nd, bm=bm_rt, wave64=arch.eq(9))
+                                     num_experts=ne_safe, ndev=nd, bm=bm_rt, wave64=arch.eq(9) | arch.eq(90))
   def _route_call(slot0:int) -> tuple[UOp, UOp, UOp, UOp, UOp]:
     t_i, t_e, t_o, t_c = (UOp.alloc((n,), dtypes.int32, slot=slot0 + j) for j, n in enumerate((tok, mt_rt, mt_rt, mt_rt)))
     t_t = UOp.alloc((2,), dtypes.int32, slot=slot0 + 4)
@@ -177,12 +184,28 @@ def _b_qgemv() -> UOp:
                                          _p(4, (tok,), "i32"), _p(5, (mt_rt,), "i32"), _p(6, (mt_rt,), "i32"), _p(7, (mt_rt,), "i32"),
                                          _p(8, (2,), "i32"), out_features=outf, in_features=inf, ggml_type=qt, x_share=xs, tm=tm_cdna)
   k_moe_cdna_pipe = UOp.sink(k_cdna_m.call(p_out, p_raw, p_x, p_grid, *_route_call(28)))
+  k_gfx900_m16 = _gguf._gfx900_moe_gemm_kernel(_p(0, (tok, outf), "f32"), _p(1, (rb,), "u8"), _p(2, (xrows, inf), "f32"),
+                                               _p(3, (tok,), "i32"), _p(4, (mt_rt,), "i32"), _p(5, (mt_rt,), "i32"),
+                                               _p(6, (mt_rt,), "i32"), _p(7, (2,), "i32"), out_features=outf, in_features=inf,
+                                               ggml_type=qt, x_share=xs, bm=16)
+  k_gfx900_m32 = _gguf._gfx900_moe_gemm_kernel(_p(0, (tok, outf), "f32"), _p(1, (rb,), "u8"), _p(2, (xrows, inf), "f32"),
+                                               _p(3, (tok,), "i32"), _p(4, (mt_rt,), "i32"), _p(5, (mt_rt,), "i32"),
+                                               _p(6, (mt_rt,), "i32"), _p(7, (2,), "i32"), out_features=outf, in_features=inf,
+                                               ggml_type=qt, x_share=xs, bm=32)
+  k_moe_gfx900_pipe = UOp(Ops.WHERE, src=(use_g9_m32,
+    UOp.sink(k_gfx900_m32.call(p_out, p_raw, p_x, *_route_call(33))),
+    UOp.sink(k_gfx900_m16.call(p_out, p_raw, p_x, *_route_call(38)))))
+  k_gfx900_gemv = _gguf._gfx900_gemv_q6k_q8_kernel(
+    p_out, p_raw, p_x, outf, inf, qt, gate=_gate, xtoken=lambda row: row // xs,
+    row_mask=lambda row: is_moe.logical_not() | ((expert(row) >= 0) & (expert(row) < local_experts)))
   k_iq4_lds = _gguf._iq4_lds_gemv_kernel(p_out, p_raw, p_x, outf, inf)
-  cond_iq4_lds = ((arch >= 11) & is_moe.logical_not() & gr.eq(0) & tok.eq(1) & tok.eq(xrows) & qt.eq(_gguf.IQ4_XS)
+  cond_iq4_lds = (is_rdna & is_moe.logical_not() & gr.eq(0) & tok.eq(1) & tok.eq(xrows) & qt.eq(_gguf.IQ4_XS)
                   & (inf >= arch.eq(11).where(8192, 2048)))
-  k_sel = UOp(Ops.WHERE, src=(cond_sdot4, k_sdot4_pipe, UOp(Ops.WHERE, src=(cond_iq4_lds, k_iq4_lds, k_direct))))
-  return UOp(Ops.WHERE, src=(cond_moe_cdna, k_moe_cdna_pipe, UOp(Ops.WHERE, src=(cond_moe_fp8, k_moe_fp8_pipe, UOp(Ops.WHERE, src=(
-    cond_moe_sdot, k_moe_sdot_pipe, UOp(Ops.WHERE, src=(cond_moe_r3, k_moe_r3_pipe, k_sel))))))))
+  k_sel = UOp(Ops.WHERE, src=(cond_sdot4, k_sdot4_pipe, UOp(Ops.WHERE, src=(cond_iq4_lds, k_iq4_lds,
+    UOp(Ops.WHERE, src=(cond_gemv_gfx900, k_gfx900_gemv, k_direct))))))
+  return UOp(Ops.WHERE, src=(cond_moe_gfx900, k_moe_gfx900_pipe, UOp(Ops.WHERE, src=(cond_moe_cdna, k_moe_cdna_pipe,
+    UOp(Ops.WHERE, src=(cond_moe_fp8, k_moe_fp8_pipe, UOp(Ops.WHERE, src=(
+      cond_moe_sdot, k_moe_sdot_pipe, UOp(Ops.WHERE, src=(cond_moe_r3, k_moe_r3_pipe, k_sel))))))))))
 
 def _b_gemm(kg:int, ln:int) -> UOp:
   qt, mb, mt, inf, outf = _t("qtype", 8, 40), _t("m_blks"), _t("m_tiles", 1, 8), _t("in_features", 32), _t("out_features", 16)
@@ -269,6 +292,12 @@ def _b_gemm(kg:int, ln:int) -> UOp:
                                               out_features=outf, in_features=inf, ggml_type=qt, kgroups=kg, lanes=ln, qtypes=f16_qts)
   cond_zlds = (inf >= 256) & (inf % 256).eq(0) & (outf >= 16) & (tok >= 16)
   return UOp(Ops.WHERE, src=(cond_fp8, k_fp8_pipe, UOp(Ops.WHERE, src=(cond_zlds, k_zlds, k_f16))))
+
+def _b_gfx900_gemm() -> UOp:
+  qt, tok, inf, outf = _t("qtype", 8, 14), _t("tokens", 16), _t("in_features", 32), _t("out_features", 16)
+  rb = _t("raw_bytes", 1, 1 << 40)
+  return _gguf._gfx900_gemm_f16_kernel(_p(0, (tok, outf), "f32"), _p(1, (rb,), "u8"), _p(2, (tok, inf), "f16"),
+                                       out_features=outf, in_features=inf, ggml_type=qt, valid_tokens=_v(3, "valid_tokens"))
 
 def _b_flash_decode(rel:bool=False) -> UOp:
   B, H_KV, G, db, C, nb = _t("B", 1, 64), _t("H_KV", 1, 256), _t("G", 1, 16), _t("d_blks", 1, 8), _t("C", 1, 64), _t("n_blks", 1, 65536)
@@ -396,6 +425,7 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
   "amd_gemv_quant_f32": _b_qgemv,
   **{f"{a}_gemm_f16": functools.partial(_b_gemm, kg, ln) for a, kg, ln in (("rdna4", 2, 32), ("rdna3", 1, 32), ("cdna", 4, 64))},
+  "gfx900_gemm_f16": _b_gfx900_gemm,
   "amd_flash_decode": _b_flash_decode, "amd_flash_decode_rel": functools.partial(_b_flash_decode, True),
   "rdna4_flash_attn": functools.partial(_b_fa, True), "rdna3_flash_attn": functools.partial(_b_fa, False),
   "amd_hc_coeffs": _b_hc,

@@ -273,3 +273,202 @@ def logits_head(padded_vocab:int, vocab_size:int, *, scale:float=1.0, softcap:fl
                       UOp.const(chunks, dtypes.weakint), 1, chunks // 32)
   cp = kp.call(pi, pv, pl, pt, psd, pcnt)
   return UOp.sink(kc.call(po, pv.after(cp), pi.after(cp)))
+
+# --- gfx900 native Wave64 dual/MoE kernels ---
+@functools.cache
+def gfx900_dual_quant_gemv(out_features:int, in_features:int, qt0:int, raw_bytes0:int, qt1:int, raw_bytes1:int, *,
+                           do_swiglu:bool) -> UOp:
+  from slopkernels.src.amd_gguf import (_gfx900_load_xh, _gfx900_q8_dot_xh, _gfx900_q6k_dot_xh,
+                                        _gfx900_w64_hi_read, _gemv_base, _qraw, Q8_0, Q6_K)
+  assert qt0 in (Q8_0, Q6_K) and qt1 in (Q8_0, Q6_K) and in_features % 32 == 0
+  if qt0 == Q6_K or qt1 == Q6_K: assert in_features % 256 == 0
+  s0 = 1 if do_swiglu else 2
+  out0 = _p(0, (1, 1, out_features), dtypes.float32)
+  out1 = None if do_swiglu else _p(1, (1, 1, out_features), dtypes.float32)
+  raw0, raw1, x = _p(s0, (raw_bytes0,), dtypes.uint8), _p(s0 + 1, (raw_bytes1,), dtypes.uint8), _p(s0 + 2, (1, 1, in_features), dtypes.float32)
+  n_chunks = in_features // 16
+  lanes_k = 32 if in_features <= 512 else 64
+  steps = (n_chunks + lanes_k - 1) // lanes_k
+  # Use 2 waves/WG for small out_features (512 -> 256 WGs = 4 WGs/CU), 4 waves/WG otherwise
+  n_waves = 2 if out_features <= 512 and lanes_k == 64 else 4
+  wg_rows = (n_waves * 64) // lanes_k
+  row_blks = (out_features + wg_rows - 1) // wg_rows
+  n_wg = min(row_blks, 256)
+  max_iters = (row_blks + n_wg - 1) // n_wg
+  hoist_x = (steps <= 2) and (qt0 == qt1)
+  bid, wave, lane = UOp.range(n_wg, 0, AxisType.GLOBAL), UOp.range(n_waves, 1, AxisType.LOCAL), UOp.range(64, -1, AxisType.WARP)
+  tid = wave * 64 + lane
+  grp_in_wg, sub_l = tid // lanes_k, tid % lanes_k
+  z, one, log2e = UOp.const(0.0, dtypes.float32), UOp.const(1.0, dtypes.float32), UOp.const(LOG2E, dtypes.float32)
+  outf_u, inf_u = UOp.const(out_features, dtypes.weakint), UOp.const(in_features, dtypes.weakint)
+  acc = UOp.alloc((2,), dtypes.float32, addrspace=AddrSpace.REG)
+  xh = UOp.alloc((2 if hoist_x else 1, 8), dtypes.uint32, addrspace=AddrSpace.REG)
+  xh1 = None if qt0 == qt1 else UOp.alloc((1, 8), dtypes.uint32, addrspace=AddrSpace.REG)
+  tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+
+  def _xoff(q:int, ch_i:UOp) -> UOp:
+    if q == Q8_0: return ch_i * 16
+    sb, l16 = ch_i // 16, ch_i % 16
+    return sb * 256 + (l16 // 8) * 128 + (l16 % 8) * 4
+
+  def _dot(q:int, raw_d:UOp, row_c:UOp, ch:UOp, xh_p:UOp) -> UOp:
+    rq = _qraw(raw_d, q)
+    if q == Q8_0:
+      base = _gemv_base(Q8_0, 2, row_c, ch // 2, outf_u, inf_u, UOp.const(0, dtypes.weakint), None)
+      return _gfx900_q8_dot_xh(rq[0], base, ch % 2, xh_p)
+    sb, l16 = ch // 16, ch % 16
+    base = _gemv_base(Q6_K, 2, row_c, sb * 8, outf_u, inf_u, UOp.const(0, dtypes.weakint), None)
+    return _gfx900_q6k_dot_xh(rq[0], base, l16, xh_p)
+
+  deps_h: tuple[UOp, ...] = ()
+  if hoist_x:
+    sp = UOp.range(steps, 4)
+    ch_p = sub_l + sp * lanes_k
+    ld_h = _gfx900_load_xh(xh.after(sp)[sp, 0], x.after(sp)[0, 0, 0], _xoff(qt0, ch_p.minimum(n_chunks - 1)),
+                           ch_p < n_chunks, qt0 == Q6_K, tok_r, sp).end(sp)
+    deps_h = (ld_h,)
+
+  it = UOp.range(max_iters, 5)
+  rblk = bid + it * n_wg
+  row = rblk * wg_rows + grp_in_wg
+  row_ok, row_c = (rblk < row_blks) & (row < out_features), row.minimum(out_features - 1)
+  acc_z = UOp.group(acc.after(it, *deps_h)[0].store(z), acc.after(it, *deps_h)[1].store(z))
+  s = UOp.range(steps, 10)
+  ch_raw = sub_l + s * lanes_k
+  vc, ch = (ch_raw < n_chunks) & row_ok, ch_raw.minimum(n_chunks - 1)
+  if hoist_x:
+    xh0_cur = xh.after(*deps_h)[s, 0]
+    xh1_cur = xh0_cur
+    ld_deps: tuple[UOp, ...] = (s,)
+  else:
+    ld0 = _gfx900_load_xh(xh.after(acc_z, s)[0, 0], x.after(s)[0, 0, 0], _xoff(qt0, ch), vc, qt0 == Q6_K, tok_r, acc_z, s)
+    if xh1 is not None:
+      ld1 = _gfx900_load_xh(xh1.after(acc_z, s)[0, 0], x.after(s)[0, 0, 0], _xoff(qt1, ch), vc, qt1 == Q6_K, tok_r, ld0)
+      xh0_cur, xh1_cur, ld_deps = xh.after(ld0)[0, 0], xh1.after(ld1)[0, 0], (s, ld1)
+    else:
+      xh0_cur = xh1_cur = xh.after(ld0)[0, 0]
+      ld_deps = (s, ld0)
+  d0 = _dot(qt0, raw0.after(*ld_deps), row_c, ch, xh0_cur)
+  d1 = _dot(qt1, raw1.after(*ld_deps), row_c, ch, xh1_cur)
+  k_done = UOp.group(
+    acc[0].store(acc.after(acc_z, s)[0].load() + vc.where(d0, z)),
+    acc[1].store(acc.after(acc_z, s)[1].load() + vc.where(d1, z))).end(s)
+  v32_0 = warp_reduce(acc.after(k_done)[0].load(), full_wave=True, dpp=False)
+  v32_1 = warp_reduce(acc.after(k_done)[1].load(), full_wave=True, dpp=False)
+  g = (v32_0 + _gfx900_w64_hi_read(v32_0)) if lanes_k > 32 else v32_0
+  u = (v32_1 + _gfx900_w64_hi_read(v32_1)) if lanes_k > 32 else v32_1
+  ok_st = row_ok & sub_l.eq(0)
+  if do_swiglu:
+    st = out0[0, 0, row_c.valid(ok_st)].store(g * (one + _fast_exp2(-g * log2e)).reciprocal() * u)
+  else:
+    assert out1 is not None
+    st = UOp.group(out0[0, 0, row_c.valid(ok_st)].store(g), out1[0, 0, row_c.valid(ok_st)].store(u))
+  return st.end(it, lane, wave, bid).sink(arg=KernelInfo(name="gfx900_dual_quant_gemv", opts_to_apply=()))
+
+@functools.cache
+def gfx900_moe_dual_swiglu(num_experts:int, topk:int, out_features:int, in_features:int, qt:int, raw_bytes:int) -> UOp:
+  # Fused Q6_K/Q8_0 MoE gate + up + SwiGLU for T=1 decode on Vega 10 (gfx900):
+  # Hoists x (16 x half2) ONCE per WG across all persistent iterations & both gate and up!
+  from slopkernels.src.amd_gguf import (_gfx900_load_xh, _gfx900_q8_dot_xh, _gfx900_q6k_dot_xh,
+                                        _gfx900_w64_hi_read, _gemv_base, _qraw, Q8_0, Q6_K, QUANT_SIZES)
+  assert qt in (Q8_0, Q6_K) and in_features % 256 == 0 and out_features % 4 == 0
+  out = _p(0, (1, 1, topk, out_features), dtypes.float32)
+  raw_g, raw_u = _p(1, (raw_bytes,), dtypes.uint8), _p(2, (raw_bytes,), dtypes.uint8)
+  sel, x = _p(3, (1, 1, topk), dtypes.int32), _p(4, (1, 1, in_features), dtypes.float32)
+  n_chunks = in_features // 16
+  lanes_k = 64
+  steps = (n_chunks + lanes_k - 1) // lanes_k
+  assert steps <= 2, f"gfx900_moe_dual_swiglu expects K<=2048, got {in_features}"
+  wg_rows = 4  # 4 waves/WG = 256 threads
+  row_blks = out_features // wg_rows
+  total_work = topk * row_blks
+  n_wg = min(total_work, 256)
+  max_iters = (total_work + n_wg - 1) // n_wg
+  exp_stride_u16 = out_features * (in_features // 256) * (QUANT_SIZES[qt] // 2)
+  bid, wave, lane = UOp.range(n_wg, 0, AxisType.GLOBAL), UOp.range(4, 1, AxisType.LOCAL), UOp.range(64, -1, AxisType.WARP)
+  z, one, log2e = UOp.const(0.0, dtypes.float32), UOp.const(1.0, dtypes.float32), UOp.const(LOG2E, dtypes.float32)
+  outf_u, inf_u = UOp.const(out_features, dtypes.weakint), UOp.const(in_features, dtypes.weakint)
+  acc = UOp.alloc((2,), dtypes.float32, addrspace=AddrSpace.REG)
+  xh = UOp.alloc((2, 8), dtypes.uint32, addrspace=AddrSpace.REG)
+  tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+
+  def _xoff(ch_i:UOp) -> UOp:
+    if qt == Q8_0: return ch_i * 16
+    sb, l16 = ch_i // 16, ch_i % 16
+    return sb * 256 + (l16 // 8) * 128 + (l16 % 8) * 4
+
+  # Hoist x into xh[0..steps-1] ONCE before persistent it loop!
+  sp = UOp.range(steps, 4)
+  ch_p = lane + sp * 64
+  ld_h = _gfx900_load_xh(xh.after(sp)[sp, 0], x.after(sp)[0, 0, 0], _xoff(ch_p.minimum(n_chunks - 1)),
+                         ch_p < n_chunks, qt == Q6_K, tok_r, sp).end(sp)
+
+  it = UOp.range(max_iters, 5)
+  work_id = bid + it * n_wg
+  w_ok = work_id < total_work
+  w_c = work_id.minimum(total_work - 1)
+  e_slot, rblk = w_c // row_blks, w_c % row_blks
+  row = rblk * wg_rows + wave
+  exp_id = sel.after(it, ld_h)[0, 0, e_slot].load().cast(dtypes.weakint)
+  e_ok = w_ok & (exp_id >= 0) & (exp_id < num_experts)
+  exp_c = exp_id.maximum(0).minimum(num_experts - 1)
+  acc_z = UOp.group(acc.after(it, ld_h)[0].store(z), acc.after(it, ld_h)[1].store(z))
+  s = UOp.range(steps, 10)
+  ch = lane + s * 64
+  xh_cur = xh.after(ld_h)[s, 0]
+  if qt == Q8_0:
+    base = exp_c * exp_stride_u16 + _gemv_base(Q8_0, 2, row, ch // 2, outf_u, inf_u, UOp.const(0, dtypes.weakint), None)
+    dg = _gfx900_q8_dot_xh(_qraw(raw_g.after(s), Q8_0)[0], base, ch % 2, xh_cur)
+    du = _gfx900_q8_dot_xh(_qraw(raw_u.after(s), Q8_0)[0], base, ch % 2, xh_cur)
+  else:
+    sb, l16 = ch // 16, ch % 16
+    base = exp_c * exp_stride_u16 + _gemv_base(Q6_K, 2, row, sb * 8, outf_u, inf_u, UOp.const(0, dtypes.weakint), None)
+    dg = _gfx900_q6k_dot_xh(_qraw(raw_g.after(s), Q6_K)[0], base, l16, xh_cur)
+    du = _gfx900_q6k_dot_xh(_qraw(raw_u.after(s), Q6_K)[0], base, l16, xh_cur)
+  k_done = UOp.group(
+    acc[0].store(acc.after(acc_z, s)[0].load() + e_ok.where(dg, z)),
+    acc[1].store(acc.after(acc_z, s)[1].load() + e_ok.where(du, z))).end(s)
+  vg32 = warp_reduce(acc.after(k_done)[0].load(), full_wave=True, dpp=False)
+  vu32 = warp_reduce(acc.after(k_done)[1].load(), full_wave=True, dpp=False)
+  g = vg32 + _gfx900_w64_hi_read(vg32)
+  u = vu32 + _gfx900_w64_hi_read(vu32)
+  val = e_ok.where(g * (one + _fast_exp2(-g * log2e)).reciprocal() * u, z)
+  st = out[0, 0, e_slot, row.valid(w_ok & lane.eq(0))].store(val)
+  return st.end(it, lane, wave, bid).sink(arg=KernelInfo(name="gfx900_moe_dual_swiglu", opts_to_apply=()))
+
+@functools.cache
+def logits_top_cands(padded_vocab:int, vocab_size:int, *, scale:float=1.0, softcap:float=0.0, chunks:int=128, per_chunk:int=4) -> UOp:
+  # Single-pass GPU top-K candidate extractor for fast CPU top_k/top_p/min_p sampling:
+  # 128 WGs x 256 threads scan vocab once into per-thread registers (100% coalesced, stride-rotated across chunks so powers-of-2 spread),
+  # then extract exact per-WG top-per_chunk (val, idx) pairs into (2, chunks*per_chunk) uint32 = 4 KB. Exact global argmax guaranteed.
+  out = _p(0, (2, chunks * per_chunk), dtypes.uint32)
+  lg = _p(1, (1, padded_vocab), dtypes.float32)
+  bid = UOp.range(chunks, 0, AxisType.GLOBAL)
+  tid = UOp.range(256, 1, AxisType.LOCAL)
+  max_steps = (vocab_size + chunks * 256 - 1) // (chunks * 256)
+  scale_code = f"v *= {scale!r}f;" if scale != 1.0 else ""
+  cap_code = f"v = tanhf(v / {softcap!r}f) * {softcap!r}f;" if softcap > 0.0 else ""
+  code = (
+    "({{ const float* _lg = (const float*)({0}); unsigned int* _out = (unsigned int*)({1}); "
+    "int _b = (int)({2}), _t = (int)({3}); "
+    "__attribute__((shared)) float _sv[256]; __attribute__((shared)) int _si[256]; "
+    + f"float _vs[{max_steps}]; int _is[{max_steps}]; "
+    + f"for (int _step = 0; _step < {max_steps}; ++_step) {{{{ "
+    + f"int _bc = (_b + _step * 17) % {chunks}; int _idx = (_step * {chunks} + _bc) * 256 + _t; "
+    + f"if (_idx < {vocab_size}) {{{{ float v = _lg[_idx]; {scale_code} {cap_code} _vs[_step] = v; _is[_step] = _idx; }}}} "
+    + "else {{ _vs[_step] = -3.402823466e+38f; _is[_step] = 0; }} }} "
+    + f"for (int _r = 0; _r < {per_chunk}; ++_r) {{{{ "
+    + "float _bv = -3.402823466e+38f; int _bi = 0; int _bs = 0; "
+    + f"for (int _step = 0; _step < {max_steps}; ++_step) {{{{ if (_vs[_step] > _bv) {{{{ _bv = _vs[_step]; _bi = _is[_step]; _bs = _step; }}}} }}}} "
+    + "_sv[_t] = _bv; _si[_t] = _bi; __builtin_amdgcn_s_barrier(); "
+    + "for (int _s = 128; _s > 0; _s >>= 1) {{ "
+    + "if (_t < _s) {{ float _ov = _sv[_t + _s]; int _oi = _si[_t + _s]; "
+    + "if (_ov > _sv[_t]) {{ _sv[_t] = _ov; _si[_t] = _oi; }} }} __builtin_amdgcn_s_barrier(); }} "
+    + "if (_t == 0) {{ "
+    + f"_out[_b * {per_chunk} + _r] = __builtin_bit_cast(unsigned int, _sv[0]); "
+    + f"_out[{chunks * per_chunk} + _b * {per_chunk} + _r] = (unsigned int)_si[0]; }}}} "
+    + "if (_bi == _si[0]) {{ _vs[_bs] = -3.402823466e+38f; }} __builtin_amdgcn_s_barrier(); }} 0; }})"
+  )
+  tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+  call = UOp.native(code, shape=(), dtype=dtypes.int32, fmt=True).call(lg[0, 0], out[0, 0], bid, tid, inline=False)
+  return tok_r[0].store(call).end(tid, bid).sink(arg=KernelInfo(name="logits_top_cands", opts_to_apply=()))

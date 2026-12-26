@@ -1,16 +1,117 @@
 from __future__ import annotations
-import itertools
+import sys
+import array, itertools, math, random
 from typing import Callable
-from tinygrad import Tensor, UOp
+import numpy as np
+from tinygrad import Device, Tensor, UOp, dtypes
+from tinygrad.device import Buffer
 from tinygrad.engine.jit import _TinyJit
+from tinygrad.helpers import getenv
 from tinygrad.nn.state import get_state_dict
+
+def sample_logits(logits:np.ndarray, temperature:float=0.0, top_k:int=0, top_p:float=1.0, min_p:float=0.0,
+                  rng:np.random.Generator|None=None) -> int:
+  if isinstance(logits, np.ndarray) and logits.dtype == np.uint32 and logits.ndim == 2 and logits.shape[0] == 2:
+    vals = logits[0].view(np.float32)
+    idxs = logits[1].view(np.int32)
+    valid = np.isfinite(vals) & (vals > -1e37)
+    if not np.any(valid): return int(idxs[int(np.argmax(vals))])
+    vals, idxs = vals[valid], idxs[valid]
+    if temperature <= 0.0 or top_k == 1 or top_p <= 0.0 or min_p >= 1.0:
+      return int(idxs[int(np.argmax(vals))])
+    max_l = float(vals.max())
+    if 0 < top_k < vals.size:
+      part = np.argpartition(vals, -top_k)[-top_k:]
+      vals, idxs = vals[part], idxs[part]
+    if min_p > 0.0:
+      keep = vals >= max_l + temperature * math.log(min_p)
+      if np.any(keep): vals, idxs = vals[keep], idxs[keep]
+    if 0.0 < top_p < 1.0 and vals.size > 1:
+      order = np.argsort(vals)[::-1]
+      vals, idxs = vals[order], idxs[order]
+    probs = np.exp(((vals - max_l) / temperature).astype(np.float64))
+    probs_sum = float(probs.sum())
+    if probs_sum <= 0.0 or not math.isfinite(probs_sum): return int(idxs[int(np.argmax(vals))])
+    probs /= probs_sum
+    if 0.0 < top_p < 1.0 and vals.size > 1:
+      cumsum = np.cumsum(probs)
+      cut = min(int(np.searchsorted(cumsum, top_p, side="left")) + 1, vals.size)
+      idxs, probs = idxs[:cut], probs[:cut]
+      probs /= probs.sum()
+    cumsum = np.cumsum(probs)
+    r = float(rng.random()) if rng is not None else random.random()
+    return int(idxs[min(int(np.searchsorted(cumsum, r, side="right")), idxs.size - 1)])
+  x = np.asarray(logits, dtype=np.float32).reshape(-1)
+  if temperature <= 0.0 or top_k == 1 or top_p <= 0.0 or min_p >= 1.0:
+    return int(np.argmax(x))
+  max_l = float(x.max())
+  if not math.isfinite(max_l): return int(np.argmax(x))
+  vocab = x.size
+  # Exact min_p cutoff in logit space: exp((l - max_l)/T) >= min_p <=> l >= max_l + T * log(min_p).
+  # Also drop negligible tail (< exp(-25) relative to max) to avoid sorting the full 248K vocab.
+  min_thresh = max_l + temperature * math.log(min_p) if min_p > 0.0 else -math.inf
+  floor = max(min_thresh, max_l - 25.0 * temperature)
+  cand = np.flatnonzero(x >= floor)
+  if cand.size == 0: return int(np.argmax(x))
+  if 0 < top_k < vocab:
+    if cand.size > top_k:
+      sub = x[cand]
+      part = np.argpartition(sub, -top_k)[-top_k:]
+      cand, sub = cand[part], sub[part]
+    elif min_p <= 0.0 and cand.size < top_k:
+      cand = np.argpartition(x, -top_k)[-top_k:]
+      sub = x[cand]
+    else:
+      sub = x[cand]
+  else:
+    sub = x[cand]
+  if 0.0 < top_p < 1.0 and cand.size > 1:
+    order = np.argsort(sub)[::-1]
+    cand, sub = cand[order], sub[order]
+  probs = np.exp(((sub - max_l) / temperature).astype(np.float64))
+  probs_sum = float(probs.sum())
+  if probs_sum <= 0.0 or not math.isfinite(probs_sum): return int(np.argmax(x))
+  probs /= probs_sum
+  if 0.0 < top_p < 1.0 and cand.size > 1:
+    cumsum = np.cumsum(probs)
+    cut = min(int(np.searchsorted(cumsum, top_p, side="left")) + 1, cand.size)
+    cand, probs = cand[:cut], probs[:cut]
+    probs /= probs.sum()
+  cumsum = np.cumsum(probs)
+  r = float(rng.random()) if rng is not None else random.random()
+  idx = min(int(np.searchsorted(cumsum, r, side="right")), cand.size - 1)
+  return int(cand[idx])
+
+def _tensor_buffers(t:Tensor) -> list[Buffer]:
+  buf = t.uop.buffer
+  return list(buf.bufs) if hasattr(buf, "bufs") else [buf]
+
+def _snapshot_states(states:list[Tensor]) -> list[list[memoryview]]:
+  return [[b.ensure_allocated().as_memoryview() for b in _tensor_buffers(t)] for t in states]
+
+def _restore_states(states:list[Tensor], snap:list[list[memoryview]]) -> None:
+  for t, bufs_mv in zip(states, snap):
+    for b, mv in zip(_tensor_buffers(t), bufs_mv):
+      b.ensure_allocated()
+      if (host := b._host_mv()) is not None:
+        b.allocator.dev.synchronize()
+        host[:] = mv
+      else:
+        b.copy_from(Buffer("NPY", b.nbytes, opaque=mv))
 
 class LLMRunner:
   def __init__(self, jits:dict[int, _TinyJit], weights:dict[str, Tensor], max_context:int, sw:int=0, ring:int=0, recurrent:bool=False,
-               caches:list[Tensor]|None=None, ple_writes:list[Callable]|None=None, spec_jit:_TinyJit|None=None, n_draft:int=0, vocab_size:int=0):
+               caches:list[Tensor]|None=None, ple_writes:list[Callable]|None=None, spec_jit:_TinyJit|None=None, n_draft:int=0, vocab_size:int=0,
+               recurrent_states:list[Tensor]|None=None, max_checkpoints:int|None=None):
     assert 1 in jits, "jits must include decode bucket 1"
     self.jits, self.weights, self.max_context = jits, weights, max_context
-    self.sw, self.ring, self.recurrent, self._caches = sw, ring, recurrent, [t.uop for t in caches or []]
+    self.sw, self.ring, self.recurrent = sw, ring, recurrent
+    self._cache_tensors = list(caches or [])
+    self._caches = [t.uop for t in self._cache_tensors]
+    self._recurrent_states = list(recurrent_states) if recurrent_states is not None else None
+    self._max_checkpoints = getenv("MAX_CHECKPOINTS", 4) if max_checkpoints is None else max_checkpoints
+    self._checkpoints: list[tuple[list[int], list[list[memoryview]]]] = []
+    self._tok1_buf: Tensor|None = None
     self.ple_writes, self.spec_jit, self.n_draft, self.vocab_size = ple_writes or [], spec_jit, n_draft, vocab_size
     self._buckets = sorted(cs for cs in jits if cs > 1)
     self._cached_tokens: list[int] = []
@@ -20,56 +121,109 @@ class LLMRunner:
   def caches(self) -> list[UOp]:
     return self._caches + [t.uop for name, t in get_state_dict(self).items() if "cache_" in name or "_state" in name]
 
+  def _get_recurrent_states(self) -> list[Tensor]:
+    if self._recurrent_states is not None: return self._recurrent_states
+    if not self.recurrent: return []
+    # Recurrent state buffers (GDN conv/rec states, PLE conv states) are float32 3D/4D with batch=1; KV/indexer caches are f16 and PLE rows are u8.
+    states = [t for t in self._cache_tensors if t.dtype == dtypes.float32 and t.ndim in (3, 4) and t.shape[0] == 1]
+    if not states: states = [t for name, t in get_state_dict(self).items() if "_state" in name]
+    return states
+
+  def _save_checkpoint(self, tokens_snapshot:list[int]) -> None:
+    if not self.recurrent or self._max_checkpoints <= 0 or not tokens_snapshot: return
+    states = self._get_recurrent_states()
+    if not states: return
+    if self._checkpoints and self._checkpoints[-1][0] == tokens_snapshot: return
+    self._checkpoints.append((list(tokens_snapshot), _snapshot_states(states)))
+    while len(self._checkpoints) > self._max_checkpoints: self._checkpoints.pop(0)
+
+  def _find_recurrent_match(self, tokens:list[int]) -> tuple[int, list[list[memoryview]]|None]:
+    best_len, best_snap = 0, None
+    if self._cached_tokens and len(self._cached_tokens) < len(tokens) and tokens[:len(self._cached_tokens)] == self._cached_tokens:
+      best_len = len(self._cached_tokens)
+    hwm = max(self._ring_hwm, len(self._cached_tokens))
+    for cp_toks, cp_snap in self._checkpoints:
+      clen = len(cp_toks)
+      if best_len < clen < len(tokens) and tokens[:clen] == cp_toks:
+        if not self.ring or hwm <= self.ring or hwm - clen <= self.ring - self.sw + 1:
+          best_len, best_snap = clen, cp_snap
+    return best_len, best_snap
+
   def __call__(self, tokens:Tensor, start_pos:tuple[int|UOp, ...], temperature:Tensor) -> Tensor:
     return self.jits[tokens.max_shape[1]](tokens.contiguous(), temperature, *start_pos)
 
   def warmup(self, prefill:int=1):
     for cs in (1, *self._buckets):
       for i in range(2):
-        next(self.generate([i] * min(cs, self.max_context - 1), chunk_size=cs))
+        next(self.generate([i] * min(cs, self.max_context - 1), chunk_size=cs, checkpoint=False))
         self._cached_tokens.clear()
+        self._checkpoints.clear()
       if prefill != 1 and cs >= prefill: break
 
   def get_start_pos(self, tokens:list[int]) -> int:
-    if self.recurrent:
-      return len(self._cached_tokens) if self._cached_tokens and len(self._cached_tokens) < len(tokens) \
-        and tokens[:len(self._cached_tokens)] == self._cached_tokens else 0
+    if self.recurrent: return self._find_recurrent_match(tokens)[0]
     prefix_len = sum(1 for _ in itertools.takewhile(lambda ab: ab[0] == ab[1], zip(tokens[:-1], self._cached_tokens)))
     hwm = max(self._ring_hwm, len(self._cached_tokens))
     return prefix_len if not self.ring or hwm <= self.ring or hwm - prefix_len <= self.ring - self.sw + 1 else 0
 
-  def generate(self, tokens:list[int], chunk_size:int|None=None, temperature:float=0.0):
+  def generate(self, tokens:list[int], chunk_size:int|None=None, temperature:float=0.0, top_k:int=0, top_p:float=1.0, min_p:float=0.0,
+               cancelled:Callable[[], bool]|None=None, checkpoint:bool=True):
     max_cs = self._buckets[-1] if self._buckets else 1
     chunk_size = min(chunk_size, max_cs) if chunk_size is not None else max_cs
     v_start_pos = UOp.variable("start_pos", 0, self.max_context - 1)
     v_toks = {cs: UOp.variable("toks", 1, cs) for cs in self._buckets}
     temp = Tensor([temperature])
-    start_pos = self.get_start_pos(tokens)
-    self._cached_tokens = [] if self.recurrent else self._cached_tokens[:start_pos]
+    if self.recurrent:
+      start_pos, snap = self._find_recurrent_match(tokens)
+      if snap is not None: _restore_states(self._get_recurrent_states(), snap)
+      # Invalidate any checkpoints past start_pos since KV entries [start_pos:] will be overwritten.
+      self._checkpoints = [cp for cp in self._checkpoints if len(cp[0]) <= start_pos and tokens[:len(cp[0])] == cp[0]]
+      self._cached_tokens = tokens[:start_pos]
+    else:
+      start_pos = self.get_start_pos(tokens)
+      self._cached_tokens = self._cached_tokens[:start_pos]
     if start_pos == 0: self._ring_hwm = 0
-    out, prompt_len = None, len(tokens)
-    while len(tokens) < self.max_context:
-      if self.spec_jit is not None and 0 < start_pos == len(tokens)-1 < self.max_context - self.n_draft - 1:
-        res = self.spec_jit(UOp.variable("draft_anchor", 0, self.vocab_size - 1).bind(tokens[-1]),
-                            UOp.variable("draft_pos", 1, self.max_context - self.n_draft - 1).bind(start_pos), temp)
-        *outs, n = map(int, res.flatten().data())
-        start_pos, out, step = start_pos + n + 1, None, outs[:n+1]
-      else:
-        n_toks = min(chunk_size, len(tokens) - start_pos)
-        # without given caches the first call sizes them, so a single prompt token must use the prefill jit too
-        prefill = n_toks > 1 or (start_pos < prompt_len and chunk_size > 1 and not self._caches)
-        cs = next((c for c in self._buckets if c >= n_toks), max_cs) if prefill else 1
-        for write in self.ple_writes: write(tokens, start_pos, n_toks, max_cs)
-        if out is None or start_pos < prompt_len:
-          inp = Tensor([tokens[start_pos:start_pos+n_toks] + [0] * (cs - n_toks)], dtype="int32")
-          if cs > 1: inp = inp[:, :v_toks[cs].bind(n_toks)]
-        else: inp = out
-        self._ring_hwm = max(self._ring_hwm, start_pos + n_toks)
-        out = self(inp, (v_start_pos.bind(start_pos),), temp).realize()
-        start_pos += n_toks
-        if start_pos < len(tokens): continue
-        step = [int(out.item())]
-      for tok in step:
-        tokens.append(tok)
-        self._cached_tokens = tokens[:-1]
-        yield tok
+    out, prompt_len, saved_prefill_cp = None, len(tokens), False
+    try:
+      while len(tokens) < self.max_context:
+        if cancelled is not None and cancelled(): return
+        if self.spec_jit is not None and 0 < start_pos == len(tokens)-1 < self.max_context - self.n_draft - 1:
+          res = self.spec_jit(UOp.variable("draft_anchor", 0, self.vocab_size - 1).bind(tokens[-1]),
+                              UOp.variable("draft_pos", 1, self.max_context - self.n_draft - 1).bind(start_pos), temp)
+          *outs, n = map(int, res.flatten().data())
+          start_pos, out, step = start_pos + n + 1, None, outs[:n+1]
+        else:
+          n_toks = min(chunk_size, len(tokens) - start_pos)
+          # without given caches the first call sizes them, so a single prompt token must use the prefill jit too
+          prefill = n_toks > 1 or (start_pos < prompt_len and chunk_size > 1 and not self._caches)
+          cs = next((c for c in self._buckets if c >= n_toks), max_cs) if prefill else 1
+          for write in self.ple_writes: write(tokens, start_pos, n_toks, max_cs)
+          if out is None or out.dtype != dtypes.int32 or start_pos < prompt_len:
+            if out is not None and out.dtype != dtypes.int32 and cs == 1 and n_toks == 1 and Device.DEFAULT != "NULL":
+              if self._tok1_buf is None: self._tok1_buf = Tensor([[tokens[start_pos]]], dtype="int32").realize()
+              else: self._tok1_buf.uop.buffer.copy_from(Buffer("NPY", 4, opaque=memoryview(array.array("i", [tokens[start_pos]])).cast("B")))
+              inp = self._tok1_buf
+            else:
+              inp = Tensor([tokens[start_pos:start_pos+n_toks] + [0] * (cs - n_toks)], dtype="int32")
+              if cs > 1: inp = inp[:, :v_toks[cs].bind(n_toks)]
+          else: inp = out
+          self._ring_hwm = max(self._ring_hwm, start_pos + n_toks)
+          if self.recurrent: self._cached_tokens = []
+          out = self(inp, (v_start_pos.bind(start_pos),), temp).realize()
+          start_pos += n_toks
+          if self.recurrent: self._cached_tokens = tokens[:start_pos]
+          if start_pos < len(tokens): continue
+          if checkpoint and self.recurrent and not saved_prefill_cp:
+            self._save_checkpoint(tokens[:prompt_len])
+            saved_prefill_cp = True
+          if out.dtype == dtypes.int32 and out.numel() == 1:
+            step = [int(out.item())]
+          else:
+            step = [sample_logits(out.numpy(), temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p)]
+        for tok in step:
+          tokens.append(tok)
+          self._cached_tokens = tokens[:-1]
+          yield tok
+    finally:
+      if checkpoint and self.recurrent and self._cached_tokens and sys.meta_path is not None:
+        self._save_checkpoint(self._cached_tokens)

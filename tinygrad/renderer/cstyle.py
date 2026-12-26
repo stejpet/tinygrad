@@ -539,9 +539,10 @@ class HIPRenderer(CStyleLanguage):
         (UPat(Ops.CAST, dtypes.float, (UPat.var("y", dtypes.fp8s),), name="x",),
           lambda ctx,x,y: f"__builtin_amdgcn_cvt_f32_{('fp8', 'bf8')[fp8_index(y.dtype)]}((unsigned int){ctx[x.src[0]]}, 0)"),
       ]) + self.string_rewrite
-    # a LOAD flagged nontemporal renders as the cache-bypassing builtin (only used on global loads)
-    self.string_rewrite = PatternMatcher([(UPat(Ops.LOAD, arg="nontemporal", src=(UPat.var("bidx"),)),
-      lambda ctx,bidx: f"__builtin_nontemporal_load({ctx.render_ptr(bidx)})")]) + self.string_rewrite
+    # a LOAD flagged nontemporal renders as the cache-bypassing builtin (only used on global loads; hurts TCP coalescing on gfx900)
+    if not (target.arch == "gfx900" and getenv("GFX900_NO_NT", 1)):
+      self.string_rewrite = PatternMatcher([(UPat(Ops.LOAD, arg="nontemporal", src=(UPat.var("bidx"),)),
+        lambda ctx,bidx: f"__builtin_nontemporal_load({ctx.render_ptr(bidx)})")]) + self.string_rewrite
 
   # https://clang.llvm.org/docs/AttributeReference.html#amdgpu-flat-work-group-size
   # NOTE: this makes hlb_cifar10 twice as fast, there may be more gains in tweaking these parameters
@@ -599,6 +600,7 @@ template<> inline __attribute__((device)) int _tg_dpp_gfx900<0x164, 15, 15, true
 template<> inline __attribute__((device)) int _tg_dpp_gfx900<0x168, 15, 15, true>(int, int s) { return __builtin_amdgcn_ds_swizzle(s, 0x201f); }
 #define __builtin_amdgcn_update_dpp(o, s, c, r, b, bc) _tg_dpp_gfx900<(c), (r), (b), (bc)>((o), (s))
 #define __builtin_amdgcn_permlanex16(a, b, s0, s1, fi, bc) __builtin_amdgcn_ds_swizzle((a), 0x401f)''')
+      if getenv("GFX900_NO_NT", 1): defines.append("#define __builtin_nontemporal_load(p) (*(p))")
     if any(dt in dtypes.fp8s for dt, _ in used_dtypes):
       defines += ["typedef unsigned char hip_bf8;", "typedef unsigned char hip_fp8;"]
     if any((u.op is Ops.CAST and u.dtype in dtypes.fp8s and u.src[0].dtype == dtypes.float) or

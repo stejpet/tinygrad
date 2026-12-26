@@ -1,7 +1,9 @@
 from __future__ import annotations
 from typing import Callable
 from tinygrad import Tensor, UOp, dtypes
-from tinygrad.helpers import round_up
+from tinygrad.helpers import ContextVar, round_up
+
+TOPK_SAMPLE = ContextVar("TOPK_SAMPLE", 0)
 from tinygrad.llm import ops
 from tinygrad.llm.gguf import find_packed
 from slopkernels.models import kernels as K
@@ -40,6 +42,12 @@ def make_lin(weights:dict[str, Tensor], packed:dict[str, tuple[int, Tensor, int,
   return _lin
 
 def sample(lg:Tensor, temperature:Tensor, vocab_size:int, scale:float=1.0, softcap:float=0.0) -> Tensor:
+  if TOPK_SAMPLE.value:
+    if (isinstance(lg.device, str) and (t := ops.amd_target(lg.device)) is not None and t[0] in (9, 11, 12)
+        and lg.dtype == dtypes.float32 and lg.ndim == 2 and int(lg.shape[0]) == 1 and vocab_size >= 4096):
+      k = K.logits_top_cands(int(lg.shape[1]), vocab_size, scale=scale, softcap=softcap, chunks=128, per_chunk=4)
+      return ops.run_uop(k, (UOp.alloc((2, 512), dtypes.uint32, device=lg.device),), lg)[0]
+    return finalize_logits(lg, vocab_size, scale, softcap)[:, :vocab_size].contiguous()
   if (isinstance(lg.device, str) and (t := ops.amd_target(lg.device)) is not None and t[0] in (9, 11, 12)
       and lg.dtype == dtypes.float32 and lg.ndim == 2 and int(lg.shape[0]) == 1):
     seed, cnt = Tensor._next_counter(lg.device, 1)

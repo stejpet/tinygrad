@@ -1,5 +1,5 @@
 from __future__ import annotations
-import functools, html, json, pathlib, queue, re, socket, socketserver, threading, time, traceback, typing, uuid
+import functools, hmac, html, json, pathlib, queue, re, socket, socketserver, threading, time, traceback, typing, uuid
 from tinygrad.helpers import DEBUG, colored, stderr_log
 from tinygrad.viz.serve import TCPServerWithReuse, Handler as VizHandler
 from tinygrad.llm.tokenizer import SimpleTokenizer
@@ -127,8 +127,10 @@ class StreamRouter:
     if self.mode == "undecided": yield from self.route("", final)
 
 class Request:
-  def __init__(self, ids:list[int], disconnected:typing.Callable[[], bool], max_tokens:int|None=None, temperature:float=0.0, log_prefix:str=""):
+  def __init__(self, ids:list[int], disconnected:typing.Callable[[], bool], max_tokens:int|None=None, temperature:float=0.0,
+               top_k:int=0, top_p:float=1.0, min_p:float=0.0, stop:list[str]|None=None, log_prefix:str=""):
     self.ids, self.disconnected, self.max_tokens, self.temperature, self.log_prefix = ids, disconnected, max_tokens, temperature, log_prefix
+    self.top_k, self.top_p, self.min_p, self.stop = top_k, top_p, min_p, stop or []
     self.finish_reason = "stop"
     self.cached_tokens = 0
     self.error: Exception|None = None
@@ -137,9 +139,34 @@ class Request:
 class Handler(VizHandler):
   server: LLMServer
   def log_request(self, code='-', size='-'): pass
+  def end_headers(self):
+    self.send_header("Access-Control-Allow-Origin", "*")
+    super().end_headers()
+  def _send_error(self, status_code:int, message:str, err_type:str="invalid_request_error", param:str|None=None, code:str|None=None):
+    err: dict[str, typing.Any] = {"message": message, "type": err_type}
+    if param is not None: err["param"] = param
+    if code is not None: err["code"] = code
+    try: self.send_data(json.dumps({"error": err}).encode(), status_code=status_code)
+    except (BrokenPipeError, ConnectionResetError): pass
+  def _check_auth(self) -> bool:
+    if not self.server.api_key: return True
+    auth = self.headers.get("Authorization", "")
+    if hmac.compare_digest(auth, f"Bearer {self.server.api_key}"): return True
+    self._send_error(401, "Invalid API key", err_type="authentication_error", code="invalid_api_key")
+    return False
+  def do_OPTIONS(self):
+    self.send_response(204)
+    self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+    self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+    self.send_header("Content-Length", "0")
+    self.end_headers()
   def do_GET(self):
-    if self.path == "/v1/models": self.send_data(json.dumps({"object":"list","data":[{"id":self.server.model_name,"object":"model"}]}).encode())
-    elif self.path.startswith("/assets/"): super().do_GET()
+    path = self.path.split("?", 1)[0]
+    if path == "/health": self.send_data(json.dumps({"status":"ok"}).encode())
+    elif path == "/v1/models":
+      if not self._check_auth(): return
+      self.send_data(json.dumps({"object":"list","data":[{"id":self.server.model_name,"object":"model"}]}).encode())
+    elif path.startswith("/assets/"): super().do_GET()
     else: self.send_data((pathlib.Path(__file__).parent / "chat.html").read_bytes(), content_type="text/html")
   def run_model(self, req:Request, model_name:str, include_usage:bool=False, reasoning:bool=False, continuous_usage:bool=False):
     tok = self.server.tok
@@ -155,16 +182,36 @@ class Handler(VizHandler):
       return ret
     dec = tok.stream_decoder()
     router = StreamRouter(tok._special_tokens, reasoning)
+    stops = req.stop
+    stop_buf, stopped = "", False
+    def filter_stop(piece:str, final:bool=False) -> str:
+      nonlocal stop_buf, stopped
+      if not stops: return piece
+      if stopped: return ""
+      stop_buf += piece
+      hit_pos = min((pos for s in stops if (pos := stop_buf.find(s)) != -1), default=-1)
+      if hit_pos != -1:
+        emit, stop_buf, stopped = stop_buf[:hit_pos], "", True
+        return emit
+      if final:
+        emit, stop_buf = stop_buf, ""
+        return emit
+      hold = max((i for s in stops for i in range(1, min(len(stop_buf), len(s) - 1) + 1) if s.startswith(stop_buf[-i:])), default=0)
+      emit, stop_buf = stop_buf[:len(stop_buf)-hold], stop_buf[len(stop_buf)-hold:]
+      return emit
     self.server.waiting.put(req)
     yield chunk({"role":"assistant", "content":""})
     while (next_id := req.out.get()) is not None:
       out.append(next_id)
-      for field, delta in router.route(dec(next_id)): yield chunk({field:delta})
+      if not stopped:
+        piece = filter_stop(dec(next_id))
+        if piece or not stops:
+          for field, delta in router.route(piece): yield chunk({field:delta})
     if req.error is not None:
       yield {"error":{"message":f"{type(req.error).__name__}: {req.error}", "type":"server_error", "code":"generation_failed"}}
       return
     finish_reason = req.finish_reason
-    for field, delta in router.route(dec(), final=True): yield chunk({field:delta})
+    for field, delta in router.route(filter_stop(dec(), final=True), final=True): yield chunk({field:delta})
     tool_calls: list[dict] = []
     for m in re.finditer(router.call, router.buf, re.DOTALL):
       if (parsed := parse_tool_call(m.group(1))) is None:
@@ -181,57 +228,98 @@ class Handler(VizHandler):
     if include_usage: yield {"choices": [], "usage": usage(), **tmpl}
   def do_POST(self):
     request_st = time.perf_counter()
-    log_prefix = f"{self.path}  {colored('--', 'BLACK')}  "
-    raw_body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-    body: dict[str, typing.Any] = json.loads(raw_body.decode("utf-8"))
+    path = self.path.split("?", 1)[0]
+    log_prefix = f"{path}  {colored('--', 'BLACK')}  "
+    if path != "/v1/chat/completions":
+      return self._send_error(404, f"Unknown endpoint {path}", code="not_found")
+    if not self._check_auth(): return
+    try:
+      content_length = int(self.headers.get("Content-Length", "0"))
+      if content_length < 0: raise ValueError("negative Content-Length")
+      raw_body = self.rfile.read(content_length)
+      body: dict[str, typing.Any] = json.loads(raw_body.decode("utf-8"))
+      if not isinstance(body, dict): raise ValueError("request body must be a JSON object")
+    except Exception as e:
+      return self._send_error(400, f"Invalid JSON request body: {e}")
     if DEBUG >= 1: print(json.dumps(body, indent=2))
-    if self.path == "/v1/chat/completions":
-      # render and tokenize
-      normalize_messages(body["messages"])
-      rendered = self.server.template.render(messages=body["messages"], tools=body.get("tools"), add_generation_prompt=True, preserve_thinking=True)
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
+      return self._send_error(400, "'messages' must be a list of message objects", param="messages")
+    req_ctk = body.get("chat_template_kwargs")
+    if req_ctk is not None and not isinstance(req_ctk, dict):
+      return self._send_error(400, "'chat_template_kwargs' must be an object", param="chat_template_kwargs")
+    tmpl_kwargs: dict[str, typing.Any] = {"preserve_thinking": True, **self.server.chat_template_kwargs}
+    if req_ctk: tmpl_kwargs.update(req_ctk)
+    if body.get("reasoning_effort") is not None: tmpl_kwargs["reasoning_effort"] = body["reasoning_effort"]
+    if body.get("enable_thinking") is not None:
+      tmpl_kwargs["enable_thinking"] = body["enable_thinking"]
+      if body["enable_thinking"] is False and body.get("reasoning_effort") is None and not (req_ctk and "reasoning_effort" in req_ctk):
+        tmpl_kwargs.pop("reasoning_effort", None)
+    try:
+      max_tokens_raw = body.get("max_completion_tokens") if body.get("max_completion_tokens") is not None else body.get("max_tokens")
+      max_tokens = int(max_tokens_raw) if max_tokens_raw is not None else None
+      temperature = self.server.default_temp if body.get("temperature") is None else float(body["temperature"])
+      top_p = self.server.default_top_p if body.get("top_p") is None else float(body["top_p"])
+      top_k = self.server.default_top_k if body.get("top_k") is None else int(body["top_k"])
+      min_p = self.server.default_min_p if body.get("min_p") is None else float(body["min_p"])
+    except (TypeError, ValueError) as e:
+      return self._send_error(400, f"Invalid request parameter: {e}")
+    stop_raw = body.get("stop")
+    if stop_raw is None: stop: list[str] = []
+    elif isinstance(stop_raw, str): stop = [stop_raw] if stop_raw else []
+    elif isinstance(stop_raw, list) and all(isinstance(s, str) for s in stop_raw): stop = [s for s in stop_raw if s]
+    else: return self._send_error(400, "'stop' must be a string or list of strings", param="stop")
+    # render and tokenize
+    try:
+      normalize_messages(messages)
+      rendered = self.server.template.render(messages=messages, tools=body.get("tools"), add_generation_prompt=True, **tmpl_kwargs)
       ids: list[int] = self.server.tok.encode(rendered)
-      log_prefix += f"prep:{(time.perf_counter()-request_st)*1e3:5.0f} ms  {colored('--', 'BLACK')}  "
-      if len(ids) >= self.server.model.max_context:
-        stderr_log(log_prefix + f"{colored('context length exceeded', 'red')}  in:{len(ids):5d}  max:{self.server.model.max_context:5d}\n")
-        return self.send_data(json.dumps({"error":{"message":f"prompt has {len(ids)} tokens, but the model context is "
-          f"{self.server.model.max_context}", "type":"invalid_request_error", "param":"messages", "code":"context_length_exceeded"}}).encode(),
-          status_code=400)
+    except Exception as e:
+      return self._send_error(400, f"Failed to render/tokenize prompt: {e}", param="messages")
+    log_prefix += f"prep:{(time.perf_counter()-request_st)*1e3:5.0f} ms  {colored('--', 'BLACK')}  "
+    if len(ids) >= self.server.model.max_context:
+      stderr_log(log_prefix + f"{colored('context length exceeded', 'red')}  in:{len(ids):5d}  max:{self.server.model.max_context:5d}\n")
+      return self._send_error(400, f"prompt has {len(ids)} tokens, but the model context is {self.server.model.max_context}",
+                              param="messages", code="context_length_exceeded")
 
-      # reply
-      max_tokens = body.get("max_completion_tokens") or body.get("max_tokens")
-      req = Request(ids, functools.partial(disconnected, self.connection), max_tokens=max_tokens, temperature=float(body.get("temperature", 0.0)),
-                    log_prefix=log_prefix)
-      stream_options = body.get("stream_options", {})
-      include_usage = not body.get("stream") or stream_options.get("include_usage", False)
-      continuous_usage = include_usage and stream_options.get("continuous_usage_stats", False)
-      chunks = self.run_model(req, body["model"], include_usage, continuous_usage=continuous_usage,
-                              reasoning=rendered.rstrip().endswith(tuple(f[0] for f in StreamRouter.FORMATS)))
-      if body.get("stream"): self.stream_json(chunks)
-      else:
-        out, reasoning, tool_calls, finish_reason = [], [], [], "stop"
-        for c in chunks:
-          if "error" in c: return self.send_data(json.dumps(c).encode(), status_code=500)
-          if not c["choices"]: continue
-          choice = c["choices"][0]
-          if (delta := choice.get("delta", {})):
-            if delta.get("content"): out.append(delta["content"])
-            if delta.get("reasoning_content"): reasoning.append(delta["reasoning_content"])
-            tool_calls += [{k:v for k, v in tc.items() if k != "index"} for tc in delta.get("tool_calls", [])]
-          if choice.get("finish_reason"): finish_reason = choice["finish_reason"]
-        message: dict[str, typing.Any] = {"role":"assistant", "content":"".join(out) or None}
-        if reasoning: message["reasoning_content"] = "".join(reasoning)
-        if tool_calls: message["tool_calls"] = tool_calls
-        try:
-          self.send_data(json.dumps({**c, "object":"chat.completion",
-            "choices":[{"index":0, "message":message, "finish_reason":finish_reason}]}).encode())
-        except (BrokenPipeError, ConnectionResetError): pass
+    # reply
+    req = Request(ids, functools.partial(disconnected, self.connection), max_tokens=max_tokens, temperature=temperature,
+                  top_k=top_k, top_p=top_p, min_p=min_p, stop=stop, log_prefix=log_prefix)
+    stream_options = body.get("stream_options") or {}
+    include_usage = not body.get("stream") or stream_options.get("include_usage", False)
+    continuous_usage = include_usage and stream_options.get("continuous_usage_stats", False)
+    model_name = body.get("model") or self.server.model_name
+    chunks = self.run_model(req, model_name, include_usage, continuous_usage=continuous_usage,
+                            reasoning=rendered.rstrip().endswith(tuple(f[0] for f in StreamRouter.FORMATS)))
+    if body.get("stream"): self.stream_json(chunks)
     else:
-      raise RuntimeError(f"unhandled path {self.path}")
+      out, reasoning, tool_calls, finish_reason = [], [], [], "stop"
+      for c in chunks:
+        if "error" in c: return self.send_data(json.dumps(c).encode(), status_code=500)
+        if not c["choices"]: continue
+        choice = c["choices"][0]
+        if (delta := choice.get("delta", {})):
+          if delta.get("content"): out.append(delta["content"])
+          if delta.get("reasoning_content"): reasoning.append(delta["reasoning_content"])
+          tool_calls += [{k:v for k, v in tc.items() if k != "index"} for tc in delta.get("tool_calls", [])]
+        if choice.get("finish_reason"): finish_reason = choice["finish_reason"]
+      message: dict[str, typing.Any] = {"role":"assistant", "content":"".join(out) or None}
+      if reasoning: message["reasoning_content"] = "".join(reasoning)
+      if tool_calls: message["tool_calls"] = tool_calls
+      try:
+        self.send_data(json.dumps({**c, "object":"chat.completion",
+          "choices":[{"index":0, "message":message, "finish_reason":finish_reason}]}).encode())
+      except (BrokenPipeError, ConnectionResetError): pass
 
 class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
   daemon_threads = True
-  def __init__(self, server_address:tuple, model:Transformer|LLMRunner, model_name:str, tok:SimpleTokenizer, template:typing.Any):
+  def __init__(self, server_address:tuple, model:Transformer|LLMRunner, model_name:str, tok:SimpleTokenizer, template:typing.Any,
+               default_temp:float=0.0, default_top_p:float=1.0, default_top_k:int=0, default_min_p:float=0.0,
+               api_key:str|None=None, chat_template_kwargs:dict[str, typing.Any]|None=None):
     self.model, self.model_name, self.tok, self.template = model, model_name, tok, template
+    self.default_temp, self.default_top_p, self.default_top_k, self.default_min_p = default_temp, default_top_p, default_top_k, default_min_p
+    self.api_key = api_key
+    self.chat_template_kwargs = dict(chat_template_kwargs or {})
     self.waiting: queue.Queue[Request|None] = queue.Queue()
     super().__init__(server_address, Handler)
 
@@ -258,18 +346,25 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     req.cached_tokens = cache_start_pos = self.model.get_start_pos(req.ids)
     stderr_log(req.log_prefix + f"in:{colored(f'{cache_start_pos:5d}', 'green')} +{len(req.ids)-cache_start_pos:5d}  {colored('--', 'BLACK')}  ")
     prompt_tokens = len(req.ids)
+    stop_dec = self.tok.stream_decoder() if req.stop else None
+    stop_tail, max_stop = "", max((len(s) for s in req.stop), default=0)
     st = pt = time.perf_counter()
     try:
-      for next_id in self.model.generate(req.ids, temperature=req.temperature):
+      for next_id in self.model.generate(req.ids, temperature=req.temperature, top_k=req.top_k, top_p=req.top_p, min_p=req.min_p,
+                                         cancelled=req.disconnected):
         if n == 0: stderr_log(f"prefill:{(prompt_tokens-cache_start_pos)/((pt:=time.perf_counter())-st):4.0f} tok/s  {colored('--', 'BLACK')}  ")
         if self.tok.is_end(next_id): break
         if req.disconnected(): return
         yield next_id
         n += 1
+        if stop_dec is not None:
+          stop_tail += stop_dec(next_id)
+          if any(s in stop_tail for s in req.stop): break
+          if len(stop_tail) > max_stop: stop_tail = stop_tail[-max_stop:]
         if req.max_tokens is not None and n >= req.max_tokens:
           req.finish_reason = "length"
           break
-      finished = True
+      finished = not req.disconnected()
     finally:
       et = time.perf_counter()
       total = f"total:{et-st:6.2f}s"

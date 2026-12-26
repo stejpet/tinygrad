@@ -4,7 +4,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from tinygrad import Context, Device, Tensor, UOp, dtypes
 from tinygrad.dtype import least_upper_dtype
-from tinygrad.helpers import SLOP, ceildiv, prod
+from tinygrad.helpers import SLOP, ceildiv, getenv, prod
 from tinygrad.llm.gguf import QUANT_SIZES
 from tinygrad.renderer.cstyle import HIPRenderer
 from tinygrad.uop.ops import Ops, resolve
@@ -99,14 +99,22 @@ def linear_quant(packed:Tensor, x:Tensor, ggml_type:int, *, in_features:int, out
     out = _run_kernel(f"{arch}_gemm_f16", out_shape, dev, packed, x_f16, _iq_lut(ggml_type, dev), vt,
                       axis=out_axis, qtype=ggml_type, m_blks=out_shape[0] // (mt * 16), m_tiles=mt, out_features=local_out, in_features=in_f,
                       raw_bytes=raw_bytes)
+  elif (groups == 1 and target == (9, 0, 0) and getenv("GFX900_GEMM", 1) and tokens % 16 == 0 and local_out % 16 == 0
+        and ((ggml_type == 8 and in_f % 32 == 0) or (ggml_type == 14 and in_f % 256 == 0))):
+    out_shape = _shard_shape((splits * tokens, out_f), out_axis, ndev)
+    x_f16 = x_in.half().reshape(out_shape[0], in_f).contiguous() if x_axis is None else x_in.half().contiguous()
+    vt = (valid_tokens if valid_tokens is not None else x.shape[1]) if (out_shape[0] == tokens and x.ndim == 3 and x_shape[0] == 1) else out_shape[0]
+    out = _run_kernel("gfx900_gemm_f16", out_shape, dev, packed, x_f16, vt,
+                      axis=out_axis, qtype=ggml_type, tokens=out_shape[0], out_features=local_out, in_features=in_f, raw_bytes=raw_bytes)
   else:
     x_tokens = int(prod(x_shard[:-1]))
     x_flat = x_in.float().reshape(x_tokens, in_f).contiguous() if x_in.uop.axis is None else x_in.float().contiguous()
+    gemv_arch = (90 if target == (9, 0, 0) and getenv("GFX900_GEMV", 1) else
+                 (0 if target[0] == 9 and target[1] < 4 else target[0]) if isinstance(x.numel(), int) else 0)
     out = _run_kernel("amd_gemv_quant_f32", _shard_shape((splits * tokens, out_f), out_axis, ndev), dev, packed, x_flat,
                       (lut := _iq_lut(ggml_type, dev)).bitcast(dtypes.int32), lut, axis=out_axis, qtype=ggml_type,
                       tokens=x_tokens, x_rows=x_tokens, out_features=local_out, in_features=in_f, raw_bytes=raw_bytes,
-                      group_rows=rows if groups > 1 else 0, use_sel=0, x_share=1, ndev=1,
-                      arch=(0 if target[0] == 9 and target[1] < 4 else target[0]) if isinstance(x.numel(), int) else 0, num_experts=0)
+                      group_rows=rows if groups > 1 else 0, use_sel=0, x_share=1, ndev=1, arch=gemv_arch, num_experts=0)
   if out is None: return None
   if splits > 1: out = out.reshape(splits, tokens, out_f).sum(0)
   if groups > 1: out = out.reshape(groups, rows, out_f).permute(1, 0, 2)
@@ -148,7 +156,9 @@ def expert_moe(packed:Tensor, weight:Tensor, sel:Tensor, x:Tensor, ggml_type:int
   out = _run_kernel("amd_gemv_quant_f32", out_shape, dev, packed, x_flat, sel_p.cast(dtypes.int32).flatten(),
                     _iq_lut(ggml_type, dev), axis=out_axis, qtype=ggml_type, tokens=B * Tm * slots, x_rows=x_rows,
                     out_features=local_out, in_features=local_in, raw_bytes=raw_bytes, group_rows=0, use_sel=1, x_share=slots // x_slots,
-                    ndev=ndev, arch=(0 if target[0] == 9 and target[1] < 4 else target[0]), num_experts=int(weight.shape[0]))
+                    ndev=ndev, arch=(90 if target == (9, 0, 0) and ((B * Tm >= 16 and getenv("GFX900_MOE_GEMM", 1)) or
+                                     (B * Tm < 16 and getenv("GFX900_GEMV", 1))) else
+                                     (0 if target[0] == 9 and target[1] < 4 else target[0])), num_experts=int(weight.shape[0]))
   if out is None: return None
   out = (out.reshape(splits, B, Tm, slots, global_out).sum(0) if splits > 1 else
          out.reshape((ndev, B, Tm, slots, global_out) if ndev > 1 else (B, Tm, slots, global_out)))

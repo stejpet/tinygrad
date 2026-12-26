@@ -1,4 +1,4 @@
-import sys, codecs, itertools, typing, re, string, unicodedata, json, pathlib
+import sys, codecs, functools, itertools, typing, re, string, unicodedata, json, pathlib
 from tinygrad.helpers import partition
 
 class SimpleTokenizer:
@@ -46,6 +46,19 @@ class SimpleTokenizer:
     self._tok2bytes = {tid: tok for tok, tid in self._normal_tokens.items()} | {tid: tok.encode() for tok, tid in self._special_tokens.items()}
     self.preset, self.chat_template = preset, chat_template
     self.bos_id, self.add_bos, self.eos_id, self.eot_id, self.eom_id = bos_id, add_bos, eos_id, eot_id, eom_id
+    normal_toks = self._normal_tokens
+    @functools.lru_cache(maxsize=65536)
+    def _bpe(word:bytes) -> tuple[int, ...]:
+      if (early_token:=normal_toks.get(word)) is not None: return (early_token,)
+      parts = [bytes([b]) for b in word]
+      # greedily merge any parts that we can
+      while True:
+        i = min([(sys.maxsize, -1)] + [(normal_toks.get(parts[j]+parts[j+1], sys.maxsize), j) for j in range(len(parts)-1)])[1]
+        if i == -1: break
+        parts[i:i+2] = [parts[i] + parts[i+1]]
+      try: return tuple(normal_toks[p] for p in parts)
+      except KeyError: raise RuntimeError("token not found")
+    self._bpe = _bpe
 
   @staticmethod
   def from_gguf_kv(kv:dict):
@@ -72,20 +85,12 @@ class SimpleTokenizer:
       eot_id=eos[1] if len(eos) > 1 else None, eom_id=eos[2] if len(eos) > 2 else None,
       chat_template=template.read_text() if (template:=path / "chat_template.jinja").exists() else tok_cfg.get("chat_template"))
 
-  def _encode_word(self, word:bytes) -> list[int]:
-    if (early_token:=self._normal_tokens.get(word)) is not None: return [early_token]
-    parts = [bytes([b]) for b in word]
-    # greedily merge any parts that we can
-    while True:
-      i = min([(sys.maxsize, -1)] + [(self._normal_tokens.get(parts[j]+parts[j+1], sys.maxsize), j) for j in range(len(parts)-1)])[1]
-      if i == -1: break
-      parts[i:i+2] = [parts[i] + parts[i+1]]
-    try: return [self._normal_tokens[p] for p in parts]
-    except KeyError: raise RuntimeError("token not found")
+  def _encode_word(self, word:bytes) -> list[int]: return list(self._bpe(word))
   def _encode_sentence(self, chunk:str) -> list[int]:
     if self._pre_split is None: words = self._split_to_word.findall(chunk)
     else: words = [w for p in self._pre_split.split(chunk) for w in self._split_to_word.split(p) if w]
-    return [tok for word in words for tok in self._encode_word(word.encode())]
+    encode_word = self._bpe if "_encode_word" not in self.__dict__ else self._encode_word
+    return [tok for word in words for tok in encode_word(word.encode())]
   def encode(self, text:str) -> list[int]:
     tokens: list[int] = []
     pos = 0

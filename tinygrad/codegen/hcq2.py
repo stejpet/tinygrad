@@ -2,7 +2,7 @@ from typing import Any, Sequence
 import itertools, ctypes, struct, time
 from dataclasses import replace, dataclass
 from collections import defaultdict, Counter
-from tinygrad.helpers import dedup, unwrap, to_tuple, partition, to_name, VIZ, ALL2ALL, PROFILE, colored, size_to_str, prod, panic
+from tinygrad.helpers import getenv, dedup, unwrap, to_tuple, partition, to_name, VIZ, ALL2ALL, PROFILE, colored, size_to_str, prod, panic
 from tinygrad.device import Device, BufferSpec, Compiled, HCQ_DEVS, HOST_DEVS, UVM_DEVS, ProfileProgramEvent, is_iface_usb, host_of, last_host
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, graph_rewrite, uopfunc, sym_infer
 from tinygrad.uop.ops import pm_renumber_slots, AxisType, BottomUpGate
@@ -228,9 +228,10 @@ def enqueue(l:UOp, profile:bool) -> UOp: # the calls of a run become one call, i
   num_copy = max(1, min(len(ring), 8 if {d.split(":")[0] for d in ring} == {"AMD"} else 1) if ALL2ALL >= 1 else 1)
   copy_of = {(dst, src): (i - j - 1) % len(ring) % num_copy for i, dst in enumerate(ring) for j, src in enumerate(ring)}
 
-  def queue_for(c:UOp) -> str:
+  def queue_for(c:UOp, d:str="") -> str:
     if c.body.op is Ops.PROGRAM: return "COMPUTE:0"
     if c.body.op is Ops.NATIVE: return "ENCDEC:0"
+    if d.split(":")[0] == "HIP" and Device.target_for(d).arch == "gfx900" and getenv("HIP_SINGLE_STREAM", 1): return "COMPUTE:0"
     return f"COPY:{copy_of.get((Device.canonicalize(to_tuple(c.src[1].device)[0]), Device.canonicalize(to_tuple(c.src[2].device)[0])), 0)}"
 
   srcs:list[UOp] = []
@@ -239,7 +240,7 @@ def enqueue(l:UOp, profile:bool) -> UOp: # the calls of a run become one call, i
     else:
       run = [(c, unwrap(d)) for c, d in grp]
       groups = {d: (host_of(d), d if is_iface_usb(d) else (t:=Device.target_for(d)).interface or t.device) for d in dedup(d for _, d in run)}
-      srcs.append(merge_run([[(c, d, queue_for(c)) for c, d in run if groups[d] == g] for g in dedup(groups.values())], profile))
+      srcs.append(merge_run([[(c, d, queue_for(c, d)) for c, d in run if groups[d] == g] for g in dedup(groups.values())], profile))
   return l.replace(src=tuple(srcs))
 
 # **** 2. merge

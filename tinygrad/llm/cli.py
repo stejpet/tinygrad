@@ -1,10 +1,10 @@
 from __future__ import annotations
-import sys, argparse, ast, functools, json, pathlib, time, re
+import os, sys, argparse, ast, functools, json, pathlib, time, re
 from typing import Any, Callable, TYPE_CHECKING
 from tinygrad import nn, Device, Tensor
 from tinygrad.engine.jit import jit_load, jit_save
 from tinygrad.uop.ops import UOp, Ops
-from tinygrad.helpers import DEBUG, Timing, GlobalCounters, Context, fetch, profile_marker, getenv, round_up, unwrap
+from tinygrad.helpers import DEBUG, Timing, GlobalCounters, Context, ContextVar, fetch, profile_marker, getenv, round_up, unwrap
 from tinygrad.llm.gguf import gguf_copy, gguf_parse, GGUFPackedTable
 from tinygrad.llm.model import PLEConfig, Transformer
 from tinygrad.llm.runner import LLMRunner
@@ -54,7 +54,7 @@ class FallbackTemplate:
     if self.tok.preset == 'glm4': return ""
     if self.tok.preset == 'tekken': return "[/INST]"
     return self.tok.decode([self.tok.eos_id])
-  def render(self, messages:list[dict], tools=None, add_generation_prompt:bool=True, preserve_thinking:bool=False) -> str:
+  def render(self, messages:list[dict], tools=None, add_generation_prompt:bool=True, preserve_thinking:bool=False, **kwargs) -> str:
     out = self.tok.decode([self.tok.bos_id] if self.tok.add_bos and self.tok.bos_id is not None else [])
     out += "<sop>" if self.tok.preset == 'glm4' else ""
     for msg in messages:
@@ -88,7 +88,24 @@ def main():
                       help="Pipeline/layer parallel device count (e.g. 3) or comma-separated layer counts (e.g. 12,14,14)")
   parser.add_argument("--draft", help="Draft model GGUF for speculative decoding")
   parser.add_argument("--draft_tokens", type=int, default=3, help="Tokens drafted per speculative step")
+  parser.add_argument("--host", default="0.0.0.0", help="Host address to bind with --serve (default 0.0.0.0)")
+  parser.add_argument("--api_key", default=None, help="Optional Bearer API key required for --serve")
+  parser.add_argument("--alias", default=None, help="Model display name for --serve /v1/models")
+  parser.add_argument("--temp", type=float, default=0.0, help="Default sampling temperature (0.0 for greedy)")
+  parser.add_argument("--top_p", type=float, default=1.0, help="Default top-p (nucleus) sampling threshold")
+  parser.add_argument("--top_k", type=int, default=0, help="Default top-k sampling limit (0 disables)")
+  parser.add_argument("--min_p", type=float, default=0.0, help="Default min-p sampling threshold (0.0 disables)")
+  parser.add_argument("--chat_template_kwargs", default=None, help="JSON object of extra kwargs passed to chat template.render()")
+  parser.add_argument("--reasoning_effort", default=None, help="Default reasoning_effort passed to chat template (e.g. xhigh, high, low, off)")
   args = parser.parse_args()
+  chat_template_kwargs: dict[str, Any] = {}
+  if args.chat_template_kwargs:
+    chat_template_kwargs = json.loads(args.chat_template_kwargs)
+    if not isinstance(chat_template_kwargs, dict): parser.error("--chat_template_kwargs must be a JSON object")
+  if args.reasoning_effort is not None: chat_template_kwargs["reasoning_effort"] = args.reasoning_effort
+  if (args.serve or args.temp > 0 or args.top_k > 0 or args.top_p < 1.0 or args.min_p > 0.0) and "TOPK_SAMPLE" not in os.environ:
+    os.environ["TOPK_SAMPLE"] = "1"
+    if "TOPK_SAMPLE" in ContextVar._cache: ContextVar._cache["TOPK_SAMPLE"].value = 1
   if args.benchmark: args.max_context = max(args.max_context, round_up(sum(args.benchmark)+1, 1024))
 
   # load the model
@@ -120,7 +137,7 @@ def main():
     else:
       draft = ggufs[1] if args.draft else None
       model, kv = Transformer.from_gguf(ggufs[0], args.max_context, shard=args.shard, draft=draft, n_draft=args.draft_tokens, pipeline=args.pipeline)
-  model_name = kv.get('general.name') or kv.get('general.basename') or kv.get('_name_or_path') or args.model
+  model_name = args.alias or kv.get('general.name') or kv.get('general.basename') or kv.get('_name_or_path') or args.model
   file_sizes = [y.nbytes()*args.shard for y in UOp.sink(*[x.uop for x in nn.state.get_parameters(model)]).toposort() if y.op is Ops.BUFFER]
   print(f"loaded model \"{model_name}\" at {sum(file_sizes)*1e-9/(time.perf_counter()-st):.2f} GB/s with {sum(file_sizes):,} bytes "
         f"and {sum(x.numel() for x in nn.state.get_parameters(model)):,} params, "
@@ -157,13 +174,16 @@ def main():
     return jit_save(jits, args.export, metadata, refs={**refs, "caches":caches})
 
   # start server
-  if args.serve: LLMServer(('', args.serve), model, model_name, tok, template).serve_forever()
+  if args.serve:
+    LLMServer((args.host, args.serve), model, model_name, tok, template,
+              default_temp=args.temp, default_top_p=args.top_p, default_top_k=args.top_k, default_min_p=args.min_p,
+              api_key=args.api_key, chat_template_kwargs=chat_template_kwargs).serve_forever()
 
   # do benchmark
   if args.benchmark is not None:
     keep, (n_pp, n_tg) = 20, args.benchmark
     if (log:=getenv("BENCHMARK_LOG", "")): from extra.bench_log import bench_log
-    gen = model.generate(toks:=tok.encode(" ".join(map(str, range(n_pp))))[:n_pp] if n_pp else [tok.bos_id or 0])
+    gen = model.generate(toks:=tok.encode(" ".join(map(str, range(n_pp))))[:n_pp] if n_pp else [tok.bos_id or 0], checkpoint=False)
     for i in range(n_tg+1):
       profile_marker(f"decode @ {i-1}" if i else "prefill")
       if i == keep+1 and n_tg > 2*keep: print("...")
@@ -181,9 +201,9 @@ def main():
   while 1:
     try: messages.append({"role":"user", "content":input('>>> ')})
     except EOFError: break
-    ids = tok.encode(template.render(messages=messages, add_generation_prompt=True))
+    ids = tok.encode(template.render(messages=messages, add_generation_prompt=True, **chat_template_kwargs))
     reply, dec = "", tok.stream_decoder()
-    for next_id in model.generate(ids):
+    for next_id in model.generate(ids, temperature=args.temp, top_k=args.top_k, top_p=args.top_p, min_p=args.min_p):
       if tok.is_end(next_id):
         sys.stdout.write(dec() + "\n\n")
         break

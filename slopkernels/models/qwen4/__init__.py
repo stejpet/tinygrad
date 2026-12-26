@@ -3,7 +3,7 @@ import functools
 from typing import Callable
 from tinygrad import Tensor, TinyJit, UOp, dtypes
 from tinygrad.dtype import DType
-from tinygrad.helpers import prod, round_up, unwrap
+from tinygrad.helpers import getenv, prod, round_up, unwrap
 from tinygrad.llm import ops
 from tinygrad.llm.gguf import GGUFPackedTable, find_packed
 from tinygrad.llm.runner import LLMRunner
@@ -41,7 +41,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   shared_expert_dim = int(weights["blk.0.ffn_gate_shexp.weight"].shape[0])
   use_idx, kp_i, K_pools = c.max_context > c.indexer_top_k, c.indexer_kpool, c.indexer_top_k // c.indexer_kpool
 
-  default_cs = (64, 256) if (arch == 9 and tgt[1] < 4 and c.max_context >= 512) else ((64, 256, 1024) if c.max_context >= 1024 else None)
+  default_cs = (64, 256, 1024) if c.max_context >= 1024 else ((64, 256) if c.max_context >= 512 else None)
   cs_list, flen, max_phys = prefill_sizes(c.max_context, chunk_sizes if chunk_sizes is not None else default_cs)
   max_cs = max(cs_list, default=1)
   N_kg = round_up(c.max_context, kp_i)
@@ -110,8 +110,11 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     d = p0[1].device
     rb0, rb1 = int(prod(int(d0) for d0 in p0[1].uop.max_shard_shape)), int(prod(int(d1) for d1 in p1[1].uop.max_shard_shape))
     ax = 2 if (sharded and p0[4] == 0) else None
-    kd = K.dual_quant_gemv(out_loc, D, p0[0], rb0, p1[0], rb1, do_swiglu=do_swiglu, stream_w=True)
     outs = (_alloc((1, 1, out_loc), ax=ax, d=d),) if do_swiglu else (_alloc((1, 1, out_loc), ax=ax, d=d), _alloc((1, 1, out_loc), ax=ax, d=d))
+    if tgt == (9, 0, 0) and p0[0] in (8, 14) and p1[0] in (8, 14) and getenv("GFX900_DUAL_GEMV", 1):
+      kd = K.gfx900_dual_quant_gemv(out_loc, D, p0[0], rb0, p1[0], rb1, do_swiglu=do_swiglu)
+      return ops.run_uop(kd, outs, p0[1], p1[1], h)
+    kd = K.dual_quant_gemv(out_loc, D, p0[0], rb0, p1[0], rb1, do_swiglu=do_swiglu, stream_w=True)
     return ops.run_uop(kd, outs, p0[1], p1[1], h, luts_by_dev[(p0[0], d)], luts_by_dev[(p1[0], d)])
 
   def _hc_mix(xn:Tensor, di_k:str, up_k:str, T:int|UOp, T_pad:int, h_dt:DType) -> tuple[Tensor, Tensor]:
@@ -248,14 +251,24 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       sel, probs = ops.run_uop(k_tk, (_alloc((1, T_pad, c.num_experts_per_tok), dtypes.int32, d=d_i),
                                       _alloc((1, T_pad, c.num_experts_per_tok), d=d_i)), r_logits, T)
       he = h.unsqueeze(2)
-      ge, ue = _moe(p+"ffn_gate_exps.weight", sel, he), _moe(p+"ffn_up_exps.weight", sel, he)
-      h_exp_loc, k_t = int(ge.uop.max_shard_shape[-1]), T_pad * c.num_experts_per_tok
-      ep_sh = ge.ndim == 5
-      k_sw_e = QK.moe_swiglu(h_exp_loc, c.num_experts_per_tok, T_pad, gate_dt=ge.dtype, up_dt=ue.dtype, out_dt=dtypes.float32)
-      ax_sw = 0 if ep_sh else (2 if ge.uop.axis == 3 else None)
-      ge_f, ue_f = (t.reshape(ndev if ep_sh else 1, k_t, -1) for t in (ge, ue))
-      (x_mid_f,) = ops.run_uop(k_sw_e, (_alloc((1, k_t, h_exp_loc), ax=ax_sw, d=d_i),), ge_f, ue_f, T)
-      x_mid = x_mid_f.reshape((ndev, 1, T_pad, c.num_experts_per_tok, -1) if ep_sh else (1, T_pad, c.num_experts_per_tok, -1))
+      mp_g, mp_u = moe_packed.get(p+"ffn_gate_exps.weight"), moe_packed.get(p+"ffn_up_exps.weight")
+      wg_t, wu_t = weights[p+"ffn_gate_exps.weight"], weights[p+"ffn_up_exps.weight"]
+      if (T_pad == 1 and tgt == (9, 0, 0) and getenv("GFX900_MOE_SWIGLU", 1)
+          and mp_g is not None and mp_u is not None and mp_g[0] == mp_u[0] and mp_g[0] in (8, 14)
+          and wg_t.uop.axis is None and wu_t.uop.axis is None and D <= 2048):
+        h_exp_loc = int(wg_t.shape[1])
+        rb_m = int(prod(int(d0) for d0 in mp_g[1].uop.max_shard_shape))
+        k_md = K.gfx900_moe_dual_swiglu(num_experts, c.num_experts_per_tok, h_exp_loc, D, mp_g[0], rb_m)
+        (x_mid,) = ops.run_uop(k_md, (_alloc((1, 1, c.num_experts_per_tok, h_exp_loc), d=d_i),), mp_g[1], mp_u[1], sel, h)
+      else:
+        ge, ue = _moe(p+"ffn_gate_exps.weight", sel, he), _moe(p+"ffn_up_exps.weight", sel, he)
+        h_exp_loc, k_t = int(ge.uop.max_shard_shape[-1]), T_pad * c.num_experts_per_tok
+        ep_sh = ge.ndim == 5
+        k_sw_e = QK.moe_swiglu(h_exp_loc, c.num_experts_per_tok, T_pad, gate_dt=ge.dtype, up_dt=ue.dtype, out_dt=dtypes.float32)
+        ax_sw = 0 if ep_sh else (2 if ge.uop.axis == 3 else None)
+        ge_f, ue_f = (t.reshape(ndev if ep_sh else 1, k_t, -1) for t in (ge, ue))
+        (x_mid_f,) = ops.run_uop(k_sw_e, (_alloc((1, k_t, h_exp_loc), ax=ax_sw, d=d_i),), ge_f, ue_f, T)
+        x_mid = x_mid_f.reshape((ndev, 1, T_pad, c.num_experts_per_tok, -1) if ep_sh else (1, T_pad, c.num_experts_per_tok, -1))
       x_down = _moe(p+"ffn_down_exps.weight", sel, x_mid)
       ep_red = x_down.ndim == 5
       if ep_red: x_down = (x_down * probs.unsqueeze(-1)).sum(-2, keepdim=True).sum(0)
@@ -281,10 +294,12 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     lg = _lin("output.weight", h_out)[:, 0].float()
     if isinstance(out_dev, tuple): lg = lg.to(out_dev[0])
     out_tok = sample(lg, _pipe_to(temperature, lg.device), c.vocab_size)
-    return _pipe_to(out_tok, tokens.device)
+    return out_tok.to("CPU") if out_tok.dtype != dtypes.int32 else _pipe_to(out_tok, tokens.device)
 
   def _write_ple(pt:GGUFPackedTable, li:int, tokens:list[int], sp:int, n_toks:int, chunk_size:int):
     pt.write(sp, ple_hash_ids(tokens, sp, n_toks, c, li), c.max_context + chunk_size)
 
   ple_writes: list[Callable] = [functools.partial(_write_ple, pt, li) for li, pt in enumerate(ple_tables.values())]
-  return LLMRunner({cs: TinyJit(_step) for cs in (1, *cs_list)}, weights, c.max_context, recurrent=True, caches=caches, ple_writes=ple_writes)
+  rec_state_tensors: list[Tensor] = [*conv_states.values(), *rec_states.values(), *ple_states.values()]
+  return LLMRunner({cs: TinyJit(_step) for cs in (1, *cs_list)}, weights, c.max_context, recurrent=True, caches=caches,
+                   ple_writes=ple_writes, recurrent_states=rec_state_tensors)

@@ -18,7 +18,7 @@ from tinygrad.runtime.autogen.amd.rdna3.ins import s_code_end
 class TCPServerWithReuse(socketserver.TCPServer):
   allow_reuse_address = True
   def __init__(self, server_address, RequestHandlerClass):
-    print(f"*** started server on http://127.0.0.1:{server_address[1]} at {time.perf_counter()-START_TIME:.2f} s")
+    print(f"*** started server on http://{server_address[0] or '127.0.0.1'}:{server_address[1]} at {time.perf_counter()-START_TIME:.2f} s")
     super().__init__(server_address, RequestHandlerClass)
 
 class HTTPRequestHandler(BaseHTTPRequestHandler):
@@ -33,11 +33,13 @@ class HTTPRequestHandler(BaseHTTPRequestHandler):
       self.send_response(200)
       self.send_header("Content-Type", "text/event-stream")
       self.send_header("Cache-Control", "no-cache")
+      self.send_header("X-Accel-Buffering", "no")
       self.end_headers()
       for r in source:
         self.wfile.write(f"data: {json.dumps(filter_keys(r))}\n\n".encode("utf-8"))
         self.wfile.flush()
       self.wfile.write("data: [DONE]\n\n".encode("utf-8"))
+      self.wfile.flush()
     # pass if client closed connection
     except (BrokenPipeError, ConnectionResetError): source.close()
 
