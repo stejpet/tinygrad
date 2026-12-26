@@ -299,6 +299,27 @@ def _b_gfx900_gemm() -> UOp:
   return _gguf._gfx900_gemm_f16_kernel(_p(0, (tok, outf), "f32"), _p(1, (rb,), "u8"), _p(2, (tok, inf), "f16"),
                                        out_features=outf, in_features=inf, ggml_type=qt, valid_tokens=_v(3, "valid_tokens"))
 
+def _b_gfx900_gemm_v3() -> UOp:
+  qt, tok, inf, outf, ks = _t("qtype", 8, 14), _t("tokens", 16), _t("in_features", 32), _t("out_features", 16), _t("ks", 1, 8)
+  rb = _t("raw_bytes", 1, 1 << 40)
+  p_out, p_raw, p_x, vt = _p(0, (tok, outf), "f32"), _p(1, (rb,), "u8"), _p(2, (tok, inf), "u16"), _v(3, "valid_tokens")
+  # Direct path (ks == 1): zero extra allocation, zero reduce launch
+  k_q8_1 = _gguf._gfx900_gemm_v3_q8_kernel(p_out, p_raw, p_x, tok=tok, out_features=outf, in_features=inf, valid_tokens=vt, ks=UOp.const(1, dtypes.weakint))
+  k_q6_1 = _gguf._gfx900_gemm_v3_q6_kernel(p_out, p_raw, p_x, tok=tok, out_features=outf, in_features=inf, valid_tokens=vt, ks=UOp.const(1, dtypes.weakint))
+  direct = UOp(Ops.WHERE, src=(qt.eq(8), k_q8_1, k_q6_1))
+  # Split-K path (ks > 1): partial[ks, tok, outf] -> vectorized FP32 reduce
+  partial = UOp.alloc((ks, tok, outf), dtypes.float32, slot=0)
+  p_part = _p(0, (ks, tok, outf), "f32")
+  k_q8_sk = _gguf._gfx900_gemm_v3_q8_kernel(p_part, p_raw, p_x, tok=tok, out_features=outf, in_features=inf, valid_tokens=vt, ks=ks)
+  k_q6_sk = _gguf._gfx900_gemm_v3_q6_kernel(p_part, p_raw, p_x, tok=tok, out_features=outf, in_features=inf, valid_tokens=vt, ks=ks)
+  k_red = _gguf._gfx900_splitk_reduce_kernel(p_out, _p(1, (ks, tok, outf), "f32"), tok=tok, out_features=outf, valid_tokens=_v(2, "valid_tokens"), ks=ks)
+  c_q8 = k_q8_sk.call(partial, p_raw, p_x, vt)
+  c_q6 = k_q6_sk.call(partial, p_raw, p_x, vt)
+  sk_q8 = UOp.sink(k_red.call(p_out, partial.after(c_q8), vt))
+  sk_q6 = UOp.sink(k_red.call(p_out, partial.after(c_q6), vt))
+  splitk = UOp(Ops.WHERE, src=(qt.eq(8), sk_q8, sk_q6))
+  return UOp(Ops.WHERE, src=(ks.eq(1), direct, splitk))
+
 def _b_flash_decode(rel:bool=False) -> UOp:
   B, H_KV, G, db, C, nb = _t("B", 1, 64), _t("H_KV", 1, 256), _t("G", 1, 16), _t("d_blks", 1, 8), _t("C", 1, 64), _t("n_blks", 1, 65536)
   voff, H, D, vkl, dpp = _t("valid_kv_offset", 0), H_KV * G, db * 64, _v(3 + 2 * rel, "valid_kv_len"), _t("arch", 9, 12) >= 11
@@ -426,6 +447,7 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "amd_gemv_quant_f32": _b_qgemv,
   **{f"{a}_gemm_f16": functools.partial(_b_gemm, kg, ln) for a, kg, ln in (("rdna4", 2, 32), ("rdna3", 1, 32), ("cdna", 4, 64))},
   "gfx900_gemm_f16": _b_gfx900_gemm,
+  "gfx900_gemm_f16_v3": _b_gfx900_gemm_v3,
   "amd_flash_decode": _b_flash_decode, "amd_flash_decode_rel": functools.partial(_b_flash_decode, True),
   "rdna4_flash_attn": functools.partial(_b_fa, True), "rdna3_flash_attn": functools.partial(_b_fa, False),
   "amd_hc_coeffs": _b_hc,

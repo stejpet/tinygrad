@@ -104,8 +104,15 @@ def linear_quant(packed:Tensor, x:Tensor, ggml_type:int, *, in_features:int, out
     out_shape = _shard_shape((splits * tokens, out_f), out_axis, ndev)
     x_f16 = x_in.half().reshape(out_shape[0], in_f).contiguous() if x_axis is None else x_in.half().contiguous()
     vt = (valid_tokens if valid_tokens is not None else x.shape[1]) if (out_shape[0] == tokens and x.ndim == 3 and x_shape[0] == 1) else out_shape[0]
-    out = _run_kernel("gfx900_gemm_f16", out_shape, dev, packed, x_f16, vt,
-                      axis=out_axis, qtype=ggml_type, tokens=out_shape[0], out_features=local_out, in_features=in_f, raw_bytes=raw_bytes)
+    if getenv("GFX900_GEMM_V3", 1):
+      n_tiles = ((out_shape[0] + 63) // 64) * ((local_out + 63) // 64)
+      n_kunits = in_f // (32 if ggml_type == 8 else 128)
+      ks = 4 if (n_tiles <= 40 and n_kunits >= 16 and n_kunits % 4 == 0) else (2 if (n_tiles <= 64 and n_kunits >= 8 and n_kunits % 2 == 0) else 1)
+      out = _run_kernel("gfx900_gemm_f16_v3", out_shape, dev, packed, x_f16.bitcast(dtypes.uint16), vt,
+                        axis=out_axis, qtype=ggml_type, tokens=out_shape[0], out_features=local_out, in_features=in_f, raw_bytes=raw_bytes, ks=ks)
+    else:
+      out = _run_kernel("gfx900_gemm_f16", out_shape, dev, packed, x_f16, vt,
+                        axis=out_axis, qtype=ggml_type, tokens=out_shape[0], out_features=local_out, in_features=in_f, raw_bytes=raw_bytes)
   else:
     x_tokens = int(prod(x_shard[:-1]))
     x_flat = x_in.float().reshape(x_tokens, in_f).contiguous() if x_in.uop.axis is None else x_in.float().contiguous()
