@@ -4,7 +4,7 @@ from dataclasses import dataclass, replace
 from typing import Callable
 from tinygrad import Tensor, nn, UOp, TinyJit, getenv, function, dtypes, Device
 from tinygrad.llm import ops
-from tinygrad.llm.gguf import gguf_parse, gguf_shard, GGUFPackedTable, _GGML_QUANT, find_packed
+from tinygrad.llm.gguf import gguf_parse, gguf_shard, gguf_load_devices, GGUFPackedTable, _GGML_QUANT, find_packed
 from tinygrad.llm.hf import hf_load
 from tinygrad.llm.ops import amd_custom_kernels_supported
 from tinygrad.llm.runner import LLMRunner
@@ -1227,6 +1227,13 @@ class Transformer(LLMRunner):
                      ple_writes=[b.ple.write_rows for b in self.blk if hasattr(b, 'ple')], vocab_size=config.vocab_size,
                      spec_jit=TinyJit(self._spec_step) if config.dflash else None, n_draft=config.dflash.n_draft if config.dflash else 0)
 
+  @staticmethod
+  def _pipe_to(x:Tensor, dev:str) -> Tensor:
+    if x.device == dev: return x
+    # Vega 10 (gfx900) direct PCIe P2P VRAM writes bypass peer L2 cache; stage via CPU host-pinned memory.
+    if isinstance(x.device, str) and x.device.split(":")[0] == "HIP" and dev.split(":")[0] == "HIP": return x.to("CPU").to(dev)
+    return x.to(dev)
+
   def forward(self, tokens:Tensor, temperature:Tensor, *start_pos:int|UOp, draft_probs:Tensor|None=None) -> Tensor:
     x = self.token_embd(t:=tokens.to(self.token_embd.weight.device)).float()  # (B, T, D)
     if hasattr(self, 'token_embd_norm'): x = self.token_embd_norm(x)
@@ -1234,14 +1241,27 @@ class Transformer(LLMRunner):
     elif self.config.attn_res_block_size: x = x.unsqueeze(2)
     idx_mask, pre = None, None
     hiddens: list[Tensor]|None = [] if self.config.dflash else None
-    for block in (self.looped_blk if self.config.loop else self.blk): x, idx_mask, pre = block(x, start_pos, idx_mask, t, pre, hiddens=hiddens)
+    for block in (self.looped_blk if self.config.loop else self.blk):
+      if (bdev := getattr(block, '_pipe_device', None)) is not None and x.device != bdev:
+        x = self._pipe_to(x, bdev)
+        if idx_mask is not None: idx_mask = self._pipe_to(idx_mask, bdev)
+        if pre is not None: pre = self._pipe_to(pre, bdev)
+        if t is not None: t = self._pipe_to(t, bdev)
+      x, idx_mask, pre = block(x, start_pos, idx_mask, t, pre, hiddens=hiddens)
+    if isinstance(odev := self.output.weight.device, str) and x.device != odev:
+      x = self._pipe_to(x, odev)
+      if pre is not None: pre = self._pipe_to(pre, odev)
     if pre is not None: x = weighted_sum(x, pre)
     elif hc is not None: x = self.output_hc.mix(x)[0] if hasattr(self, 'output_hc') else x.mean(2)
     elif self.config.attn_res_block_size: x = self.output_res_score.mix(x)
     # only run the output projection on the last token
     x = self.output_norm(x if hiddens is not None else x[:, -1:])
-    logits = tempered_logits((self.output(x[:, -1:])[:, -1] if draft_probs is None else self.output(x)).to(tokens.device), temperature, self.config)
-    out = _argmax(_gumbel(logits), keepdim=True) if draft_probs is None else _verify_draft(logits, draft_probs, tokens, temperature)
+    if draft_probs is None and isinstance(odev := self.output.weight.device, str) and odev != tokens.device:
+      logits = tempered_logits(self.output(x[:, -1:])[:, -1], self._pipe_to(temperature, odev), self.config)
+      out = self._pipe_to(_argmax(_gumbel(logits), keepdim=True), tokens.device)
+    else:
+      logits = tempered_logits((self.output(x[:, -1:])[:, -1] if draft_probs is None else self.output(x)).to(tokens.device), temperature, self.config)
+      out = _argmax(_gumbel(logits), keepdim=True) if draft_probs is None else _verify_draft(logits, draft_probs, tokens, temperature)
     if hiddens is not None: Tensor.realize(out, *self.dflash.cache_ctx(hiddens + [x], start_pos))
     return out
 
@@ -1267,7 +1287,8 @@ class Transformer(LLMRunner):
 
   @staticmethod
   def from_gguf(gguf:Tensor|str|pathlib.Path|tuple[dict, dict], max_context:int|None=None, realize=bool(getenv("REALIZE", 0)),
-                shard:int=1, draft:Tensor|str|pathlib.Path|tuple[dict, dict]|None=None, n_draft:int=3) -> tuple[Transformer|LLMRunner, dict]:
+                shard:int=1, draft:Tensor|str|pathlib.Path|tuple[dict, dict]|None=None, n_draft:int=3,
+                pipeline:int|tuple[int, ...]=1) -> tuple[Transformer|LLMRunner, dict]:
     load_model: Callable|None = None
     if SLOP == 2:
       assert draft is None, "SLOP=2 is not supported with draft"
@@ -1312,11 +1333,26 @@ class Transformer(LLMRunner):
         'ssm_conv1d_v.weight', 'ssm_dt.bias', 'ssm_a', 'ssm_beta.weight', 'ssm_f_b.weight', 'ssm_g.weight', 'ssm_g_b.weight', 'attn_gate.weight')})
       elif arch == 'muse-glimmer': rules['attn_gate.weight'] = 0
       shard_map = {name: rules[k] for name in entries if (k:=re.sub(r"^blk\.\d+\.", "", name)) in rules}
-    devices = tuple(Device.canonicalize(f'{Device.DEFAULT}:{i}') for i in range(shard))
-    ep = any(shape[-1] % (shard*_GGML_QUANT.get(typ, (1,))[0]) for k,(_,shape,typ) in entries.items() if k.endswith('ffn_down_exps.weight'))
-    ep_axis = 0 if amd_custom_kernels_supported(devices) else None
-    state_dict = gguf_shard(entries, devices, {k: v for k, v in ((k, ep_axis if ep and '_exps.' in k else v) for k, v in shard_map.items())
-                                               if v is not None}, repeats)
+    num_blocks_load = kv[f'{arch}.block_count'] - kv.get(f'{arch}.nextn_predict_layers', 0)
+    if draft is None:
+      entries = {k: v for k, v in entries.items() if not k.startswith('nextn.') and (not k.startswith('blk.') or int(k.split('.')[1]) < num_blocks_load)}
+    pipe_splits: tuple[int, ...] = (tuple(pipeline) if isinstance(pipeline, (tuple, list)) else
+      tuple(num_blocks_load // pipeline + (1 if i >= pipeline - (num_blocks_load % pipeline) else 0) for i in range(pipeline)) if pipeline > 1 else ())
+    assert not (shard > 1 and len(pipe_splits) > 1), "cannot combine tensor parallel --shard and layer parallel --pipeline"
+    if len(pipe_splits) > 1:
+      assert sum(pipe_splits) == num_blocks_load, f"pipeline splits {pipe_splits} must sum to {num_blocks_load} blocks"
+      pipe_devices = tuple(Device.canonicalize(f'{Device.DEFAULT}:{i}') for i in range(len(pipe_splits)))
+      block_devices = [d for d, cnt in zip(pipe_devices, pipe_splits) for _ in range(cnt)]
+      device_map = {k: (block_devices[int(k.split('.')[1])] if k.startswith('blk.') else
+                        pipe_devices[-1] if k.startswith('output') else pipe_devices[0]) for k in entries}
+      state_dict = gguf_load_devices(entries, device_map)
+    else:
+      block_devices = []
+      devices = tuple(Device.canonicalize(f'{Device.DEFAULT}:{i}') for i in range(shard))
+      ep = any(shape[-1] % (shard*_GGML_QUANT.get(typ, (1,))[0]) for k,(_,shape,typ) in entries.items() if k.endswith('ffn_down_exps.weight'))
+      ep_axis = 0 if amd_custom_kernels_supported(devices) else None
+      state_dict = gguf_shard(entries, devices, {k: v for k, v in ((k, ep_axis if ep and '_exps.' in k else v) for k, v in shard_map.items())
+                                                 if v is not None}, repeats)
 
     # all float state items should be float16, not float32
     state_dict = {k:v.cast('float16') if getenv("HALF", 1) and dtypes.is_float(v.dtype)
@@ -1473,6 +1509,13 @@ class Transformer(LLMRunner):
                                                    int(state_dict['dflash.markov_w1.weight'].shape[1]), n_draft))
     model = Transformer(config, devices if shard > 1 else None)
     for p in (nn.state.get_parameters(model) if shard > 1 else []): p.to_(devices)
+    if block_devices:
+      for b, bdev in zip(model.blk, block_devices):
+        b._pipe_device = bdev
+        for p in nn.state.get_parameters(b): p.to_(bdev)
+      for attr in ('output', 'output_norm', 'output_hc', 'output_res_score'):
+        if hasattr(model, attr):
+          for p in nn.state.get_parameters(getattr(model, attr)): p.to_(block_devices[-1])
     scales = {k.removesuffix('.scale'): state_dict.pop(k) for k in list(state_dict) if k.endswith('.scale')}
     nn.state.load_state_dict(model, state_dict, verbose=False, consume=True, realize=False)  # NOTE: rope_freqs.weight (32,) is unused
     for k, v in scales.items(): get_child(model, k).scale = v

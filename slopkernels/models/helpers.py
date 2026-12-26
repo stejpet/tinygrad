@@ -40,7 +40,7 @@ def make_lin(weights:dict[str, Tensor], packed:dict[str, tuple[int, Tensor, int,
   return _lin
 
 def sample(lg:Tensor, temperature:Tensor, vocab_size:int, scale:float=1.0, softcap:float=0.0) -> Tensor:
-  if (isinstance(lg.device, str) and (t := ops.amd_target(lg.device)) is not None and t[0] in (11, 12)
+  if (isinstance(lg.device, str) and (t := ops.amd_target(lg.device)) is not None and t[0] in (9, 11, 12)
       and lg.dtype == dtypes.float32 and lg.ndim == 2 and int(lg.shape[0]) == 1):
     seed, cnt = Tensor._next_counter(lg.device, 1)
     k = K.logits_head(int(lg.shape[1]), vocab_size, scale=scale, softcap=softcap, chunks=128 if vocab_size >= 4096 else 32)

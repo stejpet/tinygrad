@@ -12,10 +12,17 @@ from tinygrad.uop.ops import Ops, resolve
 @functools.cache
 def _amd_target_cached(device:str|tuple[str, ...]|None) -> tuple[int, ...]|None:
   dev = device[0] if isinstance(device, tuple) else device
-  if dev is None or dev.split(":")[0] != "AMD": return None
+  if dev is None or dev.split(":")[0] not in ("AMD", "HIP"): return None
   with Context(ALLOW_DEVICE_USAGE=1):
-    t = getattr(Device[dev], "target", None)
-    return tuple(int(x) for x in t) if t is not None and t[0] in (9, 11, 12) and isinstance(Device[dev].renderer, HIPRenderer) else None
+    d = Device[dev]
+    if not isinstance(d.renderer, HIPRenderer): return None
+    if (t := getattr(d, "target", None)) is not None:
+      return tuple(int(x) for x in t) if t[0] in (9, 11, 12) else None
+    if (arch := getattr(d, "arch", "")).startswith("gfx"):
+      s = arch[3:]
+      t = (int(s[:-2]), int(s[-2], 16), int(s[-1], 16))
+      return t if t[0] in (9, 11, 12) else None
+    return None
 
 def amd_target(device:str|tuple[str, ...]|None) -> tuple[int, ...]|None: return _amd_target_cached(device) if SLOP else None
 def amd_custom_kernels_supported(device:str|tuple[str, ...]|None) -> bool: return amd_target(device) is not None
@@ -83,7 +90,7 @@ def linear_quant(packed:Tensor, x:Tensor, ggml_type:int, *, in_features:int, out
   x_in = xp.reshape(rows, groups, -1).permute(1, 0, 2).reshape(groups * rows, in_features) if groups > 1 else xp
   out_axis = 0 if groups > 1 and x_axis is not None else None if w_axis is None else 1 - w_axis
   raw_bytes = int(prod(int(d) for d in packed.uop.max_shard_shape))
-  if groups == 1 and tokens % 16 == 0 and local_out % 16 == 0:
+  if groups == 1 and tokens % 16 == 0 and local_out % 16 == 0 and not (target[0] == 9 and target[1] < 4):
     arch = "cdna" if target[0] == 9 else "rdna4" if target[0] == 12 else "rdna3"
     out_shape = _shard_shape((splits * tokens, out_f), out_axis, ndev)
     x_f16 = x_in.half().reshape(out_shape[0], in_f).contiguous() if x_axis is None else x_in.half().contiguous()
@@ -99,7 +106,7 @@ def linear_quant(packed:Tensor, x:Tensor, ggml_type:int, *, in_features:int, out
                       (lut := _iq_lut(ggml_type, dev)).bitcast(dtypes.int32), lut, axis=out_axis, qtype=ggml_type,
                       tokens=x_tokens, x_rows=x_tokens, out_features=local_out, in_features=in_f, raw_bytes=raw_bytes,
                       group_rows=rows if groups > 1 else 0, use_sel=0, x_share=1, ndev=1,
-                      arch=target[0] if isinstance(x.numel(), int) else 0, num_experts=0)
+                      arch=(0 if target[0] == 9 and target[1] < 4 else target[0]) if isinstance(x.numel(), int) else 0, num_experts=0)
   if out is None: return None
   if splits > 1: out = out.reshape(splits, tokens, out_f).sum(0)
   if groups > 1: out = out.reshape(groups, rows, out_f).permute(1, 0, 2)
@@ -141,7 +148,7 @@ def expert_moe(packed:Tensor, weight:Tensor, sel:Tensor, x:Tensor, ggml_type:int
   out = _run_kernel("amd_gemv_quant_f32", out_shape, dev, packed, x_flat, sel_p.cast(dtypes.int32).flatten(),
                     _iq_lut(ggml_type, dev), axis=out_axis, qtype=ggml_type, tokens=B * Tm * slots, x_rows=x_rows,
                     out_features=local_out, in_features=local_in, raw_bytes=raw_bytes, group_rows=0, use_sel=1, x_share=slots // x_slots,
-                    ndev=ndev, arch=target[0], num_experts=int(weight.shape[0]))
+                    ndev=ndev, arch=(0 if target[0] == 9 and target[1] < 4 else target[0]), num_experts=int(weight.shape[0]))
   if out is None: return None
   out = (out.reshape(splits, B, Tm, slots, global_out).sum(0) if splits > 1 else
          out.reshape((ndev, B, Tm, slots, global_out) if ndev > 1 else (B, Tm, slots, global_out)))
@@ -253,7 +260,7 @@ def gated_delta(q:Tensor, k:Tensor, v:Tensor, beta:Tensor, alpha:Tensor, state_d
 
 def compressed_attn(q_b:Tensor, kw:Tensor, kp:Tensor|None, mask:Tensor|None, sinks:Tensor, freqs:Tensor,
                     pos:int|UOp, *, sw:int, ratio:int, rope_dim:int) -> Tensor|None:
-  if (tgt := amd_target(q_b.device)) is None or tgt[0] != 9 or q_b.uop.axis is not None or q_b.max_shape[1] != 1: return None
+  if (tgt := amd_target(q_b.device)) is None or tgt[0] != 9 or tgt[1] < 4 or q_b.uop.axis is not None or q_b.max_shape[1] != 1: return None
   B, _, H, D = (int(s) for s in q_b.max_shape)
   if not (1 <= B <= 64 and 16 <= H <= 256 and H % 16 == 0 and 64 <= D <= 1024 and D % 64 == 0
           and 0 <= rope_dim <= min(D, 256) and rope_dim % 4 == 0 and 1 <= sw <= 4096 and 0 <= ratio <= 128

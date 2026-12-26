@@ -84,6 +84,8 @@ def main():
   parser.add_argument("--export", metavar="FILE", help="Save the compiled model to FILE and exit, it links to the weights in --model")
   parser.add_argument("--jit", type=pathlib.Path, metavar="FILE", help="Load a model saved with --export, with the same --model")
   parser.add_argument("--shard", type=int, default=1, help="Tensor parallel device count")
+  parser.add_argument("--pipeline", type=lambda s: tuple(int(x) for x in s.split(",")) if "," in s else int(s), default=1,
+                      help="Pipeline/layer parallel device count (e.g. 3) or comma-separated layer counts (e.g. 12,14,14)")
   parser.add_argument("--draft", help="Draft model GGUF for speculative decoding")
   parser.add_argument("--draft_tokens", type=int, default=3, help="Tokens drafted per speculative step")
   args = parser.parse_args()
@@ -94,7 +96,8 @@ def main():
   with Context(DEBUG=max(DEBUG.value, 1 if args.serve else 0)):
     path = fetch(models.get(args.model, args.model))
     assert not (args.draft and path.is_dir()), "draft model is only supported with GGUF models"
-    for i in range(args.shard): Tensor._next_counter(Device.canonicalize(f"{Device.DEFAULT}:{i}"), 0)[0].realize()
+    n_devs = max(args.shard, len(args.pipeline) if isinstance(args.pipeline, tuple) else args.pipeline)
+    for i in range(n_devs): Tensor._next_counter(Device.canonicalize(f"{Device.DEFAULT}:{i}"), 0)[0].realize()
     refs: dict[str, Any] = dict(Tensor._device_seeds)
     ggufs: list[Any] = (files := [path, *([fetch(args.draft)] if args.draft else [])])
     if args.export or args.jit:
@@ -116,7 +119,7 @@ def main():
     elif path.is_dir(): model, kv = Transformer.from_hf(path, args.max_context, shard=args.shard)
     else:
       draft = ggufs[1] if args.draft else None
-      model, kv = Transformer.from_gguf(ggufs[0], args.max_context, shard=args.shard, draft=draft, n_draft=args.draft_tokens)
+      model, kv = Transformer.from_gguf(ggufs[0], args.max_context, shard=args.shard, draft=draft, n_draft=args.draft_tokens, pipeline=args.pipeline)
   model_name = kv.get('general.name') or kv.get('general.basename') or kv.get('_name_or_path') or args.model
   file_sizes = [y.nbytes()*args.shard for y in UOp.sink(*[x.uop for x in nn.state.get_parameters(model)]).toposort() if y.op is Ops.BUFFER]
   print(f"loaded model \"{model_name}\" at {sum(file_sizes)*1e-9/(time.perf_counter()-st):.2f} GB/s with {sum(file_sizes):,} bytes "

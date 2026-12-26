@@ -32,6 +32,11 @@ class LLVMCompiler(Compiler):
 
     # Create a per-instance context instead of using the global context to avoid shared state between parallel test processes
     self.context = llvm.LLVMContextCreate()
+    try:
+      f = getattr(llvm.dll, "LLVMContextSetOpaquePointers")
+      f.argtypes, f.restype = [llvm.LLVMContextRef, ctypes.c_int], None
+      f(self.context, 1)
+    except AttributeError: pass
     self.diag_msgs: list[str] = []
     @llvm.LLVMDiagnosticHandler
     def handle_diag(diag_ref, _arg):

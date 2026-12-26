@@ -280,6 +280,13 @@ class GGUFPackedTable:
   def read(self, start:int|UOp, n:int, device:str|tuple[str, ...]|None) -> Tensor:
     return ggml_data_to_tensor(self.rows[start:start+n].to(device).flatten(), n*int(self.rows.shape[1])*self.width, self.typ)
 
+def gguf_load_devices(entries:dict[str, tuple[Tensor, tuple[int, ...], int]], device_map:dict[str, str]) -> dict[str, Tensor]:
+  """Loads parsed `entries` onto individual target devices (pipeline / layer split) without duplicating weights."""
+  packed = {name: data.to(device_map[name]) for name, (data, _, _) in entries.items()}
+  for t in packed.values(): t.realize()
+  for d in dedup(device_map.values()): Device[d].allocator.free_cache()
+  return {name: ggml_data_to_tensor(packed[name].flatten(), prod(shape), typ).reshape(shape) for name, (_, shape, typ) in entries.items()}
+
 def gguf_shard(entries:dict[str, tuple[Tensor, tuple[int, ...], int]], devices:tuple[str, ...],
                shard_map:dict[str, int]|None=None, repeats:dict[str, int]|None=None) -> dict[str, Tensor]:
   """

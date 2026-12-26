@@ -580,6 +580,25 @@ class HIPRenderer(CStyleLanguage):
     ocml = [(f"__ocml_{ocml_ops[op][0]}_f{dt.bitsize}", self.render_dtype(dt), self.render_dtype(dt), ocml_ops[op][1])
       for op, dt in dedup((u.op, u.dtype) for u in uops) if op in ocml_ops and dt in (dtypes.half, dtypes.float, dtypes.double)]
     if any(dt == dtypes.half for dt, _ in used_dtypes): defines.append("#define half _Float16")
+    if self.target.arch == "gfx900":
+      defines.append('''typedef decltype(__builtin_amdgcn_cvt_pkrtz(0.0f, 0.0f)) _tg_h2_t;
+static inline __attribute__((device)) float _tg_fdot2_gfx900(_tg_h2_t a, _tg_h2_t b, float c) {
+  return __builtin_fmaf((float)a[0], (float)b[0], __builtin_fmaf((float)a[1], (float)b[1], c));
+}
+static inline __attribute__((device)) int _tg_bpermute_w32(int addr, int val) {
+  return __builtin_amdgcn_ds_bpermute(addr | ((int)(__builtin_amdgcn_mbcnt_lo(~0u, 0u) & 32u) << 2), val);
+}
+#define __builtin_amdgcn_fdot2(a, b, c, clamp) _tg_fdot2_gfx900((a), (b), (c))
+#define __builtin_amdgcn_ds_bpermute(addr, val) _tg_bpermute_w32((addr), (val))
+template<int C, int R, int B, bool BC> static inline __attribute__((device)) int _tg_dpp_gfx900(int o, int s) {
+  return __builtin_amdgcn_update_dpp(o, s, C, R, B, BC);
+}
+template<> inline __attribute__((device)) int _tg_dpp_gfx900<0x161, 15, 15, true>(int, int s) { return __builtin_amdgcn_ds_swizzle(s, 0x41f); }
+template<> inline __attribute__((device)) int _tg_dpp_gfx900<0x162, 15, 15, true>(int, int s) { return __builtin_amdgcn_ds_swizzle(s, 0x81f); }
+template<> inline __attribute__((device)) int _tg_dpp_gfx900<0x164, 15, 15, true>(int, int s) { return __builtin_amdgcn_ds_swizzle(s, 0x101f); }
+template<> inline __attribute__((device)) int _tg_dpp_gfx900<0x168, 15, 15, true>(int, int s) { return __builtin_amdgcn_ds_swizzle(s, 0x201f); }
+#define __builtin_amdgcn_update_dpp(o, s, c, r, b, bc) _tg_dpp_gfx900<(c), (r), (b), (bc)>((o), (s))
+#define __builtin_amdgcn_permlanex16(a, b, s0, s1, fi, bc) __builtin_amdgcn_ds_swizzle((a), 0x401f)''')
     if any(dt in dtypes.fp8s for dt, _ in used_dtypes):
       defines += ["typedef unsigned char hip_bf8;", "typedef unsigned char hip_fp8;"]
     if any((u.op is Ops.CAST and u.dtype in dtypes.fp8s and u.src[0].dtype == dtypes.float) or

@@ -36,7 +36,7 @@ def lower_and_compile(linear:UOp, verbose=True) -> UOp:
   todo = list({keys[c]: a for c, a in ar.items() if keys[c] not in to_program_cache}.items())
   if len(todo):
     # kernels that beam search must compile in the parent, beam needs device access to time candidates
-    pool = None if len(todo) == 1 or any(getattr(ast.arg, "beam", 0) for _, (ast, _) in todo) else get_worker_pool()
+    pool = None if len(todo) == 1 or any(getattr(ast.arg, "beam", 0) or getattr(ast.arg, "name", "") == "hcq_submit" for _, (ast, _) in todo) else get_worker_pool()
     ctx = {v.key: v.value for v in to_program_context}
     if CAPTURE_PROCESS_REPLAY: ctx["PROCESS_REPLAY_LOC"] = get_process_replay_loc()
     tasks = ((i, ast_ren, ctx) for i, (_, ast_ren) in enumerate(todo))
