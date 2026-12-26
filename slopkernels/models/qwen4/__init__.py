@@ -9,7 +9,7 @@ from tinygrad.llm.gguf import GGUFPackedTable, find_packed
 from tinygrad.llm.runner import LLMRunner
 from tinygrad.uop.ops import Ops
 from slopkernels.models import kernels as K
-from slopkernels.models.helpers import embed, make_lin, packed_weights, prefill_sizes, sample
+from slopkernels.models.helpers import KV_Q8, embed, make_lin, packed_weights, prefill_sizes, sample
 from slopkernels.models.qwen4 import kernels as QK
 from slopkernels.specs.ops import rmsnorm, rope_freqs
 from slopkernels.specs.qwen4 import Qwen4Config, ple_hash_ids
@@ -94,8 +94,12 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     else:
       w_nx_map[i] = w_nx
 
-  kvs = {i: Tensor.zeros(2, 1, n_kv, max_phys, c.head_dim, dtype=dtypes.half, device=layer_devs[i], axis=2 if sharded else None)
+  use_kv_q8 = bool(KV_Q8.value) and tgt == (9, 0, 0) and c.head_dim == 256 and c.rope_dim in (0, 64, 128) and not sharded
+  kvs = {i: Tensor.zeros(2, 1, n_kv, max_phys, c.head_dim, dtype=dtypes.int8 if use_kv_q8 else dtypes.half,
+                         device=layer_devs[i], axis=2 if sharded else None)
          for i in range(c.n_blk) if not c.ssm_layers[i]}
+  kv_scales = ({i: Tensor.zeros(2, 1, n_kv, max_phys, c.head_dim // 32, dtype=dtypes.half, device=layer_devs[i])
+                for i in range(c.n_blk) if not c.ssm_layers[i]} if use_kv_q8 else {})
   conv_states = {i: Tensor.zeros(1, c.conv_kernel - 1, conv_ch, device=layer_devs[i]) for i in range(c.n_blk) if c.ssm_layers[i]}
   rec_states = {i: Tensor.zeros(1, c.n_v_heads, c.head_v_dim, c.head_k_dim, device=layer_devs[i]) for i in range(c.n_blk) if c.ssm_layers[i]}
   kgs = {i: Tensor.zeros(1, N_kg, c.indexer_head_dim, dtype=dtypes.half, device=layer_devs[i]) for i in range(c.n_blk) if not c.ssm_layers[i] and use_idx}
@@ -113,8 +117,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   ple_states = {i: Tensor.zeros(1, ple_hist, C_hc * D, device=layer_devs[i]) for i in ple_tables}
   frq_by_dev = {d: rope_freqs(c.rope_dim, f_len, c.rope_theta, d) for d in unique_devs}
   # PLE row buffers must be the last len(ple_layers) entries of caches to match cli.py --export / --jit reload
-  caches: list[Tensor] = [*kvs.values(), *conv_states.values(), *rec_states.values(), *kgs.values(), *kps.values(), *ple_states.values(),
-                          *(pt.rows for pt in ple_tables.values())]
+  caches: list[Tensor] = [*kvs.values(), *kv_scales.values(), *conv_states.values(), *rec_states.values(), *kgs.values(), *kps.values(),
+                          *ple_states.values(), *(pt.rows for pt in ple_tables.values())]
   Tensor.realize(*caches, *luts_by_dev.values(), *frq_by_dev.values(), *w_nx_extra)
 
   def _alloc(shape:tuple[int, ...], dt=dtypes.float32, ax:int|None=None, d=None) -> UOp:
@@ -230,45 +234,88 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         if T_pad == 1 and (kv := _dual_dec(p+"attn_k.weight", p+"attn_v.weight", h, kv_loc * c.head_dim, False)) is not None: k, v = kv
         else: k, v = _lin(p+"attn_k.weight", h, T), _lin(p+"attn_v.weight", h, T)
         w_q, w_k = weights[p+"attn_q_norm.weight"], weights[p+"attn_k_norm.weight"]
-        k_qk = QK.qk_norm_rope_kv(h_loc, kv_loc, c.head_dim, c.rope_dim, T_pad, max_phys, f_len, eps=c.norm_eps,
-                                  qg_dt=qg.dtype, k_dt=k.dtype, v_dt=v.dtype, wq_dt=w_q.dtype, wk_dt=w_k.dtype)
-        q_f16, assigned_kv = ops.run_uop(k_qk, (_alloc((1, h_loc, T_pad, c.head_dim), dtypes.half, ax=1, d=d_i), kvs[i]),
-                                         qg, k, v, w_q, w_k, frq_t, start_pos, T)
-        if use_idx:
-          iq_in, ik_in = _lin(p+"indexer.q_proj.weight", h, T), _lin(p+"indexer.k_proj.weight", h, T)
-          w_iq, w_ik = weights[p+"indexer.q_norm.weight"], weights[p+"indexer.k_norm.weight"]
-          k_qn = QK.qsa_q_norm_k_store(c.indexer_n_heads, c.indexer_head_dim, c.rope_dim, T_pad, N_kg, f_len, eps=c.norm_eps,
-                                       iq_dt=iq_in.dtype, ik_dt=ik_in.dtype, wq_dt=w_iq.dtype)
-          iq, kg_up = ops.run_uop(k_qn, (_alloc((1, T_pad, c.indexer_n_heads, c.indexer_head_dim), dtypes.half, d=d_i), kgs[i]),
-                                  iq_in, ik_in, w_iq, frq_t, start_pos, T)
-          k_pk = QK.qsa_pool_k(c.indexer_head_dim, kp_i, c.rope_dim, T_pad, N_pools, N_kg, f_len, eps=c.norm_eps, wk_dt=w_ik.dtype)
-          (kp_up,) = ops.run_uop(k_pk, (kps[i],), kg_up, w_ik, frq_t, start_pos, T)
-          k_sc = (QK.qsa_scores_wmma if (arch == 11 and T_pad >= 16) else QK.qsa_scores)(
-            T_pad, c.indexer_n_heads, c.indexer_head_dim, N_pools, kp_i, K_pools)
-          (sc,) = ops.run_uop(k_sc, (_alloc((T_pad, N_pools), d=d_i),), iq, kp_up, start_pos, T)
-          (sel_p,) = ops.run_uop(QK.qsa_indexer_topk(T_pad, N_pools, kp_i, K_pools),
-                                 (_alloc((1, T_pad, K_pools), dtypes.int32, d=d_i),), sc, start_pos, T)
-          C_qsa = 48 if (T_pad == 1 and kv_loc <= 2 and max_phys >= 2048) else (16 if T_pad == 1 else 1)
+        if use_kv_q8:
+          k_qk = QK.gfx900_qk_norm_rope_kv_q8(h_loc, kv_loc, c.head_dim, c.rope_dim, T_pad, max_phys, f_len, eps=c.norm_eps,
+                                             qg_dt=qg.dtype, k_dt=k.dtype, v_dt=v.dtype, wq_dt=w_q.dtype, wk_dt=w_k.dtype)
+          q_f16, assigned_kv, assigned_kv_s = ops.run_uop(
+            k_qk, (_alloc((1, h_loc, T_pad, c.head_dim), dtypes.half, d=d_i), kvs[i], kv_scales[i]),
+            qg, k, v, w_q, w_k, frq_t, start_pos, T)
           G_qsa = h_loc // kv_loc
-          if C_qsa > 1:
-            part, stats = ops.run_uop(QK.qsa_flash_partial(kv_loc, G_qsa, c.head_dim, 1, max_phys, kp_i, K_pools, N_pools, C_qsa, True),
-                                      (_alloc((1, h_loc, C_qsa, c.head_dim), dtypes.half, ax=1, d=d_i),
-                                       _alloc((1, h_loc, C_qsa, 2), ax=1, d=d_i)), q_f16, assigned_kv, sel_p, start_pos, T)
-            (attn,) = ops.run_uop(QK.qsa_flash_combine(h_loc, c.head_dim, C_qsa),
-                                  (_alloc((1, h_loc, 1, c.head_dim), ax=1, d=d_i),), part, stats)
-          else:
-            if (tgt == (9, 0, 0) and getenv("GFX900_FAST_PREFILL", 1) and T_pad >= 64 and T_pad % 64 == 0 and c.head_dim == 256
-                and not sharded):
-              k_sp = QK.gfx900_qsa_flash_prefill(kv_loc, G_qsa, c.head_dim, T_pad, max_phys, kp_i, K_pools, N_pools)
-              (attn,) = ops.run_uop(k_sp, (_alloc((1, h_loc, T_pad, c.head_dim), d=d_i),),
-                                    q_f16.bitcast(dtypes.uint16), assigned_kv.bitcast(dtypes.uint16), sel_p, start_pos, T)
+          C_qsa = 48 if (T_pad == 1 and kv_loc <= 2 and max_phys >= 2048) else (16 if T_pad == 1 else 1)
+          if use_idx:
+            iq_in, ik_in = _lin(p+"indexer.q_proj.weight", h, T), _lin(p+"indexer.k_proj.weight", h, T)
+            w_iq, w_ik = weights[p+"indexer.q_norm.weight"], weights[p+"indexer.k_norm.weight"]
+            k_qn = QK.qsa_q_norm_k_store(c.indexer_n_heads, c.indexer_head_dim, c.rope_dim, T_pad, N_kg, f_len, eps=c.norm_eps,
+                                         iq_dt=iq_in.dtype, ik_dt=ik_in.dtype, wq_dt=w_iq.dtype)
+            iq, kg_up = ops.run_uop(k_qn, (_alloc((1, T_pad, c.indexer_n_heads, c.indexer_head_dim), dtypes.half, d=d_i), kgs[i]),
+                                    iq_in, ik_in, w_iq, frq_t, start_pos, T)
+            k_pk = QK.qsa_pool_k(c.indexer_head_dim, kp_i, c.rope_dim, T_pad, N_pools, N_kg, f_len, eps=c.norm_eps, wk_dt=w_ik.dtype)
+            (kp_up,) = ops.run_uop(k_pk, (kps[i],), kg_up, w_ik, frq_t, start_pos, T)
+            k_sc = QK.qsa_scores(T_pad, c.indexer_n_heads, c.indexer_head_dim, N_pools, kp_i, K_pools)
+            (sc,) = ops.run_uop(k_sc, (_alloc((T_pad, N_pools), d=d_i),), iq, kp_up, start_pos, T)
+            (sel_p,) = ops.run_uop(QK.qsa_indexer_topk(T_pad, N_pools, kp_i, K_pools),
+                                   (_alloc((1, T_pad, K_pools), dtypes.int32, d=d_i),), sc, start_pos, T)
+            if C_qsa > 1:
+              part, stats = ops.run_uop(QK.gfx900_qsa_flash_decode_q8(kv_loc, G_qsa, c.head_dim, max_phys, kp_i, K_pools, N_pools, C_qsa),
+                                        (_alloc((1, h_loc, C_qsa, c.head_dim), dtypes.half, d=d_i),
+                                         _alloc((1, h_loc, C_qsa, 2), d=d_i)), q_f16, assigned_kv, assigned_kv_s, sel_p, start_pos)
+              (attn,) = ops.run_uop(QK.qsa_flash_combine(h_loc, c.head_dim, C_qsa),
+                                    (_alloc((1, h_loc, 1, c.head_dim), d=d_i),), part, stats)
             else:
-              k_sp = (QK.qsa_flash_wmma(kv_loc, G_qsa, c.head_dim, T_pad, max_phys, kp_i, K_pools, N_pools)
-                      if (arch == 11 and T_pad > 1 and 2 <= G_qsa <= 16 and c.head_dim >= 128 and c.head_dim % 128 == 0) else
-                      QK.qsa_flash_partial(kv_loc, G_qsa, c.head_dim, T_pad, max_phys, kp_i, K_pools, N_pools, 1, False))
-              (attn,) = ops.run_uop(k_sp, (_alloc((1, h_loc, T_pad, c.head_dim), ax=1, d=d_i),), q_f16, assigned_kv, sel_p, start_pos, T)
+              k_sp = QK.gfx900_qsa_flash_prefill_q8(kv_loc, G_qsa, c.head_dim, T_pad, max_phys, kp_i, K_pools, N_pools)
+              (attn,) = ops.run_uop(k_sp, (_alloc((1, h_loc, T_pad, c.head_dim), d=d_i),),
+                                    q_f16, assigned_kv, assigned_kv_s, sel_p, start_pos, T)
+          elif C_qsa > 1:
+            part, stats = ops.run_uop(
+              QK.gfx900_qsa_flash_decode_q8(kv_loc, G_qsa, c.head_dim, max_phys, kp_i, K_pools, N_pools, C_qsa, dense_only=True),
+              (_alloc((1, h_loc, C_qsa, c.head_dim), dtypes.half, d=d_i), _alloc((1, h_loc, C_qsa, 2), d=d_i)),
+              q_f16, assigned_kv, assigned_kv_s, start_pos)
+            (attn,) = ops.run_uop(QK.qsa_flash_combine(h_loc, c.head_dim, C_qsa),
+                                  (_alloc((1, h_loc, 1, c.head_dim), d=d_i),), part, stats)
+          else:
+            k_sp = QK.gfx900_qsa_flash_prefill_q8(kv_loc, G_qsa, c.head_dim, T_pad, max_phys, kp_i, K_pools, N_pools, dense_only=True)
+            (attn,) = ops.run_uop(k_sp, (_alloc((1, h_loc, T_pad, c.head_dim), d=d_i),),
+                                  q_f16, assigned_kv, assigned_kv_s, start_pos, T)
         else:
-          attn = unwrap(ops.flash_attn(q_f16, assigned_kv.transpose(0, 1), (start_pos,), sw=0, causal=True, ring=0, q_len=T))
+          k_qk = QK.qk_norm_rope_kv(h_loc, kv_loc, c.head_dim, c.rope_dim, T_pad, max_phys, f_len, eps=c.norm_eps,
+                                    qg_dt=qg.dtype, k_dt=k.dtype, v_dt=v.dtype, wq_dt=w_q.dtype, wk_dt=w_k.dtype)
+          q_f16, assigned_kv = ops.run_uop(k_qk, (_alloc((1, h_loc, T_pad, c.head_dim), dtypes.half, ax=1, d=d_i), kvs[i]),
+                                           qg, k, v, w_q, w_k, frq_t, start_pos, T)
+          if use_idx:
+            iq_in, ik_in = _lin(p+"indexer.q_proj.weight", h, T), _lin(p+"indexer.k_proj.weight", h, T)
+            w_iq, w_ik = weights[p+"indexer.q_norm.weight"], weights[p+"indexer.k_norm.weight"]
+            k_qn = QK.qsa_q_norm_k_store(c.indexer_n_heads, c.indexer_head_dim, c.rope_dim, T_pad, N_kg, f_len, eps=c.norm_eps,
+                                         iq_dt=iq_in.dtype, ik_dt=ik_in.dtype, wq_dt=w_iq.dtype)
+            iq, kg_up = ops.run_uop(k_qn, (_alloc((1, T_pad, c.indexer_n_heads, c.indexer_head_dim), dtypes.half, d=d_i), kgs[i]),
+                                    iq_in, ik_in, w_iq, frq_t, start_pos, T)
+            k_pk = QK.qsa_pool_k(c.indexer_head_dim, kp_i, c.rope_dim, T_pad, N_pools, N_kg, f_len, eps=c.norm_eps, wk_dt=w_ik.dtype)
+            (kp_up,) = ops.run_uop(k_pk, (kps[i],), kg_up, w_ik, frq_t, start_pos, T)
+            k_sc = (QK.qsa_scores_wmma if (arch == 11 and T_pad >= 16) else QK.qsa_scores)(
+              T_pad, c.indexer_n_heads, c.indexer_head_dim, N_pools, kp_i, K_pools)
+            (sc,) = ops.run_uop(k_sc, (_alloc((T_pad, N_pools), d=d_i),), iq, kp_up, start_pos, T)
+            (sel_p,) = ops.run_uop(QK.qsa_indexer_topk(T_pad, N_pools, kp_i, K_pools),
+                                   (_alloc((1, T_pad, K_pools), dtypes.int32, d=d_i),), sc, start_pos, T)
+            C_qsa = 48 if (T_pad == 1 and kv_loc <= 2 and max_phys >= 2048) else (16 if T_pad == 1 else 1)
+            G_qsa = h_loc // kv_loc
+            if C_qsa > 1:
+              part, stats = ops.run_uop(QK.qsa_flash_partial(kv_loc, G_qsa, c.head_dim, 1, max_phys, kp_i, K_pools, N_pools, C_qsa, True),
+                                        (_alloc((1, h_loc, C_qsa, c.head_dim), dtypes.half, ax=1, d=d_i),
+                                         _alloc((1, h_loc, C_qsa, 2), ax=1, d=d_i)), q_f16, assigned_kv, sel_p, start_pos, T)
+              (attn,) = ops.run_uop(QK.qsa_flash_combine(h_loc, c.head_dim, C_qsa),
+                                    (_alloc((1, h_loc, 1, c.head_dim), ax=1, d=d_i),), part, stats)
+            else:
+              if (tgt == (9, 0, 0) and getenv("GFX900_FAST_PREFILL", 1) and T_pad >= 64 and T_pad % 64 == 0 and c.head_dim == 256
+                  and not sharded):
+                k_sp = QK.gfx900_qsa_flash_prefill(kv_loc, G_qsa, c.head_dim, T_pad, max_phys, kp_i, K_pools, N_pools)
+                (attn,) = ops.run_uop(k_sp, (_alloc((1, h_loc, T_pad, c.head_dim), d=d_i),),
+                                      q_f16.bitcast(dtypes.uint16), assigned_kv.bitcast(dtypes.uint16), sel_p, start_pos, T)
+              else:
+                k_sp = (QK.qsa_flash_wmma(kv_loc, G_qsa, c.head_dim, T_pad, max_phys, kp_i, K_pools, N_pools)
+                        if (arch == 11 and T_pad > 1 and 2 <= G_qsa <= 16 and c.head_dim >= 128 and c.head_dim % 128 == 0) else
+                        QK.qsa_flash_partial(kv_loc, G_qsa, c.head_dim, T_pad, max_phys, kp_i, K_pools, N_pools, 1, False))
+                (attn,) = ops.run_uop(k_sp, (_alloc((1, h_loc, T_pad, c.head_dim), ax=1, d=d_i),), q_f16, assigned_kv, sel_p, start_pos, T)
+          else:
+            attn = unwrap(ops.flash_attn(q_f16, assigned_kv.transpose(0, 1), (start_pos,), sw=0, causal=True, ring=0, q_len=T))
         k_ag = K.attn_gate(h_loc, c.head_dim, T_pad, attn_dt=attn.dtype, gate_dt=qg.dtype, out_dt=h_dt, interleaved_qg=True)
         (ag,) = ops.run_uop(k_ag, (_alloc((1, T_pad, h_loc * c.head_dim), h_dt, ax=2, d=d_i),), attn, qg, T)
         sub = _lin(p+"attn_output.weight", ag, T)
