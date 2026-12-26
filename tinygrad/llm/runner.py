@@ -178,6 +178,8 @@ class LLMRunner:
     self._batch_decode_factory = batch_decode_factory
     self.max_batch_decode: int = max_batch_decode
     self._batch_tok_bufs: dict[int, Tensor] = {}
+    self._temp_bufs: dict[int, Tensor] = {}
+    self._temp_pf_buf: Tensor|None = None
     self._cache_tensors = list(caches or [])
     self._caches = [t.uop for t in self._cache_tensors]
     self._recurrent_states = list(recurrent_states) if recurrent_states is not None else None
@@ -302,7 +304,7 @@ class LLMRunner:
     k = len(toks)
     if Device.DEFAULT == "NULL": return Tensor([toks], dtype="int32")
     if (buf_t := self._batch_tok_bufs.get(k)) is None:
-      if Device.DEFAULT == "AMD":
+      if Device.DEFAULT.split(":")[0] == "AMD":
         b = Buffer(Device.DEFAULT, 4 * k, options=BufferSpec(host=True, uncached=True, cpu_access=True)).allocate()
         mv = b._host_mv().cast("i")
         for idx, t in enumerate(toks): mv[idx] = t
@@ -320,7 +322,7 @@ class LLMRunner:
   def _tok1_tensor(self, tok:int) -> Tensor:
     if Device.DEFAULT == "NULL": return Tensor([[tok]], dtype="int32")
     if self._tok1_buf is None:
-      if Device.DEFAULT == "AMD":
+      if Device.DEFAULT.split(":")[0] == "AMD":
         b = Buffer(Device.DEFAULT, 4, options=BufferSpec(host=True, uncached=True, cpu_access=True)).allocate()
         b._host_mv().cast("i")[0] = tok
         self._tok1_buf = Tensor(UOp.from_buffer(b, dtypes.int32).reshape(1, 1))
@@ -332,14 +334,48 @@ class LLMRunner:
       self._tok1_buf.uop.buffer.copy_from(Buffer("NPY", 4, opaque=memoryview(array.array("i", [tok])).cast("B")))
     return self._tok1_buf
 
+  def _temp_tensor(self, idx:int, val:float) -> Tensor:
+    fval = float(val)
+    if Device.DEFAULT == "NULL": return Tensor([fval], dtype=dtypes.float32)
+    if (buf_t := self._temp_bufs.get(idx)) is None:
+      if Device.DEFAULT.split(":")[0] == "AMD":
+        b = Buffer(Device.DEFAULT, 4, options=BufferSpec(host=True, uncached=True, cpu_access=True)).allocate()
+        b._host_mv().cast("f")[0] = fval
+        buf_t = Tensor(UOp.from_buffer(b, dtypes.float32).reshape(1))
+      else:
+        buf_t = Tensor([fval], dtype=dtypes.float32).realize()
+      self._temp_bufs[idx] = buf_t
+    elif (hmv := buf_t.uop.buffer._host_mv()) is not None:
+      hmv.cast("f")[0] = fval
+    else:
+      buf_t.uop.buffer.copy_from(Buffer("NPY", 4, opaque=memoryview(array.array("f", [fval])).cast("B")))
+    return buf_t
+
+  def _temp_pf_tensor(self, val:float) -> Tensor:
+    if self._pipe_out_dev is None: return self._temp_tensor(0, val)
+    fval = float(val)
+    if Device.DEFAULT == "NULL": return Tensor([fval], dtype=dtypes.float32, device=self._pipe_out_dev).realize()
+    if self._temp_pf_buf is None:
+      if self._pipe_out_dev.split(":")[0] == "AMD":
+        b = Buffer(self._pipe_out_dev, 4, options=BufferSpec(host=True, uncached=True, cpu_access=True)).allocate()
+        b._host_mv().cast("f")[0] = fval
+        self._temp_pf_buf = Tensor(UOp.from_buffer(b, dtypes.float32).reshape(1))
+      else:
+        self._temp_pf_buf = Tensor([fval], dtype=dtypes.float32, device=self._pipe_out_dev).realize()
+    elif (hmv := self._temp_pf_buf.uop.buffer._host_mv()) is not None:
+      hmv.cast("f")[0] = fval
+    else:
+      self._temp_pf_buf.uop.buffer.copy_from(Buffer("NPY", 4, opaque=memoryview(array.array("f", [fval])).cast("B")))
+    return self._temp_pf_buf
+
   def prefill_range(self, tokens:list[int], start_pos:int, end:int, temperature:float=0.0, chunk_size:int|None=None) -> Tensor:
     assert 0 <= start_pos < end <= len(tokens), f"invalid prefill_range [{start_pos}, {end}) for len={len(tokens)}"
     max_cs = self._buckets[-1] if self._buckets else 1
     chunk_size = min(chunk_size, max_cs) if chunk_size is not None else max_cs
     v_start_pos = UOp.variable("start_pos", 0, self.max_context - 1)
     v_toks = {cs: UOp.variable("toks", 1, cs) for cs in self._buckets}
-    temp = Tensor([temperature])
-    temp_pf = Tensor([temperature], device=self._pipe_out_dev).realize() if (
+    temp = self._temp_tensor(0, temperature)
+    temp_pf = self._temp_pf_tensor(temperature) if (
       self._pipe_out_dev is not None and (end - start_pos > 1 or not self._caches)) else temp
     out: Tensor|None = None
     ple_written_to = start_pos
@@ -416,9 +452,10 @@ class LLMRunner:
     for write in self.ple_writes: write(history, start_pos, 1, max_cs)
     v_start_pos = UOp.variable("start_pos", 0, self.max_context - 1)
     inp = self._tok1_tensor(token)
+    temp = self._temp_tensor(0, temperature)
     self._ring_hwm = max(self._ring_hwm, start_pos + 1)
     if self.recurrent: self._cached_tokens = []
-    out = self(inp, (v_start_pos.bind(start_pos),), Tensor([temperature])).realize()
+    out = self(inp, (v_start_pos.bind(start_pos),), temp).realize()
     self._cached_tokens = list(history[:start_pos + 1])
     return out
 
@@ -433,7 +470,7 @@ class LLMRunner:
       sr._ring_hwm = max(sr._ring_hwm, start_poses[bi] + 1)
       if sr.recurrent: sr._cached_tokens = []
     inp = self._batch_tok_tensor(tokens)
-    temps = [Tensor([t]) for t in temperatures]
+    temps = [self._temp_tensor(bi, t) for bi, t in enumerate(temperatures)]
     sps = [UOp.variable(f"start_pos_{bi}", 0, self.max_context - 1).bind(sp) for bi, sp in enumerate(start_poses)]
     outs = _realize_ret(bjit(inp, *temps, *sps))
     if not isinstance(outs, tuple): outs = tuple(outs) if isinstance(outs, list) else (outs,)
@@ -443,7 +480,9 @@ class LLMRunner:
 
   def warmup(self, prefill:int=1):
     if self._slot_runners is not None:
-      for sr in self._slot_runners: sr.warmup(prefill)
+      for sr in self._slot_runners:
+        sr.warmup(prefill)
+        if self.max_context >= 4: sr.decode_one(0, 1, [0, 0], temperature=0.0)
       if self.max_context >= 4:
         for b in range(2, min(self.n_slots, self.max_batch_decode) + 1):
           slot_ids = tuple(range(b))

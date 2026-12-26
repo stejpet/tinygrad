@@ -158,6 +158,22 @@ class TestParallelSchedulerParity(unittest.TestCase):
       self.assertGreaterEqual(adapter.batch_decode_calls, 4)
       self.assertEqual(sorted(adapter.free_slots), [0, 1])
       self.assertEqual(adapter.active, {})
+      # Verify persistent cached token & temperature buffers reuse the exact same Buffer across updates
+      t0_a = runner2._temp_tensor(0, 0.25)
+      t0_b = runner2._temp_tensor(0, 0.75)
+      self.assertIs(t0_a, t0_b)
+      self.assertIs(t0_a.uop.buffer, t0_b.uop.buffer)
+      self.assertAlmostEqual(float(t0_b.item()), 0.75, places=6)
+      bt_a = runner2._batch_tok_tensor([7, 9])
+      bt_b = runner2._batch_tok_tensor([11, 13])
+      self.assertIs(bt_a, bt_b)
+      self.assertIs(bt_a.uop.buffer, bt_b.uop.buffer)
+      self.assertEqual(bt_b.tolist(), [[11, 13]])
+      tk_a = runner2.slot_runners[0]._tok1_tensor(4)
+      tk_b = runner2.slot_runners[0]._tok1_tensor(8)
+      self.assertIs(tk_a, tk_b)
+      self.assertIs(tk_a.uop.buffer, tk_b.uop.buffer)
+      self.assertEqual(tk_b.tolist(), [[8]])
 
   def test_different_sampling_params_topk_cands(self):
     with Context(DEV="CPU"):
