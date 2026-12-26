@@ -99,7 +99,7 @@ def linear_quant(packed:Tensor, x:Tensor, ggml_type:int, *, in_features:int, out
     out = _run_kernel(f"{arch}_gemm_f16", out_shape, dev, packed, x_f16, _iq_lut(ggml_type, dev), vt,
                       axis=out_axis, qtype=ggml_type, m_blks=out_shape[0] // (mt * 16), m_tiles=mt, out_features=local_out, in_features=in_f,
                       raw_bytes=raw_bytes)
-  elif (groups == 1 and target == (9, 0, 0) and getenv("GFX900_GEMM", 1) and tokens % 16 == 0 and local_out % 16 == 0
+  elif (groups == 1 and target == (9, 0, 0) and getenv("GFX900_GEMM", 1) and tokens % 16 == 0 and local_out >= 16
         and ((ggml_type == 8 and in_f % 32 == 0) or (ggml_type == 14 and in_f % 256 == 0))):
     out_shape = _shard_shape((splits * tokens, out_f), out_axis, ndev)
     x_f16 = x_in.half().reshape(out_shape[0], in_f).contiguous() if x_axis is None else x_in.half().contiguous()
@@ -146,7 +146,8 @@ def expert_moe(packed:Tensor, weight:Tensor, sel:Tensor, x:Tensor, ggml_type:int
   (B, Tm, slots), dev, w_axis = (int(s) for s in sel_p.shape[-3:]), packed.device, weight.uop.axis
   local_in, x_slots = int(x_p.uop.max_shard_shape[-1]), int(x_p.shape[-2])
   local_out, global_out = int(weight.uop.max_shard_shape[1]), int(weight.shape[1])
-  ndev, splits = int(weight.shape[0]) // int(weight.uop.shard_shape[0]), in_features // local_in
+  local_experts = int(weight.uop.shard_shape[0])
+  ndev, splits = int(weight.shape[0]) // local_experts, in_features // local_in
   if (w_axis == 2) != (splits > 1) or x_slots not in (1, slots): return None
   x_rows, raw_bytes = B * Tm * x_slots, int(prod(int(d) for d in packed.uop.max_shard_shape))
   x_flat = x_p.float().reshape(x_rows, local_in).contiguous() if x_p.uop.axis is None else x_p.float().contiguous()
@@ -158,7 +159,7 @@ def expert_moe(packed:Tensor, weight:Tensor, sel:Tensor, x:Tensor, ggml_type:int
                     out_features=local_out, in_features=local_in, raw_bytes=raw_bytes, group_rows=0, use_sel=1, x_share=slots // x_slots,
                     ndev=ndev, arch=(90 if target == (9, 0, 0) and ((B * Tm >= 16 and getenv("GFX900_MOE_GEMM", 1)) or
                                      (B * Tm < 16 and getenv("GFX900_GEMV", 1))) else
-                                     (0 if target[0] == 9 and target[1] < 4 else target[0])), num_experts=int(weight.shape[0]))
+                                     (0 if target[0] == 9 and target[1] < 4 else target[0])), num_experts=local_experts)
   if out is None: return None
   out = (out.reshape(splits, B, Tm, slots, global_out).sum(0) if splits > 1 else
          out.reshape((ndev, B, Tm, slots, global_out) if ndev > 1 else (B, Tm, slots, global_out)))
