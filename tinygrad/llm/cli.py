@@ -195,7 +195,7 @@ def main():
   if args.mmproj:
     from tinygrad.llm.mmproj import Qwen3VLVisionEncoder
     mm_st = time.perf_counter()
-    first_dev = nn.state.get_parameters(model)[0].device
+    first_dev = (next(iter(model.weights.values())) if isinstance(getattr(model, "weights", None), dict) and model.weights else nn.state.get_parameters(model)[0]).device
     mm_dev = first_dev[0] if isinstance(first_dev, tuple) else first_dev
     mmproj = Qwen3VLVisionEncoder.from_gguf(args.mmproj, device=mm_dev,
                                             min_tokens=args.image_min_tokens, max_tokens=args.image_max_tokens, gfx900_kernels=getattr(model, "vision_kernels", None))
