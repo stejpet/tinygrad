@@ -89,6 +89,7 @@ def main():
                       help="Pipeline/layer parallel device count (e.g. 3) or comma-separated layer counts (e.g. 12,14,14)")
   parser.add_argument("--draft", help="Draft model GGUF for speculative decoding")
   parser.add_argument("--draft_tokens", type=int, default=3, help="Tokens drafted per speculative step")
+  parser.add_argument("--mtp", type=int, default=None, help="Native MTP speculative decoding depth (0=off, 1=MTP1, 2=adaptive MTP2; defaults to MTP env var)")
   parser.add_argument("--host", default="0.0.0.0", help="Host address to bind with --serve (default 0.0.0.0)")
   parser.add_argument("--api_key", default=None, help="Optional Bearer API key required for --serve")
   parser.add_argument("--alias", default=None, help="Model display name for --serve /v1/models")
@@ -146,7 +147,7 @@ def main():
     else:
       draft = ggufs[1] if args.draft else None
       model, kv = Transformer.from_gguf(ggufs[0], args.max_context, shard=args.shard, draft=draft, n_draft=args.draft_tokens,
-                                        pipeline=args.pipeline, loras=loras or None)
+                                        pipeline=args.pipeline, loras=loras or None, mtp=args.mtp)
   model_name = args.alias or kv.get('general.name') or kv.get('general.basename') or kv.get('_name_or_path') or args.model
   file_sizes = [y.nbytes()*args.shard for y in UOp.sink(*[x.uop for x in nn.state.get_parameters(model)]).toposort() if y.op is Ops.BUFFER]
   print(f"loaded model \"{model_name}\" at {sum(file_sizes)*1e-9/(time.perf_counter()-st):.2f} GB/s with {sum(file_sizes):,} bytes "
@@ -194,7 +195,9 @@ def main():
     keep, (n_pp, n_tg) = 20, args.benchmark
     if (log:=getenv("BENCHMARK_LOG", "")): from extra.bench_log import bench_log
     gen = model.generate(toks:=tok.encode(" ".join(map(str, range(n_pp))))[:n_pp] if n_pp else [tok.bos_id or 0], checkpoint=False)
+    tg_st = 0.0
     for i in range(n_tg+1):
+      if i == 1: tg_st = time.perf_counter()
       profile_marker(f"decode @ {i-1}" if i else "prefill")
       if i == keep+1 and n_tg > 2*keep: print("...")
       GlobalCounters.reset()
@@ -204,6 +207,13 @@ def main():
                   prefix=f"prefill {max(n_pp, 1):5d}: " if i == 0 else f"decode {i-1:6d}: ", enabled=i <= keep or i > n_tg-keep) as t:
         next(gen)
       if log: bench_log("tg" if i else f"pp{max(n_pp, 1)}", t.et * 1e-9 / (1 if i else max(n_pp, 1)))
+    if n_tg > 0 and model.mtp is not None:
+      tg_dt = time.perf_counter() - tg_st
+      st_m = model.mtp_stats
+      acc_r = (st_m["accepted"] / st_m["drafts"] * 100.0) if st_m["drafts"] > 0 else 0.0
+      avg_t = (st_m["tokens"] / st_m["steps"]) if st_m["steps"] > 0 else 1.0
+      print(f"MTP summary: TG{n_tg} = {n_tg / tg_dt:.2f} tok/s ({tg_dt*1e3:.1f} ms), "
+            f"steps={st_m['steps']}, drafts={st_m['drafts']}, accepted={st_m['accepted']} ({acc_r:.1f}%), avg_toks/step={avg_t:.2f}")
     exit(0)
 
   # interactive chat
