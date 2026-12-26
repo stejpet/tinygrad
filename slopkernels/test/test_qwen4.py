@@ -395,7 +395,7 @@ class TestQwen4TrackA(unittest.TestCase):
   def test_gfx900_q8_lds_gemv_chunked_k_spec(self):
     import re
     from slopkernels.models import kernels as K
-    for out_f, in_f in ((260, 8192), (256, 8192), (2048, 4096), (8192, 4096), (248320, 2048)):
+    for out_f, in_f in ((2048, 512), (260, 8192), (256, 8192), (2048, 4096), (8192, 4096), (248320, 2048)):
       rb = out_f * (in_f // 32) * 34
       for T in (1, 2, 3, 4):
         u = K.gfx900_q8_lds_gemv(out_f, in_f, rb, T)

@@ -71,7 +71,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     out: Tensor|None = None
     if tgt == (9, 0, 0) and x.ndim == 3 and int(x.max_shape[0]) == 1 and int(x.max_shape[1]) in (1, 2, 3, 4) and getenv("GFX900_FAST_DEC", 1):
       T_x = int(x.max_shape[1])
-      if (p := packed.get(key)) is not None and p[0] == 8 and p[4] is None and p[2] in (2048, 4096, 8192) and p[3] >= (256 if T_x == 1 else 64):
+      if (p := packed.get(key)) is not None and p[0] == 8 and p[4] is None and p[2] in (512, 2048, 4096, 8192) and p[3] >= (256 if T_x == 1 else 64):
         rb = int(prod(int(d0) for d0 in p[1].uop.max_shard_shape))
         xf = x if x.dtype == dtypes.float32 else x.float()
         out = ops.run_uop(K.gfx900_q8_lds_gemv(p[3], p[2], rb, T_x), (_alloc((1, T_x, p[3]), d=p[1].device),), p[1], xf)[0]

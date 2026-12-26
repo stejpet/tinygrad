@@ -2001,25 +2001,25 @@ def gfx900_qsa_flash_sparse_prefill_q8(H_kv:int, G:int, D_h:int, T_pad:int, N_kv
 
 @functools.cache
 def gfx900_qsa_flash_decode_q8(H_kv:int, G:int, D_h:int, N_kv:int, kpool:int, K_pools:int, N_p:int, C:int,
-                               dense_only:bool=False) -> UOp:
-  # Vega 10 Wave64 split-KV decode (T_pad == 1) reading split-tensor Q8_0 KV (int8[256] + half[8]).
+                               dense_only:bool=False, T_pad:int=1) -> UOp:
+  # Vega 10 Wave64 split-KV decode (T_pad in 1..4) reading split-tensor Q8_0 KV (int8[256] + half[8]).
   # 1 Wave64/WG (zero LDS, zero s_barrier), G_sub=4 Q heads/wave sharing each loaded K/V vector; feeds qsa_flash_combine!
-  assert D_h == 256 and 1 <= G <= 16 and 1 <= C <= 64
+  assert D_h == 256 and 1 <= G <= 16 and 1 <= C <= 64 and 1 <= T_pad <= 4
   H = H_kv * G
   g_split = G // 4 if (G > 4 and G % 4 == 0) else (2 if (G > 4 and G % 2 == 0) else 1)
   G_sub = G // g_split
-  part = _p(0, (1, H, C, D_h), dtypes.half)
-  stats = _p(1, (1, H, C, 2), dtypes.float32)
-  q = _p(2, (1, H, 1, D_h), dtypes.half)
+  part = _p(0, (1, H, T_pad * C, D_h), dtypes.half)
+  stats = _p(1, (1, H, T_pad * C, 2), dtypes.float32)
+  q = _p(2, (1, H, T_pad, D_h), dtypes.half)
   cache_kv = _p(3, (2, 1, H_kv, N_kv, D_h), dtypes.int8)
   cache_kv_s = _p(4, (2, 1, H_kv, N_kv, D_h // 32), dtypes.half)
   if dense_only:
     sel_pools = None
     sp_v = _v(5, "start_pos")
   else:
-    sel_pools = _p(5, (1, 1, K_pools), dtypes.int32)
+    sel_pools = _p(5, (1, T_pad, K_pools), dtypes.int32)
     sp_v = _v(6, "start_pos")
-  bid, tid = UOp.range(H_kv * C * g_split, 0, AxisType.GLOBAL), UOp.range(64, 1, AxisType.LOCAL)
+  bid, tid = UOp.range(T_pad * H_kv * C * g_split, 0, AxisType.GLOBAL), UOp.range(64, 1, AxisType.LOCAL)
   scale_l2 = math.log2(math.e) * (D_h ** -0.5)
   kv_q_u32, kv_i8_u32, kv_s_u16 = D_h // 2, D_h // 4, D_h // 32
   sp_cap = K_pools * kpool
@@ -2027,18 +2027,18 @@ def gfx900_qsa_flash_decode_q8(H_kv:int, G:int, D_h:int, N_kv:int, kpool:int, K_
   if dense_only:
     sel_decl = ""
     bid_i, tid_i, sp_i, h_i = 5, 6, 7, 8
-    tot_c = "int _n_tot = _sp + 1;"
+    tot_c = "int _n_tot = _pos + 1;"
     slot_c = "int _slot = _j;"
   else:
     sel_decl = "const int* _sel = (const int*)(@5@);"
     bid_i, tid_i, sp_i, h_i = 6, 7, 8, 9
-    tot_c = f"""int _n_comp = (_sp + 1) / {kpool};
+    tot_c = f"""int _n_comp = (_pos + 1) / {kpool};
       int _use_sp = _n_comp > {K_pools};
-      int _n_tot = _use_sp ? ({sp_cap} + (_sp + 1 - _n_comp * {kpool})) : (_sp + 1);"""
+      int _n_tot = _use_sp ? ({sp_cap} + (_pos + 1 - _n_comp * {kpool})) : (_pos + 1);"""
     slot_c = f"""int _slot = _j;
       if (_use_sp) {{
         if (_j < {sp_cap}) {{
-          int _pi = _sel[_j / {kpool}];
+          int _pi = _sel[_tok * {K_pools} + _j / {kpool}];
           if (_pi < 0 || _pi >= {N_p}) continue;
           _slot = _pi * {kpool} + (_j % {kpool}); }}
         else {{ _slot = _n_comp * {kpool} + (_j - {sp_cap}); }} }}"""
@@ -2053,7 +2053,9 @@ def gfx900_qsa_flash_decode_q8(H_kv:int, G:int, D_h:int, N_kv:int, kpool:int, K_
     {sel_decl}
     int _bid = (int)(@{bid_i}@), _l = (int)(@{tid_i}@), _sp = (int)(@{sp_i}@);
     if (_sp < 0) _sp = 0;
-    int _gs = _bid % {g_split}, _c = (_bid / {g_split}) % {C}, _h_kv = _bid / {g_split * C};
+    int _gs = _bid % {g_split}, _c = (_bid / {g_split}) % {C}, _rem = _bid / {g_split * C};
+    int _h_kv = _rem % {H_kv}, _tok = _rem / {H_kv};
+    int _pos = _sp + _tok;
     int _h_base = _h_kv * {G} + _gs * {G_sub};
     int _b = _l >> 3;
     const unsigned int* _kbase = _kv + (long long)_h_kv * {N_kv} * {kv_i8_u32};
@@ -2064,7 +2066,7 @@ def gfx900_qsa_flash_decode_q8(H_kv:int, G:int, D_h:int, N_kv:int, kpool:int, K_
     _h2 _q0[{G_sub}], _q1[{G_sub}];
     float _m[{G_sub}], _ls[{G_sub}], _o[{G_sub}][4];
     _Pragma("unroll") for (int _g = 0; _g < {G_sub}; ++_g) {{
-      _u2 _qv = *(const _u2*)(_q + (long long)(_h_base + _g) * {kv_q_u32} + _l * 2);
+      _u2 _qv = *(const _u2*)(_q + ((long long)(_h_base + _g) * {T_pad} + _tok) * {kv_q_u32} + _l * 2);
       unsigned int _qx = _qv.x, _qy = _qv.y;
       _q0[_g] = __builtin_bit_cast(_h2, _qx); _q1[_g] = __builtin_bit_cast(_h2, _qy);
       _m[_g] = -1e30f; _ls[_g] = 0.0f;
@@ -2107,17 +2109,18 @@ def gfx900_qsa_flash_decode_q8(H_kv:int, G:int, D_h:int, N_kv:int, kpool:int, K_
       float _inv = _ls[_g] > 0.0f ? (1.0f / _ls[_g]) : 0.0f;
       unsigned int _p0 = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_o[_g][0] * _inv, _o[_g][1] * _inv));
       unsigned int _p1 = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_o[_g][2] * _inv, _o[_g][3] * _inv));
-      *(_u2*)(_part + ((long long)_h * {C} + _c) * {kv_q_u32} + _l * 2) = (_u2){{_p0, _p1}};
+      *(_u2*)(_part + ((long long)_h * {T_pad * C} + _tok * {C} + _c) * {kv_q_u32} + _l * 2) = (_u2){{_p0, _p1}};
       if (_l == 0) {{
-        _stats[((long long)_h * {C} + _c) * 2 + 0] = _m[_g];
-        _stats[((long long)_h * {C} + _c) * 2 + 1] = _ls[_g]; }} }}
+        _stats[((long long)_h * {T_pad * C} + _tok * {C} + _c) * 2 + 0] = _m[_g];
+        _stats[((long long)_h * {T_pad * C} + _tok * {C} + _c) * 2 + 1] = _ls[_g]; }} }}
     0; }})"""
   tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
   nat_args = (part[0,0,0,0], stats[0,0,0,0], q[0,0,0,0], cache_kv[0,0,0,0,0], cache_kv_s[0,0,0,0,0],
               *(() if dense_only else (sel_pools[0,0,0],)),
               bid, tid, sp_v, UOp.const(0.0, dtypes.half))
+  kname = "gfx900_qsa_flash_decode_q8" if T_pad == 1 else f"gfx900_qsa_flash_decode_q8_t{T_pad}"
   return tok_r[0].store(_g9_nat(src, *nat_args)).end(tid, bid).sink(
-    arg=KernelInfo(name="gfx900_qsa_flash_decode_q8", opts_to_apply=()))
+    arg=KernelInfo(name=kname, opts_to_apply=()))
 
 
 @functools.cache

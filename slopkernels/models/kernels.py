@@ -282,12 +282,100 @@ def _g9_nat(c_src:str, *args:UOp) -> UOp:
 
 @functools.cache
 def gfx900_q8_lds_gemv(out_features:int, in_features:int, raw_bytes:int, T_pad:int=1) -> UOp:
-  # Vega 10 low-VGPR Q8_0 decode GEMV: stages half2 x in <=16 KiB LDS tiles + readfirstlane SADDR + dwordx4 aligned(2) + zero-barrier w64 reduce
-  # Supports T_pad in (1, 2, 3, 4) with weight reuse across all T_pad tokens (1x weight read for T_pad tokens!).
-  assert in_features in (2048, 4096, 8192) and in_features % 32 == 0 and 1 <= T_pad <= 4
+  # Vega 10 low-VGPR Q8_0 decode GEMV: stages half2 x in <=16 KiB LDS tiles + readfirstlane SADDR + dwordx4 aligned(2) + zero-barrier reduce.
+  # Supports 64-lane/row (2048/4096/8192) and 32-lane/row (512, 2 rows/wave64), with weight reuse across T_pad in (1, 2, 3, 4).
+  assert in_features in (512, 2048, 4096, 8192) and in_features % 32 == 0 and 1 <= T_pad <= 4
   out = _p(0, (1, T_pad, out_features), dtypes.float32)
   raw, x = _p(1, (raw_bytes,), dtypes.uint8), _p(2, (1, T_pad, in_features), dtypes.float32)
   row_u16 = (in_features // 32) * 17
+  if in_features == 512:
+    # 32 lanes/row (16 Q8_0 blocks = 32 half-blocks -> 1 step/row, 2 rows/wave64), LDS = T_pad * 1 KiB
+    lds_n = in_features // 2
+    n_waves = 1 if out_features <= 64 else 4
+    wg_rows = n_waves * 2
+    row_blks = (out_features + wg_rows - 1) // wg_rows
+    n_wg = min(row_blks, 256)
+    max_iters = (row_blks + n_wg - 1) // n_wg
+    bid, tid = UOp.range(n_wg, 0, AxisType.GLOBAL), UOp.range(n_waves * 64, 1, AxisType.LOCAL)
+    if T_pad == 1:
+      src = f"""({{ typedef decltype(__builtin_amdgcn_cvt_pkrtz(0.0f, 0.0f)) _h2;
+        typedef unsigned int _u4 __attribute__((ext_vector_type(4), aligned(2)));
+        typedef float _f4 __attribute__((ext_vector_type(4)));
+        const unsigned short* _raw = (const unsigned short*)(@0@); const float* _x = (const float*)(@1@); float* _out = (float*)(@2@);
+        int _bid = (int)(@3@), _tid = (int)(@4@);
+        __attribute__((shared)) unsigned int _xl[{lds_n}];
+        for (int _k = _tid * 4; _k < {in_features}; _k += {n_waves * 64 * 4}) {{
+          _f4 _xv = *(const _f4*)(_x + _k);
+          _xl[_k >> 1] = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_xv.x, _xv.y));
+          _xl[(_k >> 1) + 1] = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_xv.z, _xv.w)); }}
+        __builtin_amdgcn_s_barrier();
+        int _hw = _tid >> 5, _sub = _tid & 31, _h = _sub & 1, _blk = _sub >> 1, _xo = _sub * 8;
+        _h2 _sc = __builtin_bit_cast(_h2, 0x20002000u), _bi = __builtin_bit_cast(_h2, 0xc880c880u);
+        for (int _it = 0; _it < {max_iters}; ++_it) {{
+          int _rblk = _bid + _it * {n_wg}; if (_rblk >= {row_blks}) break;
+          int _row = _rblk * {wg_rows} + _hw; if (_row >= {out_features}) continue;
+          const unsigned short* _rp = _raw + (long long)_row * {row_u16} + _blk * 17;
+          float _d = (float)__builtin_bit_cast(_Float16, _rp[0]) * 128.0f;
+          _u4 _wv = *(const _u4*)(_rp + 1 + _h * 8);
+          _h2 _ha = __builtin_bit_cast(_h2, 0u);
+          unsigned int _ws[4] = {{ _wv.x ^ 0x80808080u, _wv.y ^ 0x80808080u, _wv.z ^ 0x80808080u, _wv.w ^ 0x80808080u }};
+          _Pragma("unroll") for (int _j = 0; _j < 4; ++_j) {{
+            unsigned int _wm = _ws[_j];
+            _h2 _w0 = __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _wm, 0x05010500u)), _sc, _bi);
+            _h2 _w1 = __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _wm, 0x05030502u)), _sc, _bi);
+            _ha = __builtin_elementwise_fma(__builtin_bit_cast(_h2, _xl[_xo + _j * 2]), _w0, _ha);
+            _ha = __builtin_elementwise_fma(__builtin_bit_cast(_h2, _xl[_xo + _j * 2 + 1]), _w1, _ha); }}
+          float _acc = ((float)_ha[0] + (float)_ha[1]) * _d;
+          _acc += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _acc), 0x401f));
+          _acc += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _acc), 0x201f));
+          _acc += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _acc), 0x101f));
+          _acc += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _acc), 0x081f));
+          _acc += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _acc), 0x041f));
+          if (_sub == 0) _out[_row] = _acc; }} 0; }})"""
+    else:
+      src = f"""({{ typedef decltype(__builtin_amdgcn_cvt_pkrtz(0.0f, 0.0f)) _h2;
+        typedef unsigned int _u4 __attribute__((ext_vector_type(4), aligned(2)));
+        typedef float _f4 __attribute__((ext_vector_type(4)));
+        const unsigned short* _raw = (const unsigned short*)(@0@); const float* _x = (const float*)(@1@); float* _out = (float*)(@2@);
+        int _bid = (int)(@3@), _tid = (int)(@4@);
+        __attribute__((shared)) unsigned int _xl[{T_pad * lds_n}];
+        for (int _t = 0; _t < {T_pad}; ++_t) {{
+          const float* _xt = _x + _t * {in_features};
+          unsigned int* _xlt = _xl + _t * {lds_n};
+          for (int _k = _tid * 4; _k < {in_features}; _k += {n_waves * 64 * 4}) {{
+            _f4 _xv = *(const _f4*)(_xt + _k);
+            _xlt[_k >> 1] = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_xv.x, _xv.y));
+            _xlt[(_k >> 1) + 1] = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_xv.z, _xv.w)); }} }}
+        __builtin_amdgcn_s_barrier();
+        int _hw = _tid >> 5, _sub = _tid & 31, _h = _sub & 1, _blk = _sub >> 1, _xo = _sub * 8;
+        _h2 _sc = __builtin_bit_cast(_h2, 0x20002000u), _bi = __builtin_bit_cast(_h2, 0xc880c880u);
+        for (int _it = 0; _it < {max_iters}; ++_it) {{
+          int _rblk = _bid + _it * {n_wg}; if (_rblk >= {row_blks}) break;
+          int _row = _rblk * {wg_rows} + _hw; if (_row >= {out_features}) continue;
+          const unsigned short* _rp = _raw + (long long)_row * {row_u16} + _blk * 17;
+          float _d = (float)__builtin_bit_cast(_Float16, _rp[0]) * 128.0f;
+          _u4 _wv = *(const _u4*)(_rp + 1 + _h * 8);
+          _h2 _ha[{T_pad}]; _Pragma("unroll") for (int _t = 0; _t < {T_pad}; ++_t) _ha[_t] = __builtin_bit_cast(_h2, 0u);
+          unsigned int _ws[4] = {{ _wv.x ^ 0x80808080u, _wv.y ^ 0x80808080u, _wv.z ^ 0x80808080u, _wv.w ^ 0x80808080u }};
+          _Pragma("unroll") for (int _j = 0; _j < 4; ++_j) {{
+            unsigned int _wm = _ws[_j];
+            _h2 _w0 = __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _wm, 0x05010500u)), _sc, _bi);
+            _h2 _w1 = __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _wm, 0x05030502u)), _sc, _bi);
+            _Pragma("unroll") for (int _t = 0; _t < {T_pad}; ++_t) {{
+              _ha[_t] = __builtin_elementwise_fma(__builtin_bit_cast(_h2, _xl[_t * {lds_n} + _xo + _j * 2]), _w0, _ha[_t]);
+              _ha[_t] = __builtin_elementwise_fma(__builtin_bit_cast(_h2, _xl[_t * {lds_n} + _xo + _j * 2 + 1]), _w1, _ha[_t]); }} }}
+          _Pragma("unroll") for (int _t = 0; _t < {T_pad}; ++_t) {{
+            float _a = ((float)_ha[_t][0] + (float)_ha[_t][1]) * _d;
+            _a += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _a), 0x401f));
+            _a += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _a), 0x201f));
+            _a += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _a), 0x101f));
+            _a += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _a), 0x081f));
+            _a += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _a), 0x041f));
+            if (_sub == 0) _out[_t * {out_features} + _row] = _a; }} }} 0; }})"""
+    tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+    kname = "gfx900_q8_lds_gemv" if T_pad == 1 else f"gfx900_q8_lds_gemv_t{T_pad}"
+    return tok_r[0].store(_g9_nat(src, raw[0], x[0, 0, 0], out[0, 0, 0], bid, tid)).end(tid, bid).sink(
+      arg=KernelInfo(name=kname, opts_to_apply=()))
   k_tile = in_features
   while k_tile > 2048 and T_pad * (k_tile // 2) * 4 > 16384: k_tile //= 2
   n_chunks = in_features // k_tile

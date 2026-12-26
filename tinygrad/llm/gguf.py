@@ -1,10 +1,10 @@
-import functools, io, pathlib, re, struct
+import contextlib, functools, io, mmap, os, pathlib, re, struct, threading
 from typing import Any, Callable
 
 from tinygrad.tensor import Tensor
 from tinygrad.device import Device
 from tinygrad.dtype import dtypes
-from tinygrad.helpers import dedup, prod, round_up
+from tinygrad.helpers import dedup, getenv, prod, round_up
 from tinygrad.nn.state import TensorIO
 from tinygrad.uop.ops import Ops, UOp
 
@@ -265,6 +265,19 @@ def gguf_load(fn: Tensor|str|pathlib.Path) -> tuple[dict, dict[str, Tensor]]:
   kv, entries = gguf_parse(fn)
   return kv, gguf_shard(entries, (Device.DEFAULT,))
 
+_PLE_WARMED: set[tuple[str, int, int]] = set()
+
+def _warm_ple_table(mem:mmap.mmap|None, table:memoryview, off_a:int, length:int, nbytes:int) -> None:
+  with contextlib.suppress(Exception):
+    chunk = 64 << 20
+    willneed = getattr(mmap, "MADV_WILLNEED", None)
+    for pos in range(0, nbytes, chunk):
+      if mem is not None and willneed is not None and hasattr(mem, "madvise"):
+        c_len = min(chunk, length - pos)
+        if c_len > 0:
+          with contextlib.suppress(OSError): mem.madvise(willneed, off_a + pos, c_len)
+      _ = bytes(table[pos:min(pos + chunk, nbytes):4096])
+
 class GGUFPackedTable:
   """
   Quantized rows mmapped from the GGUF file: `write` copies rows into host memory slots, `read` decodes the slots on device.
@@ -273,6 +286,18 @@ class GGUFPackedTable:
   def __init__(self, entry:tuple[Tensor, tuple[int, ...], int]):
     data, (n_rows, self.width), self.typ = entry
     self.data, self.row_bytes, self.table = data, data.nbytes() // n_rows, data._buffer().as_memoryview(allow_zero_copy=True)
+    with contextlib.suppress(Exception):
+      if isinstance(data.device, str) and data.device.startswith("DISK:"):
+        mem = getattr(Device[data.device], "mem", None)
+        off, nbytes = data.uop.contiguous_view_offset() or 0, data.nbytes()
+        pg = getattr(mmap, "PAGESIZE", 4096)
+        off_a = off - (off % pg)
+        length = min(len(mem) - off_a, ((off + nbytes - off_a + pg - 1) // pg) * pg) if mem is not None else 0
+        if mem is not None and hasattr(mem, "madvise") and hasattr(mmap, "MADV_RANDOM") and length > 0:
+          mem.madvise(mmap.MADV_RANDOM, off_a, length)
+        if getenv("PLE_WARM", 1) and nbytes > 0 and (key := (data.device, off, nbytes)) not in _PLE_WARMED:
+          _PLE_WARMED.add(key)
+          threading.Thread(target=_warm_ple_table, args=(mem, self.table, off_a, length, nbytes), daemon=True).start()
   def write(self, start:int, ids:list[list[int]], slots:int):
     if not hasattr(self, "rows"): self.rows = Tensor.empty(slots, len(ids[0]), self.row_bytes, dtype=dtypes.uint8, device="CPU").realize()
     rows, rb = self.rows._buffer().as_memoryview(allow_zero_copy=True), self.row_bytes
@@ -285,6 +310,15 @@ def gguf_load_devices(entries:dict[str, tuple[Tensor, tuple[int, ...], int]], de
   packed = {name: data.to(device_map[name]) for name, (data, _, _) in entries.items()}
   for t in packed.values(): t.realize()
   for d in dedup(device_map.values()): Device[d].allocator.free_cache()
+  if getenv("GGUF_DROP_CACHE", 1) and hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+    pg = getattr(mmap, "PAGESIZE", 4096)
+    for data, _, _ in entries.values():
+      with contextlib.suppress(Exception):
+        if isinstance(data.device, str) and data.device.startswith("DISK:"):
+          fd, off, nb = getattr(Device[data.device], "fd", None), data.uop.contiguous_view_offset(), data.nbytes()
+          if fd is not None and off is not None and nb > 0:
+            s_off, e_off = round_up(off, pg), (off + nb) & ~(pg - 1)
+            if e_off > s_off: os.posix_fadvise(fd, s_off, e_off - s_off, os.POSIX_FADV_DONTNEED)
   return {name: ggml_data_to_tensor(packed[name].flatten(), prod(shape), typ).reshape(shape) for name, (_, shape, typ) in entries.items()}
 
 def gguf_shard(entries:dict[str, tuple[Tensor, tuple[int, ...], int]], devices:tuple[str, ...],
