@@ -97,12 +97,17 @@ def main():
   parser.add_argument("--min_p", type=float, default=0.0, help="Default min-p sampling threshold (0.0 disables)")
   parser.add_argument("--chat_template_kwargs", default=None, help="JSON object of extra kwargs passed to chat template.render()")
   parser.add_argument("--reasoning_effort", default=None, help="Default reasoning_effort passed to chat template (e.g. xhigh, high, low, off)")
+  parser.add_argument("--kv_quant", choices=("f16", "q8_0"), default=None, help="KV cache quantization (f16 or q8_0; overrides KV_Q8)")
   args = parser.parse_args()
   chat_template_kwargs: dict[str, Any] = {}
   if args.chat_template_kwargs:
     chat_template_kwargs = json.loads(args.chat_template_kwargs)
     if not isinstance(chat_template_kwargs, dict): parser.error("--chat_template_kwargs must be a JSON object")
   if args.reasoning_effort is not None: chat_template_kwargs["reasoning_effort"] = args.reasoning_effort
+  if args.kv_quant is not None:
+    kv_q8 = 1 if args.kv_quant == "q8_0" else 0
+    os.environ["KV_Q8"] = str(kv_q8)
+    if "KV_Q8" in ContextVar._cache: ContextVar._cache["KV_Q8"].value = kv_q8
   if (args.serve or args.temp > 0 or args.top_k > 0 or args.top_p < 1.0 or args.min_p > 0.0) and "TOPK_SAMPLE" not in os.environ:
     os.environ["TOPK_SAMPLE"] = "1"
     if "TOPK_SAMPLE" in ContextVar._cache: ContextVar._cache["TOPK_SAMPLE"].value = 1

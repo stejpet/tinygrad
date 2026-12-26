@@ -5,6 +5,7 @@ from tinygrad.device import BufferSpec
 from tinygrad.helpers import ContextVar, round_up
 
 TOPK_SAMPLE = ContextVar("TOPK_SAMPLE", 0)
+KV_Q8 = ContextVar("KV_Q8", 0)
 from tinygrad.llm import ops
 from tinygrad.llm.gguf import find_packed
 from slopkernels.models import kernels as K
