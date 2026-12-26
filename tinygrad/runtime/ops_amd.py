@@ -81,8 +81,8 @@ def amd_ip(name:str, ver:str, arch:str) -> AMDIP:
   return AMDIP("nbif" if name == "nbio" and arch.startswith("gfx12") else name, cast(tuple[int, int, int], tuple(map(int, ver.split(".")))), bases)
 
 def ip_for(dev:str, name:str, vers:dict[str, str]) -> AMDIP: return amd_ip(name, (t:=Device.target_for(dev)).get(name, vers.get(t.arch, "")), t.arch)
-def gc_for(dev:str) -> AMDIP: return ip_for(dev, "gc", dict(gfx942="9.4.3", gfx950="9.5.0", gfx1100="11.0.0", gfx1200="12.0.0", gfx1201="12.0.1"))
-def nbio_for(dev:str) -> AMDIP: return ip_for(dev, "nbio", dict(gfx942="7.9.0", gfx950="7.9.0", gfx1100="4.3.0", gfx1200="6.3.1", gfx1201="6.3.1"))
+def gc_for(dev:str) -> AMDIP: return ip_for(dev, "gc", dict(gfx900="9.0.1", gfx942="9.4.3", gfx950="9.5.0", gfx1100="11.0.0", gfx1200="12.0.0", gfx1201="12.0.1"))
+def nbio_for(dev:str) -> AMDIP: return ip_for(dev, "nbio", dict(gfx900="6.1.0", gfx942="7.9.0", gfx950="7.9.0", gfx1100="4.3.0", gfx1200="6.3.1", gfx1201="6.3.1"))
 def hdp_flush_for(dev:str) -> list[AMDReg]:
   return [getattr(nbio:=nbio_for(dev), f'regBIF_BX_PF{int(nbio.version[:2] == (7, 11))}_GPU_HDP_FLUSH_{x}') for x in ("REQ", "DONE")]
 def sdma_for(dev:str): return import_module('sdma', (4, 0, 0) if gc_for(dev).version[0] == 9 else (6, 0, 0))
@@ -204,7 +204,7 @@ def pmc_reset_counters(gc:AMDIP, en=True) -> list[sint]:
 def pmc_start(dev:str) -> list[sint]: # every submit
   gc = gc_for(dev)
   pkts = pmc_reset_counters(gc, en=False)
-  pkts += wreg(gc.regSQ_PERFCOUNTER_CTRL, cs_en=1, ps_en=1, gs_en=1, hs_en=1, **({'vmid_mask':0xffff} if (gfx9:=gc.version[0] == 9) else {}))
+  pkts += wreg(gc.regSQ_PERFCOUNTER_CTRL, cs_en=1, ps_en=1, gs_en=1, hs_en=1, **({'vmid_mask':0xffff} if (gfx9:=gc.version[0] == 9) and gc.version >= (9, 4, 0) else {}))
   if not gfx9: pkts += wreg(gc.regSQ_PERFCOUNTER_CTRL2, force_en=1, vmid_en=0xffff)
 
   for smp, regsel, idx in pmc_schedule(dev):
@@ -375,7 +375,7 @@ def mec_exec(ctx:MECCtx, call:UOp, prg:UOp) -> list[sint]:
     scratch_addr = UOp.extern((data.private_segment_size,), dtypes.uint8, dev, "scratch").getaddr(devs)
 
   user_regs:list = []
-  if data.enable_private_segment_sgpr: user_regs = [scratch_addr | (1 << 63), 0xffffffff, 0x20c14000]
+  if data.enable_private_segment_sgpr: user_regs = [scratch_addr | (1 << 63), 0xffffffff, 0x00ea4000 if gc.version[0] == 9 else 0x20c14000]
   if data.enable_dispatch_ptr: user_regs += [args_addr + data.kernargs_segment_size]
   user_regs += [args_addr]
 
@@ -392,7 +392,7 @@ def mec_exec(ctx:MECCtx, call:UOp, prg:UOp) -> list[sint]:
     if sqtt_on(): pkts += sqtt_start(devs, slot) + sqtt_setup_exec(dev, xccs, prg.arg)
   pkts += wreg(gc.regCOMPUTE_PGM_LO, prog_addr >> 8)
   pkts += wreg(gc.regCOMPUTE_PGM_RSRC1, data.rsrc1, data.rsrc2)
-  pkts += wreg(gc.regCOMPUTE_PGM_RSRC3, data.rsrc3)
+  if gc.version[0] != 9 or gc.version >= (9, 4, 0): pkts += wreg(gc.regCOMPUTE_PGM_RSRC3, data.rsrc3)
   pkts += wreg(gc.regCOMPUTE_RESTART_X, 0, 0, 0)
   pkts += wreg(gc.regCOMPUTE_USER_DATA_0, *user_regs)
   pkts += wreg(gc.regCOMPUTE_RESOURCE_LIMITS, gc.regCOMPUTE_RESOURCE_LIMITS.encode(waves_per_sh=getenv("WAVES_PER_SH")))
@@ -465,9 +465,10 @@ def amd_compute_submit(s:UOp, q:UOp, renderer:type[QueueRenderer]=MECRenderer) -
 # SDMA
 
 def sdma_copy(devs:tuple[str, ...], dst:UOp, src:UOp, sz:int) -> list[sint]:
-  sdma, addrs, offs = sdma_for(devs[0]), (src.getaddr(devs), dst.getaddr(devs)), range(0, sz, SDMA_MAX_COPY)
+  max_copy = (1 << 22) if gc_for(devs[0]).version < (9, 4, 0) else SDMA_MAX_COPY
+  sdma, addrs, offs = sdma_for(devs[0]), (src.getaddr(devs), dst.getaddr(devs)), range(0, sz, max_copy)
   op = sdma.SDMA_OP_COPY|sdma.SDMA_PKT_COPY_LINEAR_HEADER_SUB_OP(sdma.SDMA_SUBOP_COPY_LINEAR)
-  copies = [[op, min(sz-off, SDMA_MAX_COPY)-1, 0, *(a + UOp.const(off, dtypes.uint64) if off else a for a in addrs)] for off in offs]
+  copies = [[op, min(sz-off, max_copy)-1, 0, *(a + UOp.const(off, dtypes.uint64) if off else a for a in addrs)] for off in offs]
   return [w for copy in copies for w in copy]
 
 def sdma_memory_barrier(devs:tuple[str, ...]) -> list[sint]:
@@ -578,9 +579,13 @@ class KFDIface:
     self.props = {(p:=l.split())[0]: int(p[1]) for l in FileIOInterface(f"{kfd_topo_path}/{KFDIface.gpus[device_id]}/properties").read().splitlines()}
     self.dev_sysfs_path = f"/sys/class/drm/renderD{self.props['drm_render_minor']}/device"
     ip_base = f"{self.dev_sysfs_path}/ip_discovery/die/0"
-    id2ip = {am.GC_HWID: am.GC_HWIP, am.SDMA0_HWID: am.SDMA0_HWIP, am.NBIF_HWID: am.NBIF_HWIP}
-    ip_hw = [(id2ip[int(hwid)], int(hwid)) for hwid in FileIOInterface(ip_base).listdir() if hwid.isnumeric() and int(hwid) in id2ip]
-    self.ip_versions = {ip:tuple(int(FileIOInterface(f'{ip_base}/{hw}/0/{part}').read()) for part in ['major','minor','revision']) for ip,hw in ip_hw}
+    if FileIOInterface.exists(ip_base):
+      id2ip = {am.GC_HWID: am.GC_HWIP, am.SDMA0_HWID: am.SDMA0_HWIP, am.NBIF_HWID: am.NBIF_HWIP}
+      ip_hw = [(id2ip[int(hwid)], int(hwid)) for hwid in FileIOInterface(ip_base).listdir() if hwid.isnumeric() and int(hwid) in id2ip]
+      self.ip_versions = {ip:tuple(int(FileIOInterface(f'{ip_base}/{hw}/0/{part}').read()) for part in ['major','minor','revision']) for ip,hw in ip_hw}
+    elif self.props['gfx_target_version'] == 90000:
+      self.ip_versions = {am.GC_HWIP: (9, 0, 1), am.SDMA0_HWIP: (4, 0, 0), am.NBIF_HWIP: (6, 1, 0)}
+    else: raise FileNotFoundError(ip_base)
     self.drm_fd = FileIOInterface(f"/dev/dri/renderD{self.props['drm_render_minor']}", os.O_RDWR)
 
     self.kfd_ver = ((ver_st:=kfd.AMDKFD_IOC_GET_VERSION(KFDIface.kfd)).major_version, ver_st.minor_version)
@@ -828,7 +833,9 @@ class AMDDevice(Compiled):
 
     self.target:tuple[int, ...] = ((trgt:=self.iface.props['gfx_target_version']) // 10000, (trgt // 100) % 100, trgt % 100)
     self.arch = "gfx%d%x%x" % self.target
-    assert (self.target in ((9,4,2),(9,5,0))) or self.target[0] in (11, 12), f"Unsupported arch: {self.arch}, only RDNA3+ and CDNA3+"
+    assert (self.target in ((9,0,0),(9,4,2),(9,5,0))) or self.target[0] in (11, 12), f"Unsupported arch: {self.arch}, only Vega10/RDNA3+/CDNA3+"
+    if isinstance(self.iface, KFDIface) and getattr(self.iface.drm_dev_info, "gpu_counter_freq", 0):
+      self.timestamp_divider = self.iface.drm_dev_info.gpu_counter_freq / 1000.0
 
     self.xccs = self.iface.props.get('num_xcc', 1)
     self.se_cnt = self.iface.props['array_count'] // self.iface.props['simd_arrays_per_engine'] // self.xccs
@@ -891,7 +898,7 @@ class AMDDevice(Compiled):
     # https://gitlab.freedesktop.org/agd5f/linux/-/blob/a1fc9f584c4aaf8bc1ebfa459fc57a3f26a290d8/drivers/gpu/drm/amd/amdkfd/kfd_queue.c#L391
     sgrp_size_per_cu, hwreg_size_per_cu = 0x4000, 0x1000
     lds_size_per_cu = self.iface.props["lds_size_in_kb"] << 10 if self.target[:2] == (9,5) else 0x10000
-    vgpr_size_per_cu = 0x60000 if self.target in {(11,0,0), (11,0,1), (11,5,1), (12,0,0), (12,0,1)} else 0x80000 if self.target[0] == 9 else 0x40000
+    vgpr_size_per_cu = 0x60000 if self.target in {(11,0,0), (11,0,1), (11,5,1), (12,0,0), (12,0,1)} else 0x80000 if self.target >= (9, 4, 0) else 0x40000
     wg_data_size = round_up((vgpr_size_per_cu + sgrp_size_per_cu + lds_size_per_cu + hwreg_size_per_cu) * self.cu_cnt, mmap.PAGESIZE)
     ctl_stack_size = round_up((12 if self.target[0] != 9 else 8) * self.wave_cnt + 8 + 40, mmap.PAGESIZE)
     return self.create_queue(kfd.KFD_IOC_QUEUE_TYPE_COMPUTE, RING_SIZE, eop_buffer_size=0x1000, ctl_stack_size=ctl_stack_size,
