@@ -162,13 +162,30 @@ class MTPBundle:
     self.sync_pending_jits = sync_pending_jits
     self.tok_dev = tok_dev
 
+MediaSpan = tuple[int, int, int, str]  # (tok_offset, ny, nx, sha256)
+
+def _media_in_prefix(media_spans:tuple[MediaSpan, ...], length:int) -> tuple[MediaSpan, ...]:
+  return tuple(sp for sp in media_spans if sp[0] < length)
+
+def _chunk_image_overlaps(start:int, n_toks:int, images:list[tuple[int, Tensor, int, int, str]]) -> list[tuple[int, int, Tensor]]:
+  end = start + n_toks
+  overlaps: list[tuple[int, int, Tensor]] = []
+  for off, emb, ny, nx, _ in images:
+    img_end = off + ny * nx
+    a, b = max(start, off), min(end, img_end)
+    if a < b: overlaps.append((a - start, b - start, emb[:, a - off:b - off, :]))
+  overlaps.sort(key=lambda x: x[0])
+  return overlaps
+
 class LLMRunner:
   def __init__(self, jits:dict[int, _TinyJit], weights:dict[str, Tensor], max_context:int, sw:int=0, ring:int=0, recurrent:bool=False,
                caches:list[Tensor]|None=None, ple_writes:list[Callable]|None=None, spec_jit:_TinyJit|None=None, n_draft:int=0, vocab_size:int=0,
                recurrent_states:list[Tensor]|None=None, max_checkpoints:int|None=None,
                pipe_stages:int=1, pipe_out_dev:str|None=None, pipe_stage_fxns:list[Callable]|None=None, mtp:MTPBundle|None=None,
                slot_runners:list[LLMRunner]|None=None, batch_decode_jits:dict[tuple[int, ...], _TinyJit]|None=None,
-               batch_decode_factory:Callable[[tuple[int, ...]], _TinyJit]|None=None, max_batch_decode:int=3):
+               batch_decode_factory:Callable[[tuple[int, ...]], _TinyJit]|None=None, max_batch_decode:int=3,
+               embed_toks_fn:Callable|None=None, embd_stage0_fxn:Callable|None=None,
+               embd_step_fxn:Callable|None=None, set_mrope_fn:Callable|None=None, vision_kernels:tuple[Callable, Callable]|None=None):
     assert 1 in jits, "jits must include decode bucket 1"
     self.jits, self.weights, self.max_context = jits, weights, max_context
     self.sw, self.ring, self.recurrent = sw, ring, recurrent
@@ -184,7 +201,7 @@ class LLMRunner:
     self._caches = [t.uop for t in self._cache_tensors]
     self._recurrent_states = list(recurrent_states) if recurrent_states is not None else None
     self._max_checkpoints = getenv("MAX_CHECKPOINTS", 4) if max_checkpoints is None else max_checkpoints
-    self._checkpoints: list[tuple[list[int], list[list[memoryview]]]] = []
+    self._checkpoints: list[tuple[list[int], tuple[MediaSpan, ...], list[list[memoryview]]]] = []
     self._tok1_buf: Tensor|None = None
     self._pipe_stage_fxns = list(pipe_stage_fxns) if pipe_stage_fxns is not None and len(pipe_stage_fxns) >= 2 else None
     self._pipe_stages = len(self._pipe_stage_fxns) if self._pipe_stage_fxns is not None else pipe_stages
@@ -192,9 +209,18 @@ class LLMRunner:
     self._pipe_jits: dict[int, list[_TinyJit]] = {}
     self._pipe_stage_jits: dict[int, list[list[_TinyJit]]] = {}
     self._pipe_inp_bufs: dict[int, list[Buffer]] = {}
+    self._embed_toks_fn = embed_toks_fn
+    self._embd_stage0_fxn = embd_stage0_fxn
+    self._embd_step_fxn = embd_step_fxn
+    self._set_mrope_fn = set_mrope_fn
+    self.vision_kernels = vision_kernels
+    self._mrope_dirty = False
+    self._embd_stage0_jits: dict[int, list[_TinyJit]] = {}
+    self._embd_step_jits: dict[int, _TinyJit] = {}
     self.ple_writes, self.spec_jit, self.n_draft, self.vocab_size = ple_writes or [], spec_jit, n_draft, vocab_size
     self._buckets = sorted(cs for cs in jits if cs > 1)
     self._cached_tokens: list[int] = []
+    self._cached_media: tuple[MediaSpan, ...] = ()
     self._ring_hwm = 0
     self.mtp = mtp
     self._mtp_tok_bufs: dict[int, Tensor] = {}
@@ -227,23 +253,26 @@ class LLMRunner:
     if not states: states = [t for name, t in get_state_dict(self).items() if "_state" in name]
     return states
 
-  def _save_checkpoint(self, tokens_snapshot:list[int]) -> None:
+  def _save_checkpoint(self, tokens_snapshot:list[int], media_spans:tuple[MediaSpan, ...]=()) -> None:
     if not self.recurrent or self._max_checkpoints <= 0 or not tokens_snapshot: return
     states = self._get_recurrent_states()
     if not states: return
-    if self._checkpoints and self._checkpoints[-1][0] == tokens_snapshot: return
-    self._checkpoints.append((list(tokens_snapshot), _snapshot_states(states)))
+    m_pref = _media_in_prefix(media_spans, len(tokens_snapshot))
+    if self._checkpoints and self._checkpoints[-1][0] == tokens_snapshot and self._checkpoints[-1][1] == m_pref: return
+    self._checkpoints.append((list(tokens_snapshot), m_pref, _snapshot_states(states)))
     while len(self._checkpoints) > self._max_checkpoints: self._checkpoints.pop(0)
 
-  def _find_recurrent_match(self, tokens:list[int], max_len:int|None=None) -> tuple[int, list[list[memoryview]]|None]:
+  def _find_recurrent_match(self, tokens:list[int], media_spans:tuple[MediaSpan, ...]=(), max_len:int|None=None) -> tuple[int, list[list[memoryview]]|None]:
     limit = len(tokens) - 1 if max_len is None else min(max_len, len(tokens))
     best_len, best_snap = 0, None
-    if self._cached_tokens and len(self._cached_tokens) <= limit and tokens[:len(self._cached_tokens)] == self._cached_tokens:
-      best_len = len(self._cached_tokens)
-    hwm = max(self._ring_hwm, len(self._cached_tokens))
-    for cp_toks, cp_snap in self._checkpoints:
+    cl_cur = len(self._cached_tokens)
+    if (cl_cur and cl_cur <= limit and tokens[:cl_cur] == self._cached_tokens
+        and _media_in_prefix(media_spans, cl_cur) == self._cached_media):
+      best_len = cl_cur
+    hwm = max(self._ring_hwm, cl_cur)
+    for cp_toks, cp_media, cp_snap in self._checkpoints:
       clen = len(cp_toks)
-      if best_len < clen <= limit and tokens[:clen] == cp_toks:
+      if best_len < clen <= limit and tokens[:clen] == cp_toks and _media_in_prefix(media_spans, clen) == cp_media:
         if not self.ring or hwm <= self.ring or hwm - clen <= self.ring - self.sw + 1:
           best_len, best_snap = clen, cp_snap
     return best_len, best_snap
@@ -273,6 +302,35 @@ class LLMRunner:
       n_slots = min(self._pipe_stages, 3)
       self._pipe_stage_jits[cs] = [[TinyJit(fn) for fn in self._pipe_stage_fxns] for _ in range(n_slots)]
     return self._pipe_stage_jits[cs]
+
+  def _get_embd_stage0_jits(self, cs:int) -> list[_TinyJit]:
+    if cs not in self._embd_stage0_jits:
+      assert self._embd_stage0_fxn is not None
+      n_slots = min(self._pipe_stages, 3)
+      self._embd_stage0_jits[cs] = [TinyJit(self._embd_stage0_fxn) for _ in range(n_slots)]
+    return self._embd_stage0_jits[cs]
+
+  def _get_embd_step_jit(self, cs:int) -> _TinyJit:
+    if cs not in self._embd_step_jits:
+      assert self._embd_step_fxn is not None
+      self._embd_step_jits[cs] = TinyJit(self._embd_step_fxn)
+    return self._embd_step_jits[cs]
+
+  def _build_chunk_x0(self, tokens:list[int], start:int, n_toks:int, cs:int,
+                      overlaps:list[tuple[int, int, Tensor]]) -> Tensor:
+    if len(overlaps) == 1 and overlaps[0][0] == 0 and overlaps[0][1] == cs:
+      return overlaps[0][2].float().contiguous().realize()
+    assert self._embed_toks_fn is not None, "model does not support multimodal embeddings"
+    t_tok = Tensor([tokens[start:start + n_toks] + [0] * (cs - n_toks)], dtype="int32")
+    x0 = self._embed_toks_fn(t_tok, n_toks)
+    parts: list[Tensor] = []
+    pos = 0
+    for dst_a, dst_b, src_slice in overlaps:
+      if dst_a > pos: parts.append(x0[:, pos:dst_a, :])
+      parts.append(src_slice.to(x0.device).cast(x0.dtype) if src_slice.device != x0.device or src_slice.dtype != x0.dtype else src_slice)
+      pos = dst_b
+    if pos < cs: parts.append(x0[:, pos:cs, :])
+    return (parts[0].contiguous() if len(parts) == 1 else Tensor.cat(*parts, dim=1).contiguous()).realize()
 
   def _get_pipe_inp_bufs(self, cs:int, count:int) -> list[Buffer]:
     bufs = self._pipe_inp_bufs.setdefault(cs, [])
@@ -491,6 +549,7 @@ class LLMRunner:
               self.decode_batch(slot_ids, [i] * b, [1] * b, [[i, i]] * b, [0.0] * b)
       for sr in self._slot_runners:
         sr._cached_tokens.clear()
+        sr._cached_media = ()
         sr._checkpoints.clear()
         sr._ring_hwm = 0
       return
@@ -502,6 +561,7 @@ class LLMRunner:
         for i in range(2):
           next(self.generate([i] * min(cs, self.max_context - 1), chunk_size=cs, checkpoint=False))
           self._cached_tokens.clear()
+          self._cached_media = ()
           self._checkpoints.clear()
         if prefill != 1 and cs >= prefill: break
     if pipe_cs is not None:
@@ -512,6 +572,7 @@ class LLMRunner:
           for i in range(3):
             next(self.generate([i] * n_tok, chunk_size=pcs, checkpoint=False))
             self._cached_tokens.clear()
+            self._cached_media = ()
             self._checkpoints.clear()
     if self.mtp is not None and self.max_context >= 16:
       v_sp = UOp.variable("start_pos", 0, self.max_context - 1)
@@ -526,17 +587,32 @@ class LLMRunner:
         for rj in self.mtp.rollback_jits.values(): rj()
         for sj in self.mtp.sync_pending_jits.values(): sj()
       self._cached_tokens.clear()
+      self._cached_media = ()
       self._checkpoints.clear()
 
-  def get_start_pos(self, tokens:list[int], max_len:int|None=None) -> int:
-    if self.recurrent: return self._find_recurrent_match(tokens, max_len=max_len)[0]
-    limit = len(tokens) - 1 if max_len is None else min(max_len, len(tokens))
+  def get_start_pos(self, tokens:list[int], media_spans:tuple[MediaSpan, ...]=(), max_len:int|None=None) -> int:
+    if self._slot_runners is not None: return self._slot_runners[0].get_start_pos(tokens, media_spans=media_spans, max_len=max_len)
+    if self.recurrent: return self._find_recurrent_match(tokens, media_spans, max_len=max_len)[0]
+    limit = max(len(tokens) - 1, 0) if max_len is None else min(max_len, len(tokens))
     prefix_len = sum(1 for _ in itertools.takewhile(lambda ab: ab[0] == ab[1], zip(tokens[:limit], self._cached_tokens)))
+    if media_spans or self._cached_media:
+      a, b = media_spans, self._cached_media
+      for i in range(max(len(a), len(b))):
+        if i >= len(a): prefix_len = min(prefix_len, b[i][0]); break
+        if i >= len(b): prefix_len = min(prefix_len, a[i][0]); break
+        if a[i] != b[i]: prefix_len = min(prefix_len, min(a[i][0], b[i][0])); break
+      for off, ny, nx, _ in a:
+        if off < prefix_len < off + ny * nx: prefix_len = off
     hwm = max(self._ring_hwm, len(self._cached_tokens))
     return prefix_len if not self.ring or hwm <= self.ring or hwm - prefix_len <= self.ring - self.sw + 1 else 0
 
   def generate(self, tokens:list[int], chunk_size:int|None=None, temperature:float=0.0, top_k:int=0, top_p:float=1.0, min_p:float=0.0,
-               cancelled:Callable[[], bool]|None=None, checkpoint:bool=True):
+               cancelled:Callable[[], bool]|None=None, checkpoint:bool=True,
+               images:list[tuple[int, Tensor, int, int, str]]|None=None):
+    if self._slot_runners is not None:
+      yield from self._slot_runners[0].generate(tokens, chunk_size=chunk_size, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
+                                                cancelled=cancelled, checkpoint=checkpoint, images=images)
+      return
     max_cs = self._buckets[-1] if self._buckets else 1
     chunk_size = min(chunk_size, max_cs) if chunk_size is not None else max_cs
     default_dev = Device.canonicalize(Device.DEFAULT)
@@ -544,15 +620,26 @@ class LLMRunner:
     v_start_pos2 = UOp.variable("start_pos2", 0, self.max_context - 1)
     v_toks = {cs: UOp.variable("toks", 1, cs) for cs in self._buckets}
     temp = Tensor([temperature])
+    media_spans: tuple[MediaSpan, ...] = tuple((off, ny, nx, sha) for off, _, ny, nx, sha in images) if images else ()
+    if images:
+      if self._set_mrope_fn is not None:
+        self._set_mrope_fn([(off, ny, nx) for off, _, ny, nx, _ in images], len(tokens))
+        self._mrope_dirty = True
+    elif self._mrope_dirty:
+      if self._set_mrope_fn is not None: self._set_mrope_fn(None, len(tokens))
+      self._mrope_dirty = False
     if self.recurrent:
-      start_pos, snap = self._find_recurrent_match(tokens)
+      start_pos, snap = self._find_recurrent_match(tokens, media_spans)
       if snap is not None: _restore_states(self._get_recurrent_states(), snap)
       # Invalidate any checkpoints past start_pos since KV entries [start_pos:] will be overwritten.
-      self._checkpoints = [cp for cp in self._checkpoints if len(cp[0]) <= start_pos and tokens[:len(cp[0])] == cp[0]]
+      self._checkpoints = [cp for cp in self._checkpoints if len(cp[0]) <= start_pos and tokens[:len(cp[0])] == cp[0]
+                           and _media_in_prefix(media_spans, len(cp[0])) == cp[1]]
       self._cached_tokens = tokens[:start_pos]
+      self._cached_media = _media_in_prefix(media_spans, start_pos)
     else:
-      start_pos = self.get_start_pos(tokens)
+      start_pos = self.get_start_pos(tokens, media_spans)
       self._cached_tokens = self._cached_tokens[:start_pos]
+      self._cached_media = _media_in_prefix(media_spans, start_pos)
     if start_pos == 0: self._ring_hwm = 0
     out, prompt_len, saved_prefill_cp, ple_written_to, pipe_in_flight = None, len(tokens), False, start_pos, False
     temp_pf = Tensor([temperature], device=self._pipe_out_dev).realize() if (
@@ -692,18 +779,21 @@ class LLMRunner:
           for tok in step:
             tokens.append(tok)
             self._cached_tokens = tokens[:-1]
+            self._cached_media = media_spans
             mtp_step_yielded += 1
             yield tok
           mtp_in_step = False
           continue
         else:
           pipe_cs = self._pipe_overlap_cs(chunk_size, prompt_len - start_pos) if start_pos < prompt_len else None
+          if images and pipe_cs is not None and (self._pipe_stage_fxns is None or self._embd_stage0_fxn is None): pipe_cs = None
           if pipe_cs is not None:
             n_full = (prompt_len - start_pos) // pipe_cs
             if prompt_len > ple_written_to:
               for write in self.ple_writes: write(tokens, start_pos, prompt_len - start_pos, max_cs)
               ple_written_to = prompt_len
             stage_slots = self._get_pipe_stage_jits(pipe_cs) if self._pipe_stage_fxns is not None else None
+            embd_s0_slots = self._get_embd_stage0_jits(pipe_cs) if (images and stage_slots is not None and self._embd_stage0_fxn is not None) else None
             slots = None if stage_slots is not None else self._get_pipe_jits(pipe_cs)
             n_slots = len(stage_slots) if stage_slots is not None else len(slots)
             inp_pool = self._get_pipe_inp_bufs(pipe_cs, 2 * n_slots) if Device.DEFAULT == "AMD" else None
@@ -712,27 +802,44 @@ class LLMRunner:
             for k in range(n_full):
               if cancelled is not None and cancelled(): return
               s = k % n_slots
-              if inp_pool is not None:
-                if k >= len(inp_pool) and not prev_replayed[s]: Device[Device.DEFAULT].synchronize()
-                b = inp_pool[k % len(inp_pool)]
-                hmv = b._host_mv()
-                assert hmv is not None
-                hmv[:] = memoryview(array.array("i", tokens[start_pos:start_pos + pipe_cs])).cast("B")
-                inp = Tensor(UOp.from_buffer(b, dtypes.int32).reshape(1, pipe_cs))[:, :v_toks[pipe_cs].bind(pipe_cs)]
-              else:
-                inp = Tensor([tokens[start_pos:start_pos + pipe_cs]], dtype="int32")[:, :v_toks[pipe_cs].bind(pipe_cs)].contiguous()
+              overlaps = _chunk_image_overlaps(start_pos, pipe_cs, images) if images else []
               self._ring_hwm = max(self._ring_hwm, start_pos + pipe_cs)
-              if self.recurrent: self._cached_tokens = []
+              if self.recurrent: self._cached_tokens, self._cached_media = [], ()
               sp_b = v_start_pos.bind(start_pos)
               if stage_slots is not None:
                 st_jits = stage_slots[s]
-                will_replay = st_jits[0].cnt >= 2
                 tok_b = v_toks[pipe_cs].bind(pipe_cs)
-                state = st_jits[0](inp, sp_b)
+                if overlaps:
+                  assert embd_s0_slots is not None
+                  x0 = self._build_chunk_x0(tokens, start_pos, pipe_cs, pipe_cs, overlaps)
+                  es0 = embd_s0_slots[s]
+                  will_replay = es0.cnt >= 2
+                  state = es0(x0, sp_b, tok_b)
+                else:
+                  if inp_pool is not None:
+                    if k >= len(inp_pool) and not prev_replayed[s]: Device[Device.DEFAULT].synchronize()
+                    b = inp_pool[k % len(inp_pool)]
+                    hmv = b._host_mv()
+                    assert hmv is not None
+                    hmv[:] = memoryview(array.array("i", tokens[start_pos:start_pos + pipe_cs])).cast("B")
+                    inp = Tensor(UOp.from_buffer(b, dtypes.int32).reshape(1, pipe_cs))[:, :v_toks[pipe_cs].bind(pipe_cs)]
+                  else:
+                    inp = Tensor([tokens[start_pos:start_pos + pipe_cs]], dtype="int32")[:, :v_toks[pipe_cs].bind(pipe_cs)].contiguous()
+                  will_replay = st_jits[0].cnt >= 2
+                  state = st_jits[0](inp, sp_b)
                 for sj in st_jits[1:-1]:
                   state = sj(*(state if isinstance(state, tuple) else (state,)), sp_b, tok_b)
                 out = st_jits[-1](*(state if isinstance(state, tuple) else (state,)), temp_pf, sp_b, tok_b).realize()
               else:
+                if inp_pool is not None:
+                  if k >= len(inp_pool) and not prev_replayed[s]: Device[Device.DEFAULT].synchronize()
+                  b = inp_pool[k % len(inp_pool)]
+                  hmv = b._host_mv()
+                  assert hmv is not None
+                  hmv[:] = memoryview(array.array("i", tokens[start_pos:start_pos + pipe_cs])).cast("B")
+                  inp = Tensor(UOp.from_buffer(b, dtypes.int32).reshape(1, pipe_cs))[:, :v_toks[pipe_cs].bind(pipe_cs)]
+                else:
+                  inp = Tensor([tokens[start_pos:start_pos + pipe_cs]], dtype="int32")[:, :v_toks[pipe_cs].bind(pipe_cs)].contiguous()
                 assert slots is not None
                 slot_jit = slots[s]
                 will_replay = slot_jit.cnt >= 2
@@ -740,7 +847,9 @@ class LLMRunner:
               prev_replayed[s] = will_replay
               start_pos += pipe_cs
               mtp_prev_acc, mtp_prev_toks = 0, []
-              if self.recurrent: self._cached_tokens = tokens[:start_pos]
+              if self.recurrent:
+                self._cached_tokens = tokens[:start_pos]
+                self._cached_media = _media_in_prefix(media_spans, start_pos)
           else:
             n_toks = min(chunk_size, len(tokens) - start_pos)
             # without given caches the first call sizes them, so a single prompt token must use the prefill jit too
@@ -748,33 +857,33 @@ class LLMRunner:
             cs = next((c for c in self._buckets if c >= n_toks), max_cs) if prefill else 1
             if start_pos + n_toks > ple_written_to:
               for write in self.ple_writes: write(tokens, start_pos, n_toks, max_cs)
-            out_off_dev = out is not None and out.device != default_dev
-            if out is None or out.dtype != dtypes.int32 or start_pos < prompt_len or out_off_dev:
-              if out is not None and (out.dtype != dtypes.int32 or out_off_dev) and cs == 1 and n_toks == 1 and Device.DEFAULT != "NULL":
-                if self._tok1_buf is None:
-                  if Device.DEFAULT == "AMD":
-                    b = Buffer(Device.DEFAULT, 4, options=BufferSpec(host=True, uncached=True, cpu_access=True)).allocate()
-                    b._host_mv().cast("i")[0] = tokens[start_pos]
-                    self._tok1_buf = Tensor(UOp.from_buffer(b, dtypes.int32).reshape(1, 1))
-                  else:
-                    self._tok1_buf = Tensor([[tokens[start_pos]]], dtype="int32").realize()
-                elif (hmv := self._tok1_buf.uop.buffer._host_mv()) is not None:
-                  hmv.cast("i")[0] = tokens[start_pos]
-                else: self._tok1_buf.uop.buffer.copy_from(Buffer("NPY", 4, opaque=memoryview(array.array("i", [tokens[start_pos]])).cast("B")))
-                inp = self._tok1_buf
-              else:
-                inp = Tensor([tokens[start_pos:start_pos+n_toks] + [0] * (cs - n_toks)], dtype="int32")
-                if cs > 1: inp = inp[:, :v_toks[cs].bind(n_toks)]
-            else: inp = out
-            self._ring_hwm = max(self._ring_hwm, start_pos + n_toks)
-            if self.recurrent: self._cached_tokens = []
-            out = self(inp, (v_start_pos.bind(start_pos),), temp_pf if cs > 1 else temp).realize()
+            overlaps = _chunk_image_overlaps(start_pos, n_toks, images) if images else []
+            if overlaps:
+              x0 = self._build_chunk_x0(tokens, start_pos, n_toks, cs, overlaps)
+              self._ring_hwm = max(self._ring_hwm, start_pos + n_toks)
+              if self.recurrent: self._cached_tokens, self._cached_media = [], ()
+              tok_b = v_toks[cs].bind(n_toks) if cs > 1 else 1
+              out = self._get_embd_step_jit(cs)(x0, temp_pf if cs > 1 else temp, v_start_pos.bind(start_pos), tok_b).realize()
+            else:
+              out_off_dev = out is not None and out.device != default_dev
+              if out is None or out.dtype != dtypes.int32 or start_pos < prompt_len or out_off_dev:
+                if out is not None and (out.dtype != dtypes.int32 or out_off_dev) and cs == 1 and n_toks == 1 and Device.DEFAULT != "NULL":
+                  inp = self._tok1_tensor(tokens[start_pos])
+                else:
+                  inp = Tensor([tokens[start_pos:start_pos+n_toks] + [0] * (cs - n_toks)], dtype="int32")
+                  if cs > 1: inp = inp[:, :v_toks[cs].bind(n_toks)]
+              else: inp = out
+              self._ring_hwm = max(self._ring_hwm, start_pos + n_toks)
+              if self.recurrent: self._cached_tokens, self._cached_media = [], ()
+              out = self(inp, (v_start_pos.bind(start_pos),), temp_pf if cs > 1 else temp).realize()
             start_pos += n_toks
             mtp_prev_acc, mtp_prev_toks = 0, []
-            if self.recurrent: self._cached_tokens = tokens[:start_pos]
+            if self.recurrent:
+              self._cached_tokens = tokens[:start_pos]
+              self._cached_media = _media_in_prefix(media_spans, start_pos)
           if start_pos < len(tokens): continue
           if checkpoint and self.recurrent and not saved_prefill_cp:
-            self._save_checkpoint(tokens[:prompt_len])
+            self._save_checkpoint(tokens[:prompt_len], media_spans)
             saved_prefill_cp = True
           if out.dtype == dtypes.int32 and out.numel() == 1:
             step = [int(out.item())]
@@ -784,6 +893,7 @@ class LLMRunner:
         for tok in step:
           tokens.append(tok)
           self._cached_tokens = tokens[:-1]
+          self._cached_media = media_spans
           yield tok
     finally:
       if pipe_in_flight and Device.DEFAULT == "AMD": Device[self._pipe_out_dev or Device.DEFAULT].synchronize()
@@ -801,7 +911,7 @@ class LLMRunner:
         elif self.mtp_stats["steps"] > 0:
           mtp.sync_pending_jits[0]()
       if checkpoint and self.recurrent and self._cached_tokens and sys.meta_path is not None:
-        self._save_checkpoint(self._cached_tokens)
+        self._save_checkpoint(self._cached_tokens, media_spans)
 
 
 @dataclass
@@ -840,10 +950,12 @@ class RunnerAdapter:
     sr = self.runner.slot_runners[slot]
     if sr.recurrent:
       if snap is not None: _restore_states(sr._get_recurrent_states(), snap)
-      sr._checkpoints = [cp for cp in sr._checkpoints if len(cp[0]) <= best_n and req.history[:len(cp[0])] == cp[0]]
+      sr._checkpoints = [cp for cp in sr._checkpoints if len(cp[0]) <= best_n and req.history[:len(cp[0])] == cp[0] and cp[1] == ()]
       sr._cached_tokens = list(req.history[:best_n])
+      sr._cached_media = ()
     else:
       sr._cached_tokens = sr._cached_tokens[:best_n]
+      sr._cached_media = ()
     if best_n == 0: sr._ring_hwm = 0
     req.n = best_n
     req.state = _SlotLease(slot=slot, cached_tokens=best_n, base_checkpoints=len(sr._checkpoints))
@@ -905,9 +1017,11 @@ class RunnerAdapter:
     if keep and req.n > 0:
       committed = list(req.history[:req.n])
       sr._cached_tokens = committed
+      sr._cached_media = ()
       if sr.recurrent: sr._save_checkpoint(committed)
     elif not keep:
       sr._cached_tokens = []
+      sr._cached_media = ()
       sr._checkpoints = sr._checkpoints[:lease.base_checkpoints]
       if not sr._checkpoints: sr._ring_hwm = 0
     self.active.pop(slot, None)

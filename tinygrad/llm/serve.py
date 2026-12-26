@@ -4,6 +4,7 @@ from tinygrad.helpers import DEBUG, colored, stderr_log
 from tinygrad.viz.serve import TCPServerWithReuse, Handler as VizHandler
 from tinygrad.llm.tokenizer import SimpleTokenizer
 from dataclasses import dataclass
+from tinygrad.llm.mmproj import Qwen3VLVisionEncoder, decode_image_with_hash, preprocess_image
 from tinygrad.llm.model import Transformer
 from tinygrad.llm.runner import LLMRunner, RunnerAdapter
 from tinygrad.llm.scheduler import Request as SchedulerRequest, Scheduler
@@ -55,8 +56,9 @@ def parse_tool_call(s:str) -> tuple[str, typing.Any]|None:
       return fm.group(1), args
   return None
 
-def normalize_messages(messages:list[dict]) -> None:
+def normalize_messages(messages:list[dict], *, allow_media:bool=False) -> list[str]:
   # chat templates expect tool_call arguments as dicts (OpenAI clients send JSON strings)
+  image_urls: list[str] = []
   for m in messages:
     for tc in m.get("tool_calls") or []:
       if "function" in tc and isinstance(args := tc["function"].get("arguments"), str):
@@ -64,7 +66,20 @@ def normalize_messages(messages:list[dict]) -> None:
         except json.JSONDecodeError: pass
     # string-only templates need text parts joined and explicit null content emptied
     if m.get("content", "") is None: m["content"] = ""
-    elif isinstance(c := m.get("content"), list) and all(p.get("type") == "text" for p in c): m["content"] = "".join(p["text"] for p in c)
+    elif isinstance(c := m.get("content"), list):
+      if all(isinstance(p, dict) and p.get("type") == "text" for p in c):
+        m["content"] = "".join(p["text"] for p in c)
+      else:
+        for p in c:
+          if isinstance(p, dict) and p.get("type") in ("image_url", "image"):
+            if not allow_media:
+              raise ValueError("image inputs are not enabled; start the server with --mmproj")
+            img_ref = p.get("image_url") if p.get("type") == "image_url" else (p.get("url") or p.get("image") or p.get("image_url"))
+            url = img_ref.get("url") if isinstance(img_ref, dict) else img_ref
+            if not isinstance(url, str) or not url.strip():
+              raise ValueError("image content item missing 'url'")
+            image_urls.append(url)
+  return image_urls
 
 def disconnected(conn:socket.socket) -> bool:
   # non-blocking peek, b'' means the client closed (or half-closed). assumes no socket timeout is set.
@@ -130,9 +145,11 @@ class StreamRouter:
 
 class Request(SchedulerRequest):
   def __init__(self, ids:list[int], disconnected:typing.Callable[[], bool], max_tokens:int|None=None, temperature:float=0.0,
-               top_k:int=0, top_p:float=1.0, min_p:float=0.0, stop:list[str]|None=None, log_prefix:str=""):
+               top_k:int=0, top_p:float=1.0, min_p:float=0.0, stop:list[str]|None=None, log_prefix:str="",
+               image_specs:list[tuple[int, typing.Any, int, int, str]]|None=None):
     super().__init__(ids, disconnected=disconnected, max_tokens=max_tokens, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p)
     self.stop, self.log_prefix = stop or [], log_prefix
+    self.image_specs = image_specs
     self.cached_tokens = 0
 
 class Handler(VizHandler):
@@ -269,11 +286,40 @@ class Handler(VizHandler):
     elif isinstance(stop_raw, str): stop = [stop_raw] if stop_raw else []
     elif isinstance(stop_raw, list) and all(isinstance(s, str) for s in stop_raw): stop = [s for s in stop_raw if s]
     else: return self._send_error(400, "'stop' must be a string or list of strings", param="stop")
-    # render and tokenize
+    # render and tokenize (decode/preprocess any images on HTTP thread; GPU encode runs strictly on main inference thread)
+    image_specs: list[tuple[int, typing.Any, int, int, str]]|None = None
     try:
-      normalize_messages(messages)
+      mmproj = self.server.mmproj
+      image_urls = normalize_messages(messages, allow_media=(mmproj is not None))
+      pre_images: list[tuple[typing.Any, int, int, str]] = []
+      if image_urls:
+        assert mmproj is not None
+        for url in image_urls:
+          img, sha = decode_image_with_hash(url, allow_file=False)
+          patches, gh, gw = preprocess_image(img, mmproj.cfg, mmproj.min_tokens, mmproj.max_tokens)
+          pre_images.append((patches, gh, gw, sha))
       rendered = self.server.template.render(messages=messages, tools=body.get("tools"), add_generation_prompt=True, **tmpl_kwargs)
-      ids: list[int] = self.server.tok.encode(rendered)
+      raw_ids: list[int] = self.server.tok.encode(rendered)
+      if pre_images:
+        assert mmproj is not None
+        pad_id = self.server.image_pad_id
+        n_placeholders = sum(1 for t in raw_ids if t == pad_id)
+        if n_placeholders != len(pre_images):
+          raise ValueError(f"template produced {n_placeholders} <|image_pad|> placeholders for {len(pre_images)} images")
+        m_merge = mmproj.cfg.spatial_merge_size
+        ids = []
+        image_specs = []
+        img_i = 0
+        for t in raw_ids:
+          if t == pad_id:
+            patches, gh, gw, sha = pre_images[img_i]; img_i += 1
+            ny, nx = gh // m_merge, gw // m_merge
+            image_specs.append((len(ids), patches, gh, gw, sha))
+            ids.extend([pad_id] * (ny * nx))
+          else:
+            ids.append(t)
+      else:
+        ids = raw_ids
     except Exception as e:
       return self._send_error(400, f"Failed to render/tokenize prompt: {e}", param="messages")
     log_prefix += f"prep:{(time.perf_counter()-request_st)*1e3:5.0f} ms  {colored('--', 'BLACK')}  "
@@ -284,7 +330,7 @@ class Handler(VizHandler):
 
     # reply
     req = Request(ids, functools.partial(disconnected, self.connection), max_tokens=max_tokens, temperature=temperature,
-                  top_k=top_k, top_p=top_p, min_p=min_p, stop=stop, log_prefix=log_prefix)
+                  top_k=top_k, top_p=top_p, min_p=min_p, stop=stop, log_prefix=log_prefix, image_specs=image_specs)
     stream_options = body.get("stream_options") or {}
     include_usage = not body.get("stream") or stream_options.get("include_usage", False)
     continuous_usage = include_usage and stream_options.get("continuous_usage_stats", False)
@@ -327,7 +373,8 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
   def __init__(self, server_address:tuple, model:Transformer|LLMRunner, model_name:str, tok:SimpleTokenizer, template:typing.Any,
                default_temp:float=0.0, default_top_p:float=1.0, default_top_k:int=0, default_min_p:float=0.0,
                api_key:str|None=None, chat_template_kwargs:dict[str, typing.Any]|None=None,
-               n_slots:int|None=None, prefill_chunk:int=2048):
+               n_slots:int|None=None, prefill_chunk:int=2048,
+               mmproj:Qwen3VLVisionEncoder|None=None, image_pad_id:int|None=None):
     self.model, self.model_name, self.tok, self.template = model, model_name, tok, template
     self.default_temp, self.default_top_p, self.default_top_k, self.default_min_p = default_temp, default_top_p, default_top_k, default_min_p
     self.api_key = api_key
@@ -336,6 +383,9 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     model_slots = ms if isinstance(ms, int) else 1
     self.n_slots = model_slots if n_slots is None else int(n_slots)
     self.prefill_chunk = prefill_chunk
+    self.mmproj = mmproj
+    self.image_pad_id = (image_pad_id if image_pad_id is not None else
+                         (getattr(tok, "_special_tokens", None) or getattr(tok, "special_tokens", None) or {}).get("<|image_pad|>", 248056))
     self.waiting: queue.Queue[Request|None] = queue.Queue()
     super().__init__(server_address, Handler)
 
@@ -359,6 +409,8 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     adapter = self.model if (hasattr(self.model, "attach") and hasattr(self.model, "decode")) else RunnerAdapter(self.model)
     sched = Scheduler(adapter, prefill_chunk=self.prefill_chunk, is_end=self.tok.is_end)
     tracked: dict[Request, _ParallelReqMeta] = {}
+    media_queue: list[Request] = []
+    deferred_text: list[Request] = []
     shutting_down = False
 
     def _enqueue(req:Request) -> None:
@@ -366,10 +418,26 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
         stderr_log(req.log_prefix + f"{colored('cancelled while queued', 'red')}\n")
         req.out.put(None)
         return
+      if req.image_specs:
+        media_queue.append(req)
+        return
+      if media_queue:
+        deferred_text.append(req)
+        return
       meta = _ParallelReqMeta(st=time.perf_counter(), stop_dec=self.tok.stream_decoder() if req.stop else None,
                               max_stop=max((len(s) for s in req.stop), default=0))
       tracked[req] = meta
       sched.submit(req)
+
+    def _run_media(req:Request) -> None:
+      try:
+        if req.disconnected(): stderr_log(req.log_prefix + f"{colored('cancelled while queued', 'red')}\n")
+        else:
+          for next_id in self.generate(req): req.out.put(next_id)
+      except Exception as e:
+        traceback.print_exc()
+        req.error = e
+      req.out.put(None)
 
     def _check_tracked() -> None:
       now = time.perf_counter()
@@ -409,7 +477,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       sched.decoding = [r for r in sched.decoding if not r.done]
 
     while not shutting_down:
-      if sched.idle:
+      if sched.idle and not media_queue and not deferred_text:
         item = self.waiting.get()
         if item is None: break
         _enqueue(item)
@@ -421,6 +489,26 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
           break
         _enqueue(item)
       if shutting_down: break
+      if media_queue and sched.idle:
+        while media_queue and not shutting_down:
+          _run_media(media_queue.pop(0))
+          while True:
+            try: item = self.waiting.get_nowait()
+            except queue.Empty: break
+            if item is None:
+              shutting_down = True
+              break
+            _enqueue(item)
+        gen_runner = self.model.runner if isinstance(self.model, RunnerAdapter) else self.model
+        slot0 = gen_runner.slot_runners[0] if isinstance(gen_runner, LLMRunner) else gen_runner
+        if getattr(slot0, "_mrope_dirty", False) and getattr(slot0, "_set_mrope_fn", None) is not None:
+          slot0._set_mrope_fn(None, 0)
+          slot0._mrope_dirty = False
+        if shutting_down: break
+        if deferred_text:
+          for treq in deferred_text: _enqueue(treq)
+          deferred_text.clear()
+        continue
       for req, meta in tracked.items():
         if meta.attach_t is None and req.state is not None: meta.attach_t = time.perf_counter()
       changed = sched.step()
@@ -429,6 +517,8 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     for req in list(tracked):
       sched._finish(req, keep=False)
       tracked.pop(req, None)
+    for req in [*media_queue, *deferred_text]:
+      req.out.put(None)
 
   def shutdown(self):
     # a request queued after the sentinel is never picked up, so its handler thread waits forever. fine since handlers are daemon threads
@@ -437,15 +527,29 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
 
   def generate(self, req:Request):
     n, finished = 0, False
-    req.cached_tokens = cache_start_pos = self.model.get_start_pos(req.ids)
+    gen_model = self.model.runner if isinstance(self.model, RunnerAdapter) else self.model
+    images = None
+    if req.image_specs:
+      assert self.mmproj is not None
+      images = []
+      for off, patches, gh, gw, sha in req.image_specs:
+        emb, ny, nx = self.mmproj.encode_preprocessed(patches, gh, gw, sha=sha)
+        images.append((off, emb, ny, nx, sha))
+      media_spans = tuple((off, ny, nx, sha) for off, _, ny, nx, sha in images)
+      req.cached_tokens = cache_start_pos = (gen_model.get_start_pos(req.ids, media_spans=media_spans)
+                                             if isinstance(gen_model, LLMRunner) else gen_model.get_start_pos(req.ids))
+    else:
+      req.cached_tokens = cache_start_pos = gen_model.get_start_pos(req.ids)
     stderr_log(req.log_prefix + f"in:{colored(f'{cache_start_pos:5d}', 'green')} +{len(req.ids)-cache_start_pos:5d}  {colored('--', 'BLACK')}  ")
     prompt_tokens = len(req.ids)
     stop_dec = self.tok.stream_decoder() if req.stop else None
     stop_tail, max_stop = "", max((len(s) for s in req.stop), default=0)
     st = pt = time.perf_counter()
+    gen_kwargs: dict[str, typing.Any] = {"temperature": req.temperature, "top_k": req.top_k, "top_p": req.top_p,
+                                         "min_p": req.min_p, "cancelled": req.disconnected}
+    if images is not None: gen_kwargs["images"] = images
     try:
-      for next_id in self.model.generate(req.ids, temperature=req.temperature, top_k=req.top_k, top_p=req.top_p, min_p=req.min_p,
-                                         cancelled=req.disconnected):
+      for next_id in gen_model.generate(req.ids, **gen_kwargs):
         if n == 0: stderr_log(f"prefill:{(prompt_tokens-cache_start_pos)/((pt:=time.perf_counter())-st):4.0f} tok/s  {colored('--', 'BLACK')}  ")
         if self.tok.is_end(next_id): break
         if req.disconnected(): return
