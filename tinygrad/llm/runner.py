@@ -200,7 +200,16 @@ class LLMRunner:
           for write in self.ple_writes: write(tokens, start_pos, n_toks, max_cs)
           if out is None or out.dtype != dtypes.int32 or start_pos < prompt_len:
             if out is not None and out.dtype != dtypes.int32 and cs == 1 and n_toks == 1 and Device.DEFAULT != "NULL":
-              if self._tok1_buf is None: self._tok1_buf = Tensor([[tokens[start_pos]]], dtype="int32").realize()
+              if self._tok1_buf is None:
+                if Device.DEFAULT == "AMD":
+                  from tinygrad.device import BufferSpec
+                  b = Buffer(Device.DEFAULT, 4, options=BufferSpec(host=True, uncached=True, cpu_access=True)).allocate()
+                  b._host_mv().cast("i")[0] = tokens[start_pos]
+                  self._tok1_buf = Tensor(UOp.from_buffer(b, dtypes.int32).reshape(1, 1))
+                else:
+                  self._tok1_buf = Tensor([[tokens[start_pos]]], dtype="int32").realize()
+              elif (hmv := self._tok1_buf.uop.buffer._host_mv()) is not None:
+                hmv.cast("i")[0] = tokens[start_pos]
               else: self._tok1_buf.uop.buffer.copy_from(Buffer("NPY", 4, opaque=memoryview(array.array("i", [tokens[start_pos]])).cast("B")))
               inp = self._tok1_buf
             else:

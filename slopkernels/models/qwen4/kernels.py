@@ -1025,3 +1025,50 @@ def qsa_flash_wmma(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:int, kpool:int, K_p
   val = (w0 * o_r[g_out * D_h + d_out].load().float() + w1 * o_r[(16 + g_out) * D_h + d_out].load().float()) * inv_l
   return out[0, h_base + g_out.minimum(G - 1), tok, d_out.valid(g_out < G)].store(is_v.where(val, f0).cast(out.dtype)).end(
     d_o, g_o, lane, wave_tot, h_kv, tok_raw).sink(arg=KernelInfo(name="qwen4_qsa_flash_wmma", opts_to_apply=()))
+
+@functools.cache
+def gfx900_hc_up_mix_q8(C:int, D:int, R:int, di_w:int, raw_bytes:int, *, di_dt:DType, xn_dt:DType) -> UOp:
+  # Vega 10 Wave64 contiguous-d v_pk_fma_f16 hc_up_mix_q8 (4 d-cols/wave64, 16 lanes/d, loop c=0..3, 512B LDS)
+  from slopkernels.models.kernels import _g9_nat
+  assert C == 4 and R == 256 and D % 8 == 0 and di_dt == dtypes.float32 and xn_dt == dtypes.float32
+  out, raw = _p(0, (1, 1, D), dtypes.float32), _p(1, (raw_bytes,), dtypes.uint8)
+  di, xn = _p(2, (1, 1, di_w), di_dt), _p(3, (1, 1, C * D), xn_dt)
+  n_waves = 2
+  bid, tid = UOp.range(D // (n_waves * 4), 0, AxisType.GLOBAL), UOp.range(n_waves * 64, 1, AxisType.LOCAL)
+  src = f"""({{ typedef decltype(__builtin_amdgcn_cvt_pkrtz(0.0f, 0.0f)) _h2;
+    typedef unsigned int _u4 __attribute__((ext_vector_type(4), aligned(2)));
+    const unsigned short* _raw = (const unsigned short*)(@0@); const float* _di = (const float*)(@1@);
+    const float* _xn = (const float*)(@2@); float* _out = (float*)(@3@);
+    int _bid = (int)(@4@), _tid = (int)(@5@);
+    __attribute__((shared)) unsigned int _ds[128];
+    for (int _k = _tid * 2; _k < 256; _k += {n_waves * 64 * 2}) {{
+      float _v0 = _di[_k] * 0.25f, _v1 = _di[_k + 1] * 0.25f;
+      float _s0 = _v0 / (1.0f + __builtin_amdgcn_exp2f(-_v0 * 1.4426950408889634f));
+      float _s1 = _v1 / (1.0f + __builtin_amdgcn_exp2f(-_v1 * 1.4426950408889634f));
+      _ds[_k >> 1] = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_s0, _s1)); }}
+    __builtin_amdgcn_s_barrier();
+    int _w = _tid >> 6, _l = _tid & 63; int _dq = _l >> 4, _sub = _l & 15; int _g = _sub >> 1, _h = _sub & 1;
+    int _d = _bid * {n_waves * 4} + _w * 4 + _dq;
+    _h2 _sc = __builtin_bit_cast(_h2, 0x20002000u), _bi = __builtin_bit_cast(_h2, 0xc880c880u);
+    float _hv = 0.0f; int _xo = _sub * 8;
+    _h2 _xh[8]; _Pragma("unroll") for (int _j = 0; _j < 8; ++_j) _xh[_j] = __builtin_bit_cast(_h2, _ds[_xo + _j]);
+    _Pragma("unroll") for (int _c = 0; _c < {C}; ++_c) {{
+      const unsigned short* _rp = _raw + ((long long)(_c * {D} + _d) * 8 + _g) * 17;
+      float _df = (float)__builtin_bit_cast(_Float16, _rp[0]) * 128.0f;
+      _u4 _wv = *(const _u4*)(_rp + 1 + _h * 8);
+      _h2 _ha = __builtin_bit_cast(_h2, 0u);
+      unsigned int _ws[4] = {{ _wv.x ^ 0x80808080u, _wv.y ^ 0x80808080u, _wv.z ^ 0x80808080u, _wv.w ^ 0x80808080u }};
+      _Pragma("unroll") for (int _j = 0; _j < 4; ++_j) {{
+        unsigned int _wm = _ws[_j];
+        _ha = __builtin_elementwise_fma(_xh[_j * 2], __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _wm, 0x05010500u)), _sc, _bi), _ha);
+        _ha = __builtin_elementwise_fma(_xh[_j * 2 + 1], __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _wm, 0x05030502u)), _sc, _bi), _ha); }}
+      float _up = ((float)_ha[0] + (float)_ha[1]) * _df;
+      _up += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _up), 0x201f));
+      _up += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _up), 0x101f));
+      _up += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _up), 0x081f));
+      _up += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _up), 0x041f));
+      if (_sub == 0) _hv += _xn[_c * {D} + _d] / (1.0f + __builtin_amdgcn_exp2f(-_up * 1.4426950408889634f)); }}
+    if (_sub == 0) _out[_d] = _hv * 0.25f; 0; }})"""
+  tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+  return tok_r[0].store(_g9_nat(src, raw[0], di[0, 0, 0], xn[0, 0, 0], out[0, 0, 0], bid, tid)).end(tid, bid).sink(
+    arg=KernelInfo(name="gfx900_hc_up_mix_q8", opts_to_apply=()))

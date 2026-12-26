@@ -53,7 +53,19 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     if (k not in packed and w.ndim <= 2 and w.uop.axis is None and w.uop.op is Ops.CAST
         and w.uop.src[0].dtype in (dtypes.bfloat16, dtypes.float32) and w.uop.src[0].contiguous_view() is not None):
       weights[k] = Tensor(w.uop.src[0]).contiguous()
-  _lin = make_lin(weights, packed)
+  _lin_base = make_lin(weights, packed)
+  def _lin(key:str, x:Tensor, valid_tokens:int|UOp|None=None) -> Tensor:
+    if tgt == (9, 0, 0) and int(x.max_shape[1]) == 1 and x.ndim == 3 and int(x.max_shape[0]) == 1 and getenv("GFX900_FAST_DEC", 1):
+      if (p := packed.get(key)) is not None and p[0] == 8 and p[4] is None and p[2] in (2048, 4096, 8192) and p[3] >= 256:
+        rb = int(prod(int(d0) for d0 in p[1].uop.max_shard_shape))
+        xf = x if x.dtype == dtypes.float32 else x.float()
+        return ops.run_uop(K.gfx900_q8_lds_gemv(p[3], p[2], rb), (_alloc((1, 1, p[3]), d=p[1].device),), p[1], xf)[0]
+      if key not in packed and (w := weights.get(key)) is not None and w.ndim == 2 and w.uop.axis is None and w.dtype in (dtypes.float32, dtypes.bfloat16):
+        out_f, in_f = int(w.shape[0]), int(w.shape[1])
+        if in_f % 512 == 0 and out_f % 2 == 0:
+          xf = x if x.dtype == dtypes.float32 else x.float()
+          return ops.run_uop(K.gfx900_dense_gemv(out_f, in_f, w.dtype), (_alloc((1, 1, out_f), w.dtype, d=w.device),), w, xf)[0]
+    return _lin_base(key, x, valid_tokens)
   luts_by_dev = {(qt, d): Tensor(ops._iq_lut(qt, d)) for qt in sorted({p[0] for p in packed.values()}) for d in unique_devs}
   q8_up = {k: p for k, p in packed.items()
            if k.endswith(("hc_attn_up.weight", "hc_ffn_up.weight", "output_hc_up.weight")) and p[0] == 8 and p[4] is None}
@@ -111,7 +123,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     rb0, rb1 = int(prod(int(d0) for d0 in p0[1].uop.max_shard_shape)), int(prod(int(d1) for d1 in p1[1].uop.max_shard_shape))
     ax = 2 if (sharded and p0[4] == 0) else None
     outs = (_alloc((1, 1, out_loc), ax=ax, d=d),) if do_swiglu else (_alloc((1, 1, out_loc), ax=ax, d=d), _alloc((1, 1, out_loc), ax=ax, d=d))
-    if tgt == (9, 0, 0) and p0[0] in (8, 14) and p1[0] in (8, 14) and getenv("GFX900_DUAL_GEMV", 1):
+    if tgt == (9, 0, 0) and p0[0] == p1[0] and p0[0] in (8, 14) and D == 2048 and getenv("GFX900_DUAL_GEMV", 1):
       kd = K.gfx900_dual_quant_gemv(out_loc, D, p0[0], rb0, p1[0], rb1, do_swiglu=do_swiglu)
       return ops.run_uop(kd, outs, p0[1], p1[1], h)
     kd = K.dual_quant_gemv(out_loc, D, p0[0], rb0, p1[0], rb1, do_swiglu=do_swiglu, stream_w=True)
@@ -129,7 +141,10 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       down_in = inj_out = _lin(di_k, xn, T)
       if T_pad == 1 and (pu := q8_up.get(up_k)) is not None and R_hc % 32 == 0:
         rb = int(prod(int(d0) for d0 in pu[1].uop.max_shard_shape))
-        k_up = QK.hc_up_mix_q8(C_hc, D, R_hc, int(down_in.shape[-1]), rb, di_dt=down_in.dtype, xn_dt=xn.dtype)
+        if tgt == (9, 0, 0) and C_hc == 4 and R_hc == 256 and down_in.dtype == dtypes.float32 and xn.dtype == dtypes.float32 and getenv("GFX900_FAST_DEC", 1):
+          k_up = QK.gfx900_hc_up_mix_q8(C_hc, D, R_hc, int(down_in.shape[-1]), rb, di_dt=down_in.dtype, xn_dt=xn.dtype)
+        else:
+          k_up = QK.hc_up_mix_q8(C_hc, D, R_hc, int(down_in.shape[-1]), rb, di_dt=down_in.dtype, xn_dt=xn.dtype)
         return ops.run_uop(k_up, (_alloc((1, 1, D), d=d),), pu[1], down_in, xn)[0], inj_out
     (ds,) = ops.run_uop(QK.hc_down_silu(R_hc, C_hc, T_pad, int(down_in.shape[-1]), di_dt=down_in.dtype, out_dt=h_dt),
                         (_alloc((1, T_pad, R_hc), h_dt, d=d),), down_in, T)
@@ -254,7 +269,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       mp_g, mp_u = moe_packed.get(p+"ffn_gate_exps.weight"), moe_packed.get(p+"ffn_up_exps.weight")
       wg_t, wu_t = weights[p+"ffn_gate_exps.weight"], weights[p+"ffn_up_exps.weight"]
       if (T_pad == 1 and tgt == (9, 0, 0) and getenv("GFX900_MOE_SWIGLU", 1)
-          and mp_g is not None and mp_u is not None and mp_g[0] == mp_u[0] and mp_g[0] in (8, 14)
+          and mp_g is not None and mp_u is not None and mp_g[0] == mp_u[0] and mp_g[0] == 14 and D == 2048
           and wg_t.uop.axis is None and wu_t.uop.axis is None and D <= 2048):
         h_exp_loc = int(wg_t.shape[1])
         rb_m = int(prod(int(d0) for d0 in mp_g[1].uop.max_shard_shape))
@@ -269,9 +284,18 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         ge_f, ue_f = (t.reshape(ndev if ep_sh else 1, k_t, -1) for t in (ge, ue))
         (x_mid_f,) = ops.run_uop(k_sw_e, (_alloc((1, k_t, h_exp_loc), ax=ax_sw, d=d_i),), ge_f, ue_f, T)
         x_mid = x_mid_f.reshape((ndev, 1, T_pad, c.num_experts_per_tok, -1) if ep_sh else (1, T_pad, c.num_experts_per_tok, -1))
-      x_down = _moe(p+"ffn_down_exps.weight", sel, x_mid)
-      ep_red = x_down.ndim == 5
-      if ep_red: x_down = (x_down * probs.unsqueeze(-1)).sum(-2, keepdim=True).sum(0)
+      mp_d = moe_packed.get(p+"ffn_down_exps.weight")
+      wd_t = weights[p+"ffn_down_exps.weight"]
+      if (T_pad == 1 and tgt == (9, 0, 0) and getenv("GFX900_FAST_DEC", 1) and mp_d is not None and mp_d[0] == 14
+          and wd_t.uop.axis is None and int(wd_t.shape[2]) == 512 and int(wd_t.shape[1]) % 8 == 0):
+        rb_d = int(prod(int(d0) for d0 in mp_d[1].uop.max_shard_shape))
+        k_mdf = K.gfx900_moe_down_fused(num_experts, c.num_experts_per_tok, int(wd_t.shape[1]), int(wd_t.shape[2]), rb_d)
+        (x_down,) = ops.run_uop(k_mdf, (_alloc((1, 1, 1, int(wd_t.shape[1])), d=d_i),), mp_d[1], sel, probs, x_mid)
+        ep_red = True
+      else:
+        x_down = _moe(p+"ffn_down_exps.weight", sel, x_mid)
+        ep_red = x_down.ndim == 5
+        if ep_red: x_down = (x_down * probs.unsqueeze(-1)).sum(-2, keepdim=True).sum(0)
       if T_pad == 1 and (sw_sh := _dual_dec(p+"ffn_gate_shexp.weight", p+"ffn_up_shexp.weight", h, shared_expert_dim, True)) is not None:
         (sh_in,) = sw_sh
       else:

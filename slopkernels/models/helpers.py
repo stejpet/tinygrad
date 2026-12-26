@@ -1,6 +1,7 @@
 from __future__ import annotations
 from typing import Callable
 from tinygrad import Tensor, UOp, dtypes
+from tinygrad.device import BufferSpec
 from tinygrad.helpers import ContextVar, round_up
 
 TOPK_SAMPLE = ContextVar("TOPK_SAMPLE", 0)
@@ -42,17 +43,18 @@ def make_lin(weights:dict[str, Tensor], packed:dict[str, tuple[int, Tensor, int,
   return _lin
 
 def sample(lg:Tensor, temperature:Tensor, vocab_size:int, scale:float=1.0, softcap:float=0.0) -> Tensor:
+  out_spec = BufferSpec(host=True, uncached=True, cpu_access=True) if isinstance(lg.device, str) and lg.device.startswith("AMD") else None
   if TOPK_SAMPLE.value:
     if (isinstance(lg.device, str) and (t := ops.amd_target(lg.device)) is not None and t[0] in (9, 11, 12)
         and lg.dtype == dtypes.float32 and lg.ndim == 2 and int(lg.shape[0]) == 1 and vocab_size >= 4096):
       k = K.logits_top_cands(int(lg.shape[1]), vocab_size, scale=scale, softcap=softcap, chunks=128, per_chunk=4)
-      return ops.run_uop(k, (UOp.alloc((2, 512), dtypes.uint32, device=lg.device),), lg)[0]
+      return ops.run_uop(k, (UOp.alloc((2, 512), dtypes.uint32, device=lg.device, spec=out_spec),), lg)[0]
     return finalize_logits(lg, vocab_size, scale, softcap)[:, :vocab_size].contiguous()
   if (isinstance(lg.device, str) and (t := ops.amd_target(lg.device)) is not None and t[0] in (9, 11, 12)
       and lg.dtype == dtypes.float32 and lg.ndim == 2 and int(lg.shape[0]) == 1):
     seed, cnt = Tensor._next_counter(lg.device, 1)
     k = K.logits_head(int(lg.shape[1]), vocab_size, scale=scale, softcap=softcap, chunks=128 if vocab_size >= 4096 else 32)
-    return ops.run_uop(k, (UOp.alloc((1, 1), dtypes.int32, device=lg.device),),
+    return ops.run_uop(k, (UOp.alloc((1, 1), dtypes.int32, device=lg.device, spec=out_spec),),
                        lg.contiguous(), temperature.to(lg.device).float().reshape(1), seed, cnt)[0]
   logits = finalize_logits(lg, vocab_size, scale, softcap) / temperature.float().maximum(1e-12)
   gumbel = logits - Tensor.rand_like(logits).maximum(1e-12).log().neg().log()
