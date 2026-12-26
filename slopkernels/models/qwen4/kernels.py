@@ -1216,7 +1216,8 @@ def gfx900_qsa_flash_prefill(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:int, kpoo
         int _use_sp = _n_comp > {K_pools};
         int _n_tot = _use_sp ? ({sp_cap} + (_qpos + 1 - _n_comp * {kpool})) : (_qpos + 1);
         _u2 _qv = *(const _u2*)(_q + ((long long)_h * {T_pad} + _tok) * {kv_u32} + _l * 2);
-        _h2 _q0 = __builtin_bit_cast(_h2, _qv.x), _q1 = __builtin_bit_cast(_h2, _qv.y);
+        unsigned int _qx = _qv.x, _qy = _qv.y;
+        _h2 _q0 = __builtin_bit_cast(_h2, _qx), _q1 = __builtin_bit_cast(_h2, _qy);
         float _m = -1e30f, _ls = 0.0f, _o0 = 0.0f, _o1 = 0.0f, _o2 = 0.0f, _o3 = 0.0f;
         const int* _sp_row = _sel + (long long)_tok * {K_pools};
         for (int _j = 0; _j < _n_tot; ++_j) {{
@@ -1230,21 +1231,22 @@ def gfx900_qsa_flash_prefill(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:int, kpoo
           if (_slot < 0 || _slot >= {N_kv}) continue;
           _u2 _kv2 = *(const _u2*)(_kbase + (long long)_slot * {kv_u32} + _l * 2);
           _u2 _vv2 = *(const _u2*)(_vbase + (long long)_slot * {kv_u32} + _l * 2);
-          _h2 _da = __builtin_elementwise_fma(_q0, __builtin_bit_cast(_h2, _kv2.x), __builtin_bit_cast(_h2, 0u));
-          _da = __builtin_elementwise_fma(_q1, __builtin_bit_cast(_h2, _kv2.y), _da);
+          unsigned int _kx = _kv2.x, _ky = _kv2.y, _vx = _vv2.x, _vy = _vv2.y;
+          _h2 _da = __builtin_elementwise_fma(_q0, __builtin_bit_cast(_h2, _kx), __builtin_bit_cast(_h2, 0u));
+          _da = __builtin_elementwise_fma(_q1, __builtin_bit_cast(_h2, _ky), _da);
           float _dot = (float)_da[0] + (float)_da[1];
           _dot += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _dot), 0x401f));
           _dot += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _dot), 0x201f));
           _dot += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _dot), 0x101f));
           _dot += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _dot), 0x081f));
           _dot += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _dot), 0x041f));
-          _dot += __builtin_bit_cast(float, __builtin_amdgcn_ds_bpermute(((_l ^ 32) << 2), __builtin_bit_cast(int, _dot)));
+          { int _hi; __asm__ volatile("ds_bpermute_b32 %0, %1, %2\n\ts_waitcnt lgkmcnt(0)" : "=v"(_hi) : "v"((_l ^ 32) << 2), "v"(__builtin_bit_cast(int, _dot))); _dot += __builtin_bit_cast(float, _hi); }
           float _sv = _dot * {scale_l2!r}f;
           float _mn = _sv > _m ? _sv : _m;
           float _al = (_m > -1e29f) ? __builtin_amdgcn_exp2f(_m - _mn) : 0.0f;
           float _pv = __builtin_amdgcn_exp2f(_sv - _mn);
           _ls = _ls * _al + _pv; _m = _mn;
-          _h2 _v0 = __builtin_bit_cast(_h2, _vv2.x), _v1 = __builtin_bit_cast(_h2, _vv2.y);
+          _h2 _v0 = __builtin_bit_cast(_h2, _vx), _v1 = __builtin_bit_cast(_h2, _vy);
           _o0 = _o0 * _al + _pv * (float)_v0[0]; _o1 = _o1 * _al + _pv * (float)_v0[1];
           _o2 = _o2 * _al + _pv * (float)_v1[0]; _o3 = _o3 * _al + _pv * (float)_v1[1]; }}
         float _inv = _ls > 0.0f ? (1.0f / _ls) : 0.0f;
