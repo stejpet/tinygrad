@@ -1,6 +1,6 @@
 from __future__ import annotations
 import functools
-from typing import Callable
+from typing import Callable, Sequence
 from tinygrad import Tensor, TinyJit, UOp, dtypes
 from tinygrad.dtype import DType
 from tinygrad.helpers import getenv, prod, round_up, unwrap
@@ -31,7 +31,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   layer_devs = [weights[f"blk.{i}.hc_attn_norm.weight"].device for i in range(c.n_blk)]
   out_dev = weights["output.weight"].device
   unique_devs = list(dict.fromkeys([dev, *layer_devs, out_dev]))
-  amd_pipe = not sharded and len(unique_devs) > 1 and all(isinstance(d, str) and d.startswith("AMD") for d in unique_devs)
+  amd_pipe = not sharded and len(unique_devs) > 1 and all(isinstance(d, str) and d.split(":")[0] in ("AMD", "NULL") for d in unique_devs)
   attn_i = next((i for i in range(c.n_blk) if not c.ssm_layers[i]), None)
   # may exceed c.n_kv_heads when from_gguf repeats K/V weights for shard > n_kv_heads
   n_kv = int(weights[f"blk.{attn_i}.attn_k.weight"].shape[0]) // c.head_dim if attn_i is not None else c.n_kv_heads
@@ -89,6 +89,10 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   # Copy tiny next-layer norm weights onto boundary layer devices once so hc_moe_res_norm stays single-device
   w_nx_map: dict[int, Tensor] = {}
   w_nx_extra: list[Tensor] = []
+  w_a0_dev = weights["blk.0.hc_attn_norm.weight"]
+  if w_a0_dev.device != dev:
+    w_a0_dev = _pipe_to(w_a0_dev, dev).contiguous()
+    w_nx_extra.append(w_a0_dev)
   for i in range(c.n_blk):
     w_nx = weights["output_hc_norm.weight" if i == c.n_blk - 1 else f"blk.{i + 1}.hc_attn_norm.weight"]
     if w_nx.device != layer_devs[i]:
@@ -175,7 +179,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     (h,) = ops.run_uop(QK.hc_up_mix(C_hc, D, T_pad, up_dt=up.dtype, xn_dt=xn.dtype, out_dt=dtypes.float32), (_alloc((1, T_pad, D), d=d),), up, xn, T)
     return h, inj_out
 
-  def _step(tokens:Tensor, temperature:Tensor, start_pos:int|UOp) -> Tensor:
+  def _embed(tokens:Tensor) -> tuple[Tensor, Tensor, int|UOp, int]:
     T, T_pad = tokens.shape[1], int(tokens.max_shape[1])
     symbolic = isinstance(T, UOp)
     h_dt = dtypes.half if T_pad >= 16 and T_pad % 16 == 0 else dtypes.float32
@@ -189,11 +193,13 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     else:
       x0 = embed(weights["token_embd.weight"], t_in).float().contiguous()
 
-    w_a0 = weights["blk.0.hc_attn_norm.weight"]
-    k_init = QK.hc_res_norm(C_hc, D, T_pad, mode=2, eps=c.norm_eps, x_dt=x0.dtype, w_dt=w_a0.dtype, xn_dt=h_dt)
-    x, xn = ops.run_uop(k_init, (_alloc((1, T_pad, C_hc, D), d=dev), _alloc((1, T_pad, C_hc * D), h_dt, d=dev)), x0, w_a0, T)
+    k_init = QK.hc_res_norm(C_hc, D, T_pad, mode=2, eps=c.norm_eps, x_dt=x0.dtype, w_dt=w_a0_dev.dtype, xn_dt=h_dt)
+    x, xn = ops.run_uop(k_init, (_alloc((1, T_pad, C_hc, D), d=dev), _alloc((1, T_pad, C_hc * D), h_dt, d=dev)), x0, w_a0_dev, T)
+    return x, xn, T, T_pad
 
-    for i in range(c.n_blk):
+  def _run_blocks(x:Tensor, xn:Tensor, block_ids:Sequence[int], start_pos:int|UOp, T:int|UOp, T_pad:int) -> tuple[Tensor, Tensor]:
+    h_dt = dtypes.half if T_pad >= 16 and T_pad % 16 == 0 else dtypes.float32
+    for i in block_ids:
       p, last, d_i = f"blk.{i}.", (i == c.n_blk - 1), layer_devs[i]
       if x.device != d_i:
         x, xn = _pipe_to(x, d_i), _pipe_to(xn, d_i)
@@ -422,14 +428,47 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       mr_in = (x, x_down, *(() if ep_red else (probs,)), shexp, h, w_sg, di_f, w_nx, T)
       if last: (xn,) = ops.run_uop(k_mr, (_alloc((1, 1, C_hc * D), xn_next_dt, d=d_i),), *mr_in)
       else: x, xn = ops.run_uop(k_mr, (_alloc((1, T_pad, C_hc, D), d=d_i), _alloc((1, T_pad, C_hc * D), xn_next_dt, d=d_i)), *mr_in)
+    return x, xn
 
+  def _head(xn:Tensor, temperature:Tensor, T_pad:int, tokens_dev:str|tuple[str, ...]|None=None) -> Tensor:
     if xn.device != out_dev: xn = _pipe_to(xn, out_dev)
     h_out, _ = _hc_mix(xn, "output_hc_down.weight", "output_hc_up.weight", 1, 1, dtypes.float32)
     lg = _lin("output.weight", h_out)[:, 0].float()
     if isinstance(out_dev, tuple): lg = lg.to(out_dev[0])
     out_tok = sample(lg, _pipe_to(temperature, lg.device), c.vocab_size)
     if T_pad > 1 and amd_pipe: return out_tok
-    return out_tok.to("CPU") if out_tok.dtype != dtypes.int32 else _pipe_to(out_tok, tokens.device)
+    return out_tok.to("CPU") if out_tok.dtype != dtypes.int32 else _pipe_to(out_tok, tokens_dev if tokens_dev is not None else dev)
+
+  def _step(tokens:Tensor, temperature:Tensor, start_pos:int|UOp) -> Tensor:
+    x, xn, T, T_pad = _embed(tokens)
+    _, xn = _run_blocks(x, xn, range(c.n_blk), start_pos, T, T_pad)
+    return _head(xn, temperature, T_pad, tokens.device)
+
+  stages: list[tuple[str, list[int]]] = []
+  if amd_pipe:
+    for i, d_i in enumerate(layer_devs):
+      if stages and stages[-1][0] == d_i: stages[-1][1].append(i)
+      else: stages.append((d_i, [i]))
+  pipe_stage_fxns: list[Callable]|None = None
+  if amd_pipe and len(stages) >= 2 and len(stages) == len({d for d, _ in stages}):
+    def _make_stage0(blks:list[int]) -> Callable:
+      def _s0(tokens:Tensor, start_pos:int|UOp) -> tuple[Tensor, Tensor]:
+        x, xn, T, T_pad = _embed(tokens)
+        return _run_blocks(x, xn, blks, start_pos, T, T_pad)
+      return _s0
+    def _make_stage_mid(blks:list[int]) -> Callable:
+      def _sm(x:Tensor, xn:Tensor, start_pos:int|UOp, T:int|UOp) -> tuple[Tensor, Tensor]:
+        return _run_blocks(x, xn, blks, start_pos, T, int(x.max_shape[1]))
+      return _sm
+    def _make_stage_last(blks:list[int]) -> Callable:
+      def _sl(x:Tensor, xn:Tensor, temperature:Tensor, start_pos:int|UOp, T:int|UOp) -> Tensor:
+        T_pad = int(x.max_shape[1])
+        _, xn = _run_blocks(x, xn, blks, start_pos, T, T_pad)
+        return _head(xn, temperature, T_pad)
+      return _sl
+    pipe_stage_fxns = [_make_stage0(stages[0][1]),
+                       *(_make_stage_mid(blks) for _, blks in stages[1:-1]),
+                       _make_stage_last(stages[-1][1])]
 
   def _write_ple(pt:GGUFPackedTable, li:int, tokens:list[int], sp:int, n_toks:int, chunk_size:int):
     pt.write(sp, ple_hash_ids(tokens, sp, n_toks, c, li), c.max_context + chunk_size)
@@ -438,4 +477,5 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   rec_state_tensors: list[Tensor] = [*conv_states.values(), *rec_states.values(), *ple_states.values()]
   return LLMRunner({cs: TinyJit(_step) for cs in (1, *cs_list)}, weights, c.max_context, recurrent=True, caches=caches,
                    ple_writes=ple_writes, recurrent_states=rec_state_tensors,
-                   pipe_stages=len(unique_devs) if amd_pipe else 1, pipe_out_dev=out_dev if amd_pipe else None)
+                   pipe_stages=len(stages) if pipe_stage_fxns is not None else (len(unique_devs) if amd_pipe else 1),
+                   pipe_out_dev=out_dev if amd_pipe else None, pipe_stage_fxns=pipe_stage_fxns)

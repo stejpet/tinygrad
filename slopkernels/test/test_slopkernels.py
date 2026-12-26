@@ -886,6 +886,233 @@ class TestSlopKernelsUIR(unittest.TestCase):
       self.assertEqual(list(g_c), [])
       self.assertEqual(len(m_c._cached_tokens), 1024)
 
+  def test_pipe_overlap_3stage_parity(self):
+    from tinygrad import TinyJit, dtypes
+    from tinygrad.llm.runner import LLMRunner
+    dev = Device.canonicalize(Device.DEFAULT)
+
+    def make_3stage_runner(topk_mode:bool=False):
+      st0 = Tensor.zeros(1, 1, 4, dtype=dtypes.float32, device=dev).realize()
+      st1 = Tensor.zeros(1, 1, 4, dtype=dtypes.float32, device=dev).realize()
+      st2 = Tensor.zeros(1, 1, 4, dtype=dtypes.float32, device=dev).realize()
+      ple_log: list[tuple[int, int]] = []
+
+      def _s0(tokens:Tensor, start_pos:int|UOp) -> tuple[Tensor, Tensor]:
+        T, T_pad = tokens.shape[1], int(tokens.max_shape[1])
+        t_in = tokens.pad_to((1, T_pad)) if isinstance(T, UOp) else tokens
+        valid = (Tensor.arange(T_pad) < T).reshape(1, T_pad)
+        pos = ((Tensor.arange(T_pad) + Tensor(start_pos, device=dev)) % 17 + 1).reshape(1, T_pad)
+        x = valid.where((t_in * pos) % 31, 0).float().reshape(1, T_pad, 1).expand(1, T_pad, 4).contiguous()
+        prev = Tensor(start_pos, device=dev).eq(0).where(Tensor.zeros(1, 1, 4, dtype=dtypes.float32, device=dev), st0)
+        nxt = (prev + x.sum(axis=1, keepdim=True)).contiguous()
+        x_out = (Tensor(x.uop.after(st0.uop.store(nxt.uop))) + 0.0).contiguous()
+        xn = (x_out * 0.5 + 1.0).contiguous()
+        return x_out, xn
+
+      def _s1(x:Tensor, xn:Tensor, start_pos:int|UOp, T:int|UOp) -> tuple[Tensor, Tensor]:
+        T_pad = int(x.max_shape[1])
+        valid = (Tensor.arange(T_pad) < T).reshape(1, T_pad, 1)
+        prev = Tensor(start_pos, device=dev).eq(0).where(Tensor.zeros(1, 1, 4, dtype=dtypes.float32, device=dev), st1)
+        nxt = (prev + valid.where(xn, 0.0).sum(axis=1, keepdim=True)).contiguous()
+        x1 = (x + xn * 0.5).contiguous()
+        x1_out = (Tensor(x1.uop.after(st1.uop.store(nxt.uop))) + 0.0).contiguous()
+        xn1 = (xn * 0.5 + 0.25).contiguous()
+        return x1_out, xn1
+
+      def _s2(x:Tensor, xn:Tensor, temperature:Tensor, start_pos:int|UOp, T:int|UOp) -> Tensor:
+        T_pad = int(x.max_shape[1])
+        valid = (Tensor.arange(T_pad) < T).reshape(1, T_pad, 1)
+        prev = Tensor(start_pos, device=dev).eq(0).where(Tensor.zeros(1, 1, 4, dtype=dtypes.float32, device=dev), st2)
+        nxt = (prev + valid.where(x + xn, 0.0).sum(axis=1, keepdim=True)).contiguous()
+        upd = Tensor(nxt.uop.after(st2.uop.store(nxt.uop)))
+        tok_id = ((upd.sum() + temperature.sum()).cast(dtypes.int32) % 1000).abs()
+        if topk_mode:
+          vals = Tensor.full((1, 512), -1e38, dtype=dtypes.float32, device=dev)
+          vals = (Tensor.arange(512).reshape(1, 512) == 0).where(Tensor([10.0], device=dev), vals).bitcast(dtypes.uint32)
+          idxs = (Tensor.arange(512).reshape(1, 512) == 0).where(tok_id.reshape(1), 0).bitcast(dtypes.uint32)
+          return vals.cat(idxs, dim=0).contiguous()
+        return tok_id.reshape(1, 1).contiguous()
+
+      def _step(tokens:Tensor, temperature:Tensor, start_pos:int|UOp) -> Tensor:
+        x0, xn0 = _s0(tokens, start_pos)
+        x1, xn1 = _s1(x0, xn0, start_pos, tokens.shape[1])
+        return _s2(x1, xn1, temperature, start_pos, tokens.shape[1])
+
+      def ple_write(toks:list[int], sp:int, n:int, max_cs:int): ple_log.append((sp, n))
+      buckets = (1, 64, 256, 512, 1024)
+      m = LLMRunner({cs: TinyJit(_step) for cs in buckets}, {"w": Tensor.zeros(4, 4, device=dev).realize()}, max_context=5000,
+                    recurrent=True, caches=[st0, st1, st2], ple_writes=[ple_write], recurrent_states=[st0, st1, st2],
+                    pipe_stages=3, pipe_out_dev=dev, pipe_stage_fxns=[_s0, _s1, _s2])
+      return m, (st0, st1, st2), ple_log
+
+    # 1. Warmup(1024) warms all 3 slots x 3 stages of cs=512 and skips cs=1024; Warmup(512) warms all 3 slots x 3 stages of cs=256
+    with Context(PIPE_OVERLAP=1):
+      m_w1024, _, _ = make_3stage_runner()
+      m_w1024.warmup(1024)
+      self.assertEqual(m_w1024.jits[1].cnt, 2)
+      self.assertEqual(m_w1024.jits[512].cnt, 2)
+      self.assertEqual(m_w1024.jits[1024].cnt, 0)
+      self.assertIn(512, m_w1024._pipe_stage_jits)
+      self.assertEqual(len(m_w1024._pipe_stage_jits[512]), 3)
+      for slot in m_w1024._pipe_stage_jits[512]:
+        self.assertEqual([sj.cnt for sj in slot], [3, 3, 3])
+        self.assertTrue(all(sj._linked is not None for sj in slot))
+
+      m_w512, _, _ = make_3stage_runner()
+      m_w512.warmup(512)
+      self.assertEqual(m_w512.jits[1].cnt, 2)
+      self.assertEqual(m_w512.jits[256].cnt, 2)
+      self.assertEqual(m_w512.jits[512].cnt, 0)
+      self.assertIn(256, m_w512._pipe_stage_jits)
+      self.assertEqual(len(m_w512._pipe_stage_jits[256]), 3)
+      for slot in m_w512._pipe_stage_jits[256]:
+        self.assertEqual([sj.cnt for sj in slot], [3, 3, 3])
+        self.assertTrue(all(sj._linked is not None for sj in slot))
+
+    # 2. Bit-exact parity between 3-stage PIPE_OVERLAP=1 and PIPE_OVERLAP=0 across PP512, PP1024, PP2048, PP2100 (tail), PP4096 + decode
+    for plen in (512, 1024, 2048, 2100, 4096):
+      for topk_mode in (False, True):
+        prompt = [(i * 7 + 3) % 97 for i in range(plen)]
+        with Context(PIPE_OVERLAP=0):
+          m0, sts0, _ = make_3stage_runner(topk_mode=topk_mode)
+          g0 = m0.generate(list(prompt), checkpoint=True)
+          out0 = [next(g0) for _ in range(5)]
+          g0.close()
+        with Context(PIPE_OVERLAP=1):
+          m1, sts1, log1 = make_3stage_runner(topk_mode=topk_mode)
+          g1 = m1.generate(list(prompt), checkpoint=True)
+          out1 = [next(g1) for _ in range(5)]
+          g1.close()
+        self.assertEqual(out0, out1, f"3-stage mismatch for plen={plen} topk={topk_mode}")
+        if Device.DEFAULT != "NULL":
+          for si, (a, b) in enumerate(zip(sts0, sts1)):
+            self.assertEqual(a.tolist(), b.tolist(), f"stage {si} state mismatch for plen={plen} topk={topk_mode}")
+        self.assertEqual(log1[0], (0, plen))
+        self.assertEqual(log1[1:], [(plen + d, 1) for d in range(4)])
+        self.assertTrue(any(len(cp[0]) == plen for cp in m1._checkpoints))
+
+    # 3. Cancellation mid-overlapped-prefill stops cleanly
+    with Context(PIPE_OVERLAP=1):
+      m_c, _, _ = make_3stage_runner()
+      calls = [0]
+      def cancel_after_2():
+        calls[0] += 1
+        return calls[0] > 3
+      g_c = m_c.generate([1] * 2048, cancelled=cancel_after_2, checkpoint=True)
+      self.assertEqual(list(g_c), [])
+      self.assertEqual(len(m_c._cached_tokens), 1024)
+
+  def test_pipe_overlap_3stage_hcq2_graph(self):
+    from tinygrad import TinyJit, dtypes
+    from tinygrad.codegen import hcq2
+    from tinygrad.uop.ops import Ops
+
+    d0, d1, d2 = "NULL", "NULL:1", "NULL:2"
+    w0 = Tensor.ones(16, 16, device=d0).realize()
+    w1 = Tensor.ones(16, 16, device=d1).realize()
+    w2 = Tensor.ones(16, 16, device=d2).realize()
+    st0 = Tensor.zeros(16, 16, device=d0).realize()
+    st1 = Tensor.zeros(16, 16, device=d1).realize()
+    st2 = Tensor.zeros(16, 16, device=d2).realize()
+    ple = Tensor.ones(64, 16, device="CPU").realize()
+
+    def s0(inp:Tensor, sp:UOp) -> tuple[Tensor, Tensor]:
+      e = ple[sp:sp + 16].to(d0)
+      x = (inp @ w0 + e).contiguous()
+      x = (Tensor(x.uop.after(st0.uop.store(x.uop))) * 1.0).contiguous()
+      xn = (x * 0.5).contiguous()
+      return x, xn
+
+    def s1(x:Tensor, xn:Tensor, sp:UOp, T:UOp) -> tuple[Tensor, Tensor]:
+      x, xn = x.to(d1), xn.to(d1)
+      x = (x @ w1 + xn).contiguous()
+      x = (Tensor(x.uop.after(st1.uop.store(x.uop))) * 1.0).contiguous()
+      xn = (x * 0.5).contiguous()
+      return x, xn
+
+    def s2(x:Tensor, xn:Tensor, temp:Tensor, sp:UOp, T:UOp) -> Tensor:
+      x, xn = x.to(d2), xn.to(d2)
+      x = (x @ w2 + xn + temp).contiguous()
+      x = Tensor(x.uop.after(st2.uop.store(x.uop)))
+      return x.sum().cast(dtypes.int32).reshape(1, 1).contiguous()
+
+    def bname(u:UOp) -> tuple[str, str]:
+      while u.op in (Ops.INDEX, Ops.SHRINK, Ops.AFTER, Ops.BITCAST, Ops.CAST): u = u.src[0]
+      nm = getattr(u.arg, "name", None) if u.arg is not None else None
+      return (nm or u.op.name, str(u.device))
+
+    def submits(b:UOp) -> list[UOp]:
+      cs, s = [], b.src[0]
+      while s.op is Ops.AFTER: cs, s = [s.src[0]] + cs, s.src[-1]
+      return cs
+
+    v_sp, v_t = UOp.variable("start_pos", 0, 32), UOp.variable("toks", 1, 16)
+    inp = Tensor.ones(16, 16, device=d0).realize()
+    temp = Tensor.ones(1, device=d2).realize()
+    j0, j1, j2 = TinyJit(s0), TinyJit(s1), TinyJit(s2)
+
+    # Ignore pass (cnt 0 -> 1)
+    x0, xn0 = j0(inp, v_sp.bind(0))
+    x1, xn1 = j1(x0, xn0, v_sp.bind(0), v_t.bind(16))
+    j2(x1, xn1, temp, v_sp.bind(0), v_t.bind(16))
+
+    # Capture pass (cnt 1 -> 2) with hcq2.merge_batch spy
+    orig_merge = hcq2.merge_batch
+    captured: dict[str, list[UOp]] = {"stage0": [], "stage1": [], "stage2": []}
+    cur = [""]
+    def spy_merge(batch, profile):
+      res = orig_merge(batch, profile)
+      if cur[0]: captured[cur[0]].append(res)
+      return res
+
+    with patch("tinygrad.codegen.hcq2.merge_batch", spy_merge), Context(SCACHE=0):
+      cur[0] = "stage0"
+      x0, xn0 = j0(inp, v_sp.bind(0))
+      cur[0] = "stage1"
+      x1, xn1 = j1(x0, xn0, v_sp.bind(0), v_t.bind(16))
+      cur[0] = "stage2"
+      j2(x1, xn1, temp, v_sp.bind(0), v_t.bind(16))
+      cur[0] = ""
+
+    # Stage 0: zero peer wait on NULL:1 or NULL:2
+    self.assertTrue(len(captured["stage0"]) >= 1)
+    for b in captured["stage0"]:
+      self.assertNotIn(d1, b.arg.hcq.device)
+      self.assertNotIn(d2, b.arg.hcq.device)
+      qs = {(c.src[1].device, c.src[1].arg.name): list(c.body.src) for c in submits(b.body)}
+      for cmds in qs.values():
+        polls = [bname(c.src[0].src[0]) for c in cmds if c.op is Ops.BACKEDGE]
+        self.assertNotIn(("timeline", d1), polls)
+        self.assertNotIn(("timeline", d2), polls)
+
+    # Stage 1: COPY:0 closes timeline(NULL) immediately after copies with close_waits[NULL] == {} (no wait on NULL:1 compute)
+    self.assertEqual(len(captured["stage1"]), 1)
+    b1 = captured["stage1"][0]
+    self.assertEqual(set(b1.arg.hcq.device), {d0, d1})
+    qs1 = {(c.src[1].device, c.src[1].arg.name): list(c.body.src) for c in submits(b1.body)}
+    copy1_cmds = qs1[(d0, "COPY:0")]
+    copy1_polls = [bname(c.src[0].src[0]) for c in copy1_cmds if c.op is Ops.BACKEDGE]
+    copy1_stores = [bname(c.src[0]) for c in copy1_cmds if c.op is Ops.STORE]
+    self.assertIn(("timeline", d0), copy1_stores)
+    self.assertNotIn(("slots", d1), copy1_polls)  # does NOT wait for NULL:1 compute!
+    self.assertEqual(sum(1 for c in copy1_cmds if c.op is Ops.CALL), 2)
+    comp1_stores = [bname(c.src[0]) for c in qs1[(d1, "COMPUTE:0")] if c.op is Ops.STORE]
+    self.assertEqual(comp1_stores, [("timeline", d1)])
+
+    # Stage 2: COPY:0 closes timeline(NULL:1) immediately after copies with close_waits[NULL:1] == {} (no wait on NULL:2 compute)
+    self.assertEqual(len(captured["stage2"]), 1)
+    b2 = captured["stage2"][0]
+    self.assertEqual(set(b2.arg.hcq.device), {d1, d2})
+    qs2 = {(c.src[1].device, c.src[1].arg.name): list(c.body.src) for c in submits(b2.body)}
+    copy2_cmds = qs2[(d1, "COPY:0")]
+    copy2_polls = [bname(c.src[0].src[0]) for c in copy2_cmds if c.op is Ops.BACKEDGE]
+    copy2_stores = [bname(c.src[0]) for c in copy2_cmds if c.op is Ops.STORE]
+    self.assertIn(("timeline", d1), copy2_stores)
+    self.assertNotIn(("slots", d2), copy2_polls)  # does NOT wait for NULL:2 compute!
+    self.assertEqual(sum(1 for c in copy2_cmds if c.op is Ops.CALL), 2)
+    comp2_stores = [bname(c.src[0]) for c in qs2[(d2, "COMPUTE:0")] if c.op is Ops.STORE]
+    self.assertEqual(comp2_stores, [("timeline", d2)])
+
   def _fake_gguf_builders(self, rng:np.random.Generator):
     entries, w_ref = {}, {}
     def add_q(name:str, outf:int, inf:int):

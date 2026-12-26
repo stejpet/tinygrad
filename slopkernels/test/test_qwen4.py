@@ -254,5 +254,79 @@ class TestQwen4TrackA(unittest.TestCase):
           np.testing.assert_allclose(got_lg, ref_lg[pos], rtol=2e-2, atol=5e-2)
           self.assertLess(float(ref_lg[pos].max() - ref_lg[pos, tok]), 0.05)
 
+  def test_qwen4_pipe_3stage_hcq2(self):
+    if Device.DEFAULT != "NULL" or Device["NULL"].renderer.__class__.__name__ != "HIPRenderer":
+      self.skipTest("requires DEV=NULL:HIP:gfx900")
+    from tinygrad.codegen import hcq2
+    from tinygrad.uop.ops import Ops, UOp
+    kv, entries, _, _ = _make_qwen4_entries(np.random.default_rng(405), ctx=2048, top_k=256, use_ple=True)
+    kv["qwen4exp.block_count"] = 4
+    kv["qwen4exp.attention.recurrent_layers"] = [True, False, True, False]
+    kv["qwen4exp.attention.compress_ratios"] = [0, 4, 0, 4]
+    for k, v in list(entries.items()):
+      if k.startswith("blk.0."): entries["blk.2." + k[6:]] = v
+      elif k.startswith("blk.1.") and ".ple_" not in k: entries["blk.3." + k[6:]] = v
+
+    def bname(u:UOp) -> tuple[str, str]:
+      while u.op in (Ops.INDEX, Ops.SHRINK, Ops.AFTER, Ops.BITCAST, Ops.CAST): u = u.src[0]
+      nm = getattr(u.arg, "name", None) if u.arg is not None else None
+      return (nm or u.op.name, str(u.device))
+
+    def submits(b:UOp) -> list[UOp]:
+      cs, s = [], b.src[0]
+      while s.op is Ops.AFTER: cs, s = [s.src[0]] + cs, s.src[-1]
+      return cs
+
+    with (patch("tinygrad.llm.model.gguf_parse", side_effect=lambda *_: (kv, dict(entries))),
+          patch("tinygrad.llm.ops.amd_target", return_value=(9, 0, 0)),
+          patch("tinygrad.llm.ops.expert_moe", return_value=None),
+          patch("slopkernels.models.check_supported", return_value=None),
+          Context(SLOP=2, PIPE_OVERLAP=1, NULL_ALLOW_COPYOUT=1)):
+      model, _ = Transformer.from_gguf("fake.gguf", max_context=2048, pipeline=(2, 1, 1))
+      assert isinstance(model, LLMRunner)
+      self.assertEqual(model._pipe_stages, 3)
+      self.assertIsNotNone(model._pipe_stage_fxns)
+      self.assertEqual(len(unwrap(model._pipe_stage_fxns)), 3)
+      next(model.generate([1] * 1536, chunk_size=512, checkpoint=False))
+      model._cached_tokens.clear()
+
+      orig_merge = hcq2.merge_batch
+      captured: dict[str, list[UOp]] = {"stage0": [], "stage1": [], "stage2": []}
+      cur = [""]
+      def spy_merge(batch, profile):
+        res = orig_merge(batch, profile)
+        if cur[0]: captured[cur[0]].append(res)
+        return res
+
+      st_jits = model._pipe_stage_jits[512][0]
+      v_sp, v_t = UOp.variable("start_pos", 0, model.max_context - 1), UOp.variable("toks", 1, 512)
+      inp = Tensor([[2] * 512], dtype="int32")[:, :v_t.bind(512)].contiguous()
+      temp_pf = Tensor([0.0], device=model._pipe_out_dev).realize()
+
+      with patch("tinygrad.codegen.hcq2.merge_batch", spy_merge), Context(SCACHE=0):
+        cur[0] = "stage0"
+        x0, xn0 = st_jits[0](inp, v_sp.bind(0))
+        cur[0] = "stage1"
+        x1, xn1 = st_jits[1](x0, xn0, v_sp.bind(0), v_t.bind(512))
+        cur[0] = "stage2"
+        st_jits[2](x1, xn1, temp_pf, v_sp.bind(0), v_t.bind(512))
+        cur[0] = ""
+
+      for b in captured["stage0"]:
+        self.assertNotIn("NULL:1", b.arg.hcq.device)
+        self.assertNotIn("NULL:2", b.arg.hcq.device)
+      self.assertEqual(len(captured["stage1"]), 1)
+      b1 = captured["stage1"][0]
+      self.assertEqual(set(b1.arg.hcq.device), {"NULL", "NULL:1"})
+      qs1 = {(c.src[1].device, c.src[1].arg.name): list(c.body.src) for c in submits(b1.body)}
+      self.assertIn(("timeline", "NULL"), [bname(c.src[0]) for c in qs1[("NULL", "COPY:0")] if c.op is Ops.STORE])
+      self.assertNotIn(("slots", "NULL:1"), [bname(c.src[0].src[0]) for c in qs1[("NULL", "COPY:0")] if c.op is Ops.BACKEDGE])
+      self.assertEqual(len(captured["stage2"]), 1)
+      b2 = captured["stage2"][0]
+      self.assertNotIn("NULL", b2.arg.hcq.device)
+      qs2 = {(c.src[1].device, c.src[1].arg.name): list(c.body.src) for c in submits(b2.body)}
+      self.assertIn(("timeline", "NULL:1"), [bname(c.src[0]) for c in qs2[("NULL:1", "COPY:0")] if c.op is Ops.STORE])
+      self.assertNotIn(("slots", "NULL:2"), [bname(c.src[0].src[0]) for c in qs2[("NULL:1", "COPY:0")] if c.op is Ops.BACKEDGE])
+
 if __name__ == "__main__":
   unittest.main()
