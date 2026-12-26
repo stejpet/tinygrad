@@ -338,7 +338,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
     sel_sh = Tensor(np.array([3, 1], dtype=np.int32)).shard(devs, axis=None).realize()
     got_ms = _qgemv(devs, mw_sh, Tensor(xm_np).shard(devs, axis=None).realize(), sel_sh, g0, axis=0, qtype=8, tokens=2, x_rows=1,
                     out_features=16, in_features=256, raw_bytes=int(mw_sh.uop.max_shard_shape[0]),
-                    use_sel=1, x_share=2, ndev=2, arch=12, num_experts=4).reshape(2, 2, 16).sum(0).numpy()
+                    use_sel=1, x_share=2, ndev=2, arch=12, num_experts=2).reshape(2, 2, 16).sum(0).numpy()
     for j, eid in enumerate((3, 1)): _close(got_ms[j], mw_ref.reshape(4, 16, 256)[eid] @ xm_np[0], 3e-2, 5e-2)
     # 4. Head-sharded flash decode
     q_np, kv_np = rng.standard_normal((1, 4, 1, 64)).astype(np.float16), rng.standard_normal((2, 1, 2, 128, 64)).astype(np.float16)
@@ -1006,6 +1006,35 @@ class TestSlopKernelsUIR(unittest.TestCase):
       np.testing.assert_allclose(got_lg, ref_lg[pos], rtol=2e-2, atol=5e-2)
       self.assertLess(float(ref_lg[pos].max() - ref_lg[pos, tok]), 0.05)
     self.assertTrue(all(j.cnt >= 3 for j in model.jits.values()))
+
+  def test_expert_moe_ep_local_experts(self):
+    """expert_moe passes per-device local num_experts for EP (axis=0) and full num_experts for unsharded/TP (axis=None/1/2)."""
+    from tinygrad.llm import ops as llm_ops
+    from tinygrad.llm.gguf import Q8_0, QUANT_SIZES
+    with Context(SLOP=1), patch.object(llm_ops, "amd_target", return_value=(12, 0, 1)):
+      for E, n_devs, axis, exp_ndev, exp_ne, exp_shape in [
+        (768, 3, 0, 3, 256, (3, 1, 2, 2, 64)),  # EP with global E > 512 but local E <= 512
+        (8, 2, 0, 2, 4, (2, 1, 2, 2, 64)),      # EP (axis=0)
+        (8, 1, None, 1, 8, (1, 2, 2, 64)),      # unsharded
+        (8, 2, 1, 1, 8, (1, 2, 2, 64)),         # TP col-sharded (axis=1)
+        (8, 2, 2, 1, 8, (1, 2, 2, 64)),         # TP row-sharded (axis=2)
+      ]:
+        out_f, in_f = 64, 256
+        devs = tuple(f"NULL:{i}" for i in range(n_devs))
+        w = Tensor.empty(E, out_f, in_f, dtype=dtypes.float16, device="NULL")
+        packed = Tensor.empty(E * out_f * in_f * QUANT_SIZES[Q8_0] // 256, dtype=dtypes.uint8, device="NULL")
+        sel = Tensor.empty(1, 2, 2, dtype=dtypes.int32, device="NULL")
+        x = Tensor.empty(1, 2, 1, in_f, dtype=dtypes.float32, device="NULL")
+        if n_devs > 1:
+          w, packed = w.shard(devs, axis=axis), packed.shard(devs, axis=0)
+          sel, x = sel.shard(devs, axis=None), x.shard(devs, axis=3 if axis == 2 else None)
+        with patch.object(llm_ops, "_run_kernel", wraps=llm_ops._run_kernel) as run_kernel:
+          out = llm_ops.expert_moe(packed, w, sel, x, Q8_0)
+        assert out is not None
+        self.assertEqual(out.shape, exp_shape)
+        self.assertEqual(run_kernel.call_count, 1)
+        kw = run_kernel.call_args.kwargs
+        self.assertEqual((kw["ndev"], kw["num_experts"]), (exp_ndev, exp_ne))
 
 if __name__ == "__main__":
   unittest.main()

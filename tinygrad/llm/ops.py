@@ -131,7 +131,8 @@ def expert_moe(packed:Tensor, weight:Tensor, sel:Tensor, x:Tensor, ggml_type:int
   (B, Tm, slots), dev, w_axis = (int(s) for s in sel_p.shape[-3:]), packed.device, weight.uop.axis
   local_in, x_slots = int(x_p.uop.max_shard_shape[-1]), int(x_p.shape[-2])
   local_out, global_out = int(weight.uop.max_shard_shape[1]), int(weight.shape[1])
-  ndev, splits = int(weight.shape[0]) // int(weight.uop.shard_shape[0]), in_features // local_in
+  local_experts = int(weight.uop.shard_shape[0])
+  ndev, splits = int(weight.shape[0]) // local_experts, in_features // local_in
   if (w_axis == 2) != (splits > 1) or x_slots not in (1, slots): return None
   x_rows, raw_bytes = B * Tm * x_slots, int(prod(int(d) for d in packed.uop.max_shard_shape))
   x_flat = x_p.float().reshape(x_rows, local_in).contiguous() if x_p.uop.axis is None else x_p.float().contiguous()
@@ -141,7 +142,7 @@ def expert_moe(packed:Tensor, weight:Tensor, sel:Tensor, x:Tensor, ggml_type:int
   out = _run_kernel("amd_gemv_quant_f32", out_shape, dev, packed, x_flat, sel_p.cast(dtypes.int32).flatten(),
                     _iq_lut(ggml_type, dev), axis=out_axis, qtype=ggml_type, tokens=B * Tm * slots, x_rows=x_rows,
                     out_features=local_out, in_features=local_in, raw_bytes=raw_bytes, group_rows=0, use_sel=1, x_share=slots // x_slots,
-                    ndev=ndev, arch=target[0], num_experts=int(weight.shape[0]))
+                    ndev=ndev, arch=target[0], num_experts=local_experts)
   if out is None: return None
   out = (out.reshape(splits, B, Tm, slots, global_out).sum(0) if splits > 1 else
          out.reshape((ndev, B, Tm, slots, global_out) if ndev > 1 else (B, Tm, slots, global_out)))
