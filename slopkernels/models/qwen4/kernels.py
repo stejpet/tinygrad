@@ -1240,7 +1240,7 @@ def gfx900_qsa_flash_prefill(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:int, kpoo
           _dot += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _dot), 0x101f));
           _dot += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _dot), 0x081f));
           _dot += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _dot), 0x041f));
-          { int _hi; __asm__ volatile("ds_bpermute_b32 %0, %1, %2\n\ts_waitcnt lgkmcnt(0)" : "=v"(_hi) : "v"((_l ^ 32) << 2), "v"(__builtin_bit_cast(int, _dot))); _dot += __builtin_bit_cast(float, _hi); }
+          {{ int _hi; __asm__ volatile("ds_bpermute_b32 %0, %1, %2\\n\\ts_waitcnt lgkmcnt(0)" : "=v"(_hi) : "v"((_l ^ 32) << 2), "v"(__builtin_bit_cast(int, _dot))); _dot += __builtin_bit_cast(float, _hi); }}
           float _sv = _dot * {scale_l2!r}f;
           float _mn = _sv > _m ? _sv : _m;
           float _al = (_m > -1e29f) ? __builtin_amdgcn_exp2f(_m - _mn) : 0.0f;
