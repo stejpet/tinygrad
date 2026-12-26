@@ -1451,7 +1451,8 @@ def gfx900_qsa_flash_prefill_q8(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:int, k
         int _use_sp = _n_comp > {K_pools};
         int _n_tot = _use_sp ? ({sp_cap} + (_qpos + 1 - _n_comp * {kpool})) : (_qpos + 1);
         _u2 _qv = *(const _u2*)(_q + ((long long)_h * {T_pad} + _tok) * {kv_q_u32} + _l * 2);
-        _h2 _q0 = __builtin_bit_cast(_h2, _qv.x), _q1 = __builtin_bit_cast(_h2, _qv.y);
+        unsigned int _qx = _qv.x, _qy = _qv.y;
+        _h2 _q0 = __builtin_bit_cast(_h2, _qx), _q1 = __builtin_bit_cast(_h2, _qy);
         float _m = -1e30f, _ls = 0.0f, _o0 = 0.0f, _o1 = 0.0f, _o2 = 0.0f, _o3 = 0.0f;
         const int* _sp_row = _sel + (long long)_tok * {K_pools};
         for (int _j = 0; _j < _n_tot; ++_j) {{
@@ -1701,7 +1702,8 @@ def gfx900_qsa_flash_decode_q8(H_kv:int, G:int, D_h:int, N_kv:int, kpool:int, K_
     float _m[{G_sub}], _ls[{G_sub}], _o[{G_sub}][4];
     _Pragma("unroll") for (int _g = 0; _g < {G_sub}; ++_g) {{
       _u2 _qv = *(const _u2*)(_q + (long long)(_h_base + _g) * {kv_q_u32} + _l * 2);
-      _q0[_g] = __builtin_bit_cast(_h2, _qv.x); _q1[_g] = __builtin_bit_cast(_h2, _qv.y);
+      unsigned int _qx = _qv.x, _qy = _qv.y;
+      _q0[_g] = __builtin_bit_cast(_h2, _qx); _q1[_g] = __builtin_bit_cast(_h2, _qy);
       _m[_g] = -1e30f; _ls[_g] = 0.0f;
       _o[_g][0] = 0.0f; _o[_g][1] = 0.0f; _o[_g][2] = 0.0f; _o[_g][3] = 0.0f; }}
     {tot_c}
