@@ -810,7 +810,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     assert isinstance(size, int), f"new_buffer size must be a concrete int, got {size}"
     slot = next(UOp.unique_num) if num is None else num
     from tinygrad.device import Buffer, MultiBuffer
-    buf = MultiBuffer(device, size * dtype.itemsize) if isinstance(device, tuple) else Buffer(device, size * dtype.itemsize, options=options)
+    buf = MultiBuffer(device, size * dtype.itemsize, options=options) if isinstance(device, tuple) else Buffer(device, size * dtype.itemsize, options=options)
     return UOp._buffer(size, dtype, slot, device=device, buffer=buf)
   @staticmethod
   def from_buffer(opaque:Buffer|MultiBuffer, dtype:DType, device:str|tuple[str, ...]|None=None):
