@@ -278,6 +278,16 @@ def _warm_ple_table(mem:mmap.mmap|None, table:memoryview, off_a:int, length:int,
           with contextlib.suppress(OSError): mem.madvise(willneed, off_a + pos, c_len)
       _ = bytes(table[pos:min(pos + chunk, nbytes):4096])
 
+def _drop_disk_pages(data:Tensor) -> None:
+  if not (getenv("GGUF_DROP_CACHE", 1) and hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")): return
+  with contextlib.suppress(Exception):
+    if isinstance(data.device, str) and data.device.startswith("DISK:"):
+      fd, off, nb = getattr(Device[data.device], "fd", None), data.uop.contiguous_view_offset(), data.nbytes()
+      if fd is not None and off is not None and nb > 0:
+        pg = getattr(mmap, "PAGESIZE", 4096)
+        s_off, e_off = round_up(off, pg), (off + nb) & ~(pg - 1)
+        if e_off > s_off: os.posix_fadvise(fd, s_off, e_off - s_off, os.POSIX_FADV_DONTNEED)
+
 class GGUFPackedTable:
   """
   Quantized rows mmapped from the GGUF file: `write` copies rows into host memory slots, `read` decodes the slots on device.
@@ -309,16 +319,10 @@ def gguf_load_devices(entries:dict[str, tuple[Tensor, tuple[int, ...], int]], de
   """Loads parsed `entries` onto individual target devices (pipeline / layer split) without duplicating weights."""
   packed = {name: data.to(device_map[name]) for name, (data, _, _) in entries.items()}
   for t in packed.values(): t.realize()
-  for d in dedup(device_map.values()): Device[d].allocator.free_cache()
-  if getenv("GGUF_DROP_CACHE", 1) and hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
-    pg = getattr(mmap, "PAGESIZE", 4096)
-    for data, _, _ in entries.values():
-      with contextlib.suppress(Exception):
-        if isinstance(data.device, str) and data.device.startswith("DISK:"):
-          fd, off, nb = getattr(Device[data.device], "fd", None), data.uop.contiguous_view_offset(), data.nbytes()
-          if fd is not None and off is not None and nb > 0:
-            s_off, e_off = round_up(off, pg), (off + nb) & ~(pg - 1)
-            if e_off > s_off: os.posix_fadvise(fd, s_off, e_off - s_off, os.POSIX_FADV_DONTNEED)
+  for d in dedup(device_map.values()):
+    Device[d].synchronize()
+    Device[d].allocator.free_cache()
+  for data, _, _ in entries.values(): _drop_disk_pages(data)
   return {name: ggml_data_to_tensor(packed[name].flatten(), prod(shape), typ).reshape(shape) for name, (_, shape, typ) in entries.items()}
 
 def gguf_shard(entries:dict[str, tuple[Tensor, tuple[int, ...], int]], devices:tuple[str, ...],
@@ -341,7 +345,10 @@ def gguf_shard(entries:dict[str, tuple[Tensor, tuple[int, ...], int]], devices:t
       packed[name] = parts.permute(axis, *range(axis), axis+1).shard(devices, 0)
   # TODO: shard copies the full tensor to every device
   for t in packed.values(): t.realize()
-  for d in devices: Device[d].allocator.free_cache()
+  for d in devices:
+    Device[d].synchronize()
+    Device[d].allocator.free_cache()
+  for data, _, _ in entries.values(): _drop_disk_pages(data)
   def decode(name:str, shape:tuple[int, ...], typ:int) -> Tensor:
     decoded = ggml_data_to_tensor(packed[name].flatten(), prod(shape), typ)
     if (axis:=shard_map.get(name)) is None: return decoded.reshape(shape)
