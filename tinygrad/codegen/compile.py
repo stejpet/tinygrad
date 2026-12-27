@@ -94,8 +94,11 @@ def compile_linear(linear:UOp, beam:int|None=None, validate=False, profile:bool|
   if linear.op is Ops.LINEAR: linear = canonical_alloc_slots(linear)
 
   # cache lookup
-  amd_pf = tuple(v.value for k in ("AMD_PREFILL_CU_MASK", "AMD_PREFILL_CU_ONLY_GEMM", "AMD_PREFILL_WAVES")
-                 if (v:=ContextVar._cache.get(k)) is not None)
+  amd_pf = (
+    v.value if (v:=ContextVar._cache.get("AMD_CU_MASK")) is not None else 0,
+    int(bool(v.value)) if (v:=ContextVar._cache.get("AMD_PREFILL_CU_MASK")) is not None else 0,
+    v.value if (v:=ContextVar._cache.get("AMD_PREFILL_WAVES")) is not None else 0,
+  )
   key = (linear, beam, bool(validate), profile, tuple(DEV.value), NO_MEMORY_PLANNER.value,
          *[x.value for x in to_program_config+schedule_config], *(amd_pf if any(amd_pf) else ()))
   if cache and SCACHE and (hit:=schedule_cache.get(key)) is not None: return hit

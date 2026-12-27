@@ -1,6 +1,6 @@
 from __future__ import annotations
 import sys
-import array, itertools, math, random, time
+import array, contextlib, itertools, math, random, time
 from dataclasses import dataclass, field
 from typing import Callable
 import numpy as np
@@ -426,8 +426,16 @@ class LLMRunner:
           best_len, best_snap = clen, cp_snap
     return best_len, best_snap
 
+  @staticmethod
+  def _prefill_cu_ctx(cs:int):
+    if cs >= 64 and (pf_cu := (v.value if (v := ContextVar._cache.get("AMD_PREFILL_CU_MASK")) is not None else getenv("AMD_PREFILL_CU_MASK", 0))):
+      return Context(AMD_CU_MASK=pf_cu)
+    return contextlib.nullcontext()
+
   def __call__(self, tokens:Tensor, start_pos:tuple[int|UOp, ...], temperature:Tensor) -> Tensor:
-    return self.jits[tokens.max_shape[1]](tokens.contiguous(), temperature, *start_pos)
+    cs = int(tokens.max_shape[1])
+    with self._prefill_cu_ctx(cs):
+      return self.jits[cs](tokens.contiguous(), temperature, *start_pos)
 
   def _pipe_overlap_cs(self, chunk_size:int, remaining:int|None=None) -> int|None:
     if not PIPE_OVERLAP.value or self._pipe_stages < 2 or not self._caches: return None
