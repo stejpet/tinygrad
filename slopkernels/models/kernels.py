@@ -1701,12 +1701,12 @@ def _g9_interleaved_reduce(T_pad:int, lanes:int, arr:str) -> str:
 @functools.cache
 def gfx900_gemm_dense(M_pad:int, N:int, K:int, w_dt:DType, x_dt:DType, out_dt:DType, *, native_dt:bool=False) -> UOp:
   # Vega 10 Wave64 v_pk_fma_f16 tiled F32/BF16/F16 dense prefill GEMM: BM=64, BN=64, BK=32, 256 threads (16x16), rm=4, rn=4.
-  assert M_pad % 64 == 0 and N % 64 == 0 and K % 32 == 0 and w_dt in (dtypes.float32, dtypes.bfloat16, dtypes.half)
+  assert M_pad >= 1 and N % 64 == 0 and K % 32 == 0 and w_dt in (dtypes.float32, dtypes.bfloat16, dtypes.half)
   out = _p(0, (1, M_pad, N), out_dt)
   w = _p(1, (N, K), w_dt if native_dt else (dtypes.uint16 if w_dt in (dtypes.bfloat16, dtypes.half) else dtypes.float32))
   x = _p(2, (1, M_pad, K), x_dt if native_dt else (dtypes.uint16 if x_dt in (dtypes.bfloat16, dtypes.half) else dtypes.float32))
   vt_v = _v(3, "valid_tokens")
-  n_mb, n_nb, n_kb = M_pad // 64, N // 64, K // 32
+  n_mb, n_nb, n_kb = (M_pad + 63) // 64, N // 64, K // 32
   bid, tid = UOp.range(n_mb * n_nb, 0, AxisType.GLOBAL), UOp.range(256, 1, AxisType.LOCAL)
   def _ld4(ptr_e:str, dt:DType, dst:str) -> str:
     if dt == dtypes.float32:
@@ -1741,6 +1741,7 @@ def gfx900_gemm_dense(M_pad:int, N:int, K:int, w_dt:DType, x_dt:DType, out_dt:DT
     typedef float _f4 __attribute__((ext_vector_type(4)));
     {w_t} _w = ({w_t})(@0@); {x_t} _x = ({x_t})(@1@); {o_t} _out = ({o_t})(@2@);
     int _bid = (int)(@3@), _tid = (int)(@4@), _vtok = (int)(@5@);
+    if (_vtok > {M_pad}) _vtok = {M_pad};
     int _nb = _bid % {n_nb}, _mb = _bid / {n_nb};
     if (_mb * 64 < _vtok) {{
       int _ty = _tid >> 4, _tx = _tid & 15, _lr = _tid >> 2, _lc4 = _tid & 3;

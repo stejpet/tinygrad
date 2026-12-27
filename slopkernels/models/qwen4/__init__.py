@@ -325,7 +325,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
           xf = x if x.dtype == dtypes.float32 else x.float()
           out = ops.run_uop(K.gfx900_dense_gemv(out_f, in_f, w.dtype, T_x), (_alloc((1, T_x, out_f), w.dtype, d=w.device),), w, xf)[0]
     if (out is None and reduce and tgt == (9, 0, 0) and getenv("GFX900_FAST_PREFILL", 1) and x.ndim == 3 and int(x.shape[0]) == 1
-        and x.uop.axis in (None, 1) and int(x.uop.max_shard_shape[1]) >= 64 and int(x.uop.max_shard_shape[1]) % 64 == 0
+        and x.uop.axis in (None, 1) and int(x.uop.max_shard_shape[1]) >= 16 and int(x.uop.max_shard_shape[1]) % 16 == 0
         and key not in packed and (w := weights.get(key)) is not None and w.ndim == 2
         and w.uop.axis is None and w.dtype in (dtypes.float32, dtypes.bfloat16, dtypes.half)
         and x.dtype in (dtypes.float32, dtypes.bfloat16, dtypes.half)):
