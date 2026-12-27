@@ -450,7 +450,9 @@ def _chunk_image_overlaps(start:int, n_toks:int, images:list[tuple[int, Tensor, 
   overlaps.sort(key=lambda x: x[0])
   return overlaps
 
-def _clone_jit(src:_TinyJit, fxn:Callable|None=None, buf_map:dict[UOp, UOp]|None=None) -> _TinyJit:
+_UNSET_POOL: Any = object()
+
+def _clone_jit(src:_TinyJit, fxn:Callable|None=None, buf_map:dict[UOp, UOp]|None=None, scratch_pool:Any=_UNSET_POOL) -> _TinyJit:
   """Clones a captured _TinyJit, remapping buffers in `buf_map` and allocating fresh output buffers."""
   assert src.captured is not None, "cannot clone an uncaptured TinyJit"
   linear, expected, held, ret = src.captured.src
@@ -467,7 +469,7 @@ def _clone_jit(src:_TinyJit, fxn:Callable|None=None, buf_map:dict[UOp, UOp]|None
   new_held = UOp.sink(*(sub.get(b, b) for b in held.src))
   new_ret = ret.substitute(sub, walk=True) if sub else ret
   cloned = _TinyJit(fxn if fxn is not None else src.fxn, captured=UOp.sink(linear, expected, new_held, new_ret, arg=src.captured.arg), prune=src.prune)
-  cloned._scratch_pool = src._scratch_pool
+  cloned._scratch_pool = src._scratch_pool if scratch_pool is _UNSET_POOL else scratch_pool
   cloned.cnt = 2
   return cloned
 
@@ -486,11 +488,15 @@ def _clone_slot_jits(src:LLMRunner, dst:LLMRunner) -> bool:
   for cs, mb_list in src._pipe_stage_jits.items():
     if mb_list and all(sj.captured is not None for sj in mb_list[0]):
       dst_fxns = dst._pipe_stage_fxns or [None] * len(mb_list[0])
-      dst._pipe_stage_jits[cs] = [[_clone_jit(sj, fxn=fn, buf_map=buf_map) for sj, fn in zip(mb_list[0], dst_fxns)] for _ in range(len(mb_list))]
+      dst._pipe_stage_jits[cs] = [
+        [_clone_jit(sj, fxn=fn, buf_map=buf_map, scratch_pool=dst._pipe_scratch_pool(s)) for sj, fn in zip(mb_list[0], dst_fxns)]
+        for s in range(len(mb_list))
+      ]
   for cs, pj_list in src._pipe_jits.items():
     if pj_list and pj_list[0].captured is not None:
       dst_fn = dst.jits[cs].fxn if cs in dst.jits else None
-      dst._pipe_jits[cs] = [_clone_jit(pj_list[0], fxn=dst_fn, buf_map=buf_map) for _ in range(len(pj_list))]
+      dst._pipe_jits[cs] = [_clone_jit(pj_list[0], fxn=dst_fn, buf_map=buf_map, scratch_pool=dst._pipe_scratch_pool(s))
+                            for s in range(len(pj_list))]
   return True
 
 class LLMRunner:
@@ -563,15 +569,21 @@ class LLMRunner:
       self._slot_runners is not None and any(getattr(sr, "is_sharded", False) for sr in self._slot_runners))
     self.prefill_chunk: int = int(prefill_chunk) if prefill_chunk is not None else (256 if self.is_sharded else 512)
     # Share anonymous prefill scratch allocations across all prefill buckets (cs > 1) and across all slot runners.
+    # For overlapped pipeline microbatches, keep each concurrent microbatch index s isolated in its own pool while sharing across slot runners.
     self._prefill_scratch_pool: dict = {}
-    if self._slot_runners is not None:
-      for sr in self._slot_runners:
-        sr._prefill_scratch_pool = self._prefill_scratch_pool
-        for cs, j in sr.jits.items():
-          if cs > 1: j._scratch_pool = self._prefill_scratch_pool
-    else:
-      for cs, j in self.jits.items():
+    self._pipe_stage_scratch_pools: dict[int, dict] = {0: self._prefill_scratch_pool}
+    targets = self._slot_runners if self._slot_runners is not None else [self]
+    for sr in targets:
+      sr._prefill_scratch_pool = self._prefill_scratch_pool
+      sr._pipe_stage_scratch_pools = self._pipe_stage_scratch_pools
+      for cs, j in sr.jits.items():
         if cs > 1: j._scratch_pool = self._prefill_scratch_pool
+      for mb_list in sr._pipe_stage_jits.values():
+        for s, st_jits in enumerate(mb_list):
+          sp = sr._pipe_scratch_pool(s)
+          for sj in st_jits: sj._scratch_pool = sp
+      for pj_list in sr._pipe_jits.values():
+        for s, pj in enumerate(pj_list): pj._scratch_pool = sr._pipe_scratch_pool(s)
 
   @property
   def slot_runners(self) -> list[LLMRunner]:
@@ -655,9 +667,16 @@ class LLMRunner:
     if not PIPE_OVERLAP.value or self._pipe_stages < 2 or not self._caches: return None
     rem = self.max_context - 1 if remaining is None else min(remaining, self.max_context - 1)
     for cs in (512, 256):
-      if cs <= chunk_size and cs in self._buckets and rem >= 2 * cs and (
-        self._pipe_stage_fxns is not None or cs in self._pipe_stage_jits or cs in self._pipe_jits or self.jits[cs].fxn is not None): return cs
+      if cs <= chunk_size and cs in self._buckets:
+        has_stages = self._pipe_stage_fxns is not None or cs in self._pipe_stage_jits
+        min_rem = (cs + 1) if has_stages else (2 * cs)
+        if rem >= min_rem and (has_stages or cs in self._pipe_jits or self.jits[cs].fxn is not None): return cs
+        # Prefer warmed serial jits[512] over compiling an unwarmed pipe_stage_jits[256] when <= 512 tokens fit in one chunk.
+        if cs == 512 and has_stages and 256 not in self._pipe_stage_jits: return None
     return None
+
+  def _pipe_scratch_pool(self, slot_idx:int) -> dict:
+    return self._pipe_stage_scratch_pools.setdefault(slot_idx, {})
 
   @staticmethod
   def _sync_pipe_stage_clones(stage_slots:list[list[_TinyJit]]) -> None:
@@ -665,28 +684,36 @@ class LLMRunner:
     if not all(sj.captured is not None for sj in src): return
     for s in range(1, len(stage_slots)):
       if all(sj.captured is None for sj in stage_slots[s]):
-        stage_slots[s] = [_clone_jit(sj, fxn=dst.fxn) for sj, dst in zip(src, stage_slots[s])]
+        stage_slots[s] = [_clone_jit(sj, fxn=dst.fxn, scratch_pool=dst._scratch_pool) for sj, dst in zip(src, stage_slots[s])]
 
   @staticmethod
   def _sync_single_slot_clones(slots:list[_TinyJit]) -> None:
     if slots[0].captured is None: return
     for s in range(1, len(slots)):
       if slots[s].captured is None:
-        slots[s] = _clone_jit(slots[0], fxn=slots[s].fxn)
+        slots[s] = _clone_jit(slots[0], fxn=slots[s].fxn, scratch_pool=slots[s]._scratch_pool)
 
   def _get_pipe_jits(self, cs:int) -> list[_TinyJit]:
     if cs not in self._pipe_jits:
       n_slots = min(self._pipe_stages, 3)
       fxn = self.jits[cs].fxn
       assert fxn is not None
-      self._pipe_jits[cs] = [self.jits[cs], *(TinyJit(fxn) for _ in range(n_slots - 1))]
+      pjs = [self.jits[cs], *(TinyJit(fxn) for _ in range(n_slots - 1))]
+      for s, pj in enumerate(pjs): pj._scratch_pool = self._pipe_scratch_pool(s)
+      self._pipe_jits[cs] = pjs
     return self._pipe_jits[cs]
 
   def _get_pipe_stage_jits(self, cs:int) -> list[list[_TinyJit]]:
     if cs not in self._pipe_stage_jits:
       assert self._pipe_stage_fxns is not None
       n_slots = min(self._pipe_stages, 3)
-      self._pipe_stage_jits[cs] = [[TinyJit(fn) for fn in self._pipe_stage_fxns] for _ in range(n_slots)]
+      mb_list: list[list[_TinyJit]] = []
+      for s in range(n_slots):
+        sp = self._pipe_scratch_pool(s)
+        st_jits = [TinyJit(fn) for fn in self._pipe_stage_fxns]
+        for sj in st_jits: sj._scratch_pool = sp
+        mb_list.append(st_jits)
+      self._pipe_stage_jits[cs] = mb_list
     return self._pipe_stage_jits[cs]
 
   def _get_embd_stage0_jits(self, cs:int) -> list[_TinyJit]:
@@ -884,34 +911,40 @@ class LLMRunner:
       while start_pos < end:
         pipe_cs = self._pipe_overlap_cs(chunk_size, end - start_pos)
         if pipe_cs is not None:
-          n_full = (end - start_pos) // pipe_cs
+          n_rem = end - start_pos
+          n_full = n_rem // pipe_cs
+          tail = n_rem - n_full * pipe_cs
           if end > ple_written_to:
-            for write in self.ple_writes: write(tokens, start_pos, end - start_pos, max_cs)
+            for write in self.ple_writes: write(tokens, start_pos, n_rem, max_cs)
             ple_written_to = end
           stage_slots = self._get_pipe_stage_jits(pipe_cs) if (self._pipe_stage_fxns is not None or pipe_cs in self._pipe_stage_jits) else None
           slots = None if stage_slots is not None else self._get_pipe_jits(pipe_cs)
           n_pipe = len(stage_slots) if stage_slots is not None else len(slots)
+          n_chunks = n_full + (1 if (tail > 0 and stage_slots is not None) else 0)
           inp_pool = self._get_pipe_inp_bufs(pipe_cs, 2 * n_pipe) if Device.DEFAULT == "AMD" else None
           prev_replayed = [False] * n_pipe
           pipe_in_flight = True
-          for k in range(n_full):
+          for k in range(n_chunks):
             s = k % n_pipe
+            n_t = pipe_cs if k < n_full else tail
+            chunk_toks = tokens[start_pos:start_pos + n_t]
+            if n_t < pipe_cs: chunk_toks = chunk_toks + [0] * (pipe_cs - n_t)
             if inp_pool is not None:
               if k >= len(inp_pool) and not prev_replayed[s]: Device[Device.DEFAULT].synchronize()
               b = inp_pool[k % len(inp_pool)]
               hmv = b._host_mv()
               assert hmv is not None
-              hmv[:] = memoryview(array.array("i", tokens[start_pos:start_pos + pipe_cs])).cast("B")
-              inp = Tensor(UOp.from_buffer(b, dtypes.int32).reshape(1, pipe_cs))[:, :v_toks[pipe_cs].bind(pipe_cs)]
+              hmv[:] = memoryview(array.array("i", chunk_toks)).cast("B")
+              inp = Tensor(UOp.from_buffer(b, dtypes.int32).reshape(1, pipe_cs))[:, :v_toks[pipe_cs].bind(n_t)]
             else:
-              inp = Tensor([tokens[start_pos:start_pos + pipe_cs]], dtype="int32")[:, :v_toks[pipe_cs].bind(pipe_cs)].contiguous()
-            self._ring_hwm = max(self._ring_hwm, start_pos + pipe_cs)
+              inp = Tensor([chunk_toks], dtype="int32")[:, :v_toks[pipe_cs].bind(n_t)].contiguous()
+            self._ring_hwm = max(self._ring_hwm, start_pos + n_t)
             if self.recurrent: self._cached_tokens = []
             sp_b = v_start_pos.bind(start_pos)
             if stage_slots is not None:
               st_jits = stage_slots[s]
               will_replay = st_jits[0].cnt >= 2
-              tok_b = v_toks[pipe_cs].bind(pipe_cs)
+              tok_b = v_toks[pipe_cs].bind(n_t)
               state = st_jits[0](inp, sp_b)
               for sj in st_jits[1:-1]:
                 state = sj(*(state if isinstance(state, tuple) else (state,)), sp_b, tok_b)
@@ -923,7 +956,7 @@ class LLMRunner:
               will_replay = slot_jit.cnt >= 2
               out = slot_jit(inp, temp_pf, sp_b).realize()
             prev_replayed[s] = will_replay
-            start_pos += pipe_cs
+            start_pos += n_t
             if self.recurrent: self._cached_tokens = list(tokens[:start_pos])
         else:
           n_toks = min(chunk_size, end - start_pos)
@@ -1599,6 +1632,9 @@ class RunnerAdapter:
     self.n_slots = runner.n_slots
     self.max_context = runner.max_context
     self.prefill_chunk: int = int(getattr(runner, "prefill_chunk", 256 if getattr(runner, "is_sharded", False) else 512))
+    pipe_ov = getattr(runner, "_pipe_stages", 1) >= 2 and self.prefill_chunk >= 1024 and not getattr(runner, "is_sharded", False)
+    self.decode_prefill_chunk: int|None = 1024 if pipe_ov else None
+    self.decode_burst: int|None = 12 if pipe_ov else None
     self.free_slots: list[int] = list(range(runner.n_slots))
     self.active: dict[int, SchedulerRequest] = {}
     self.batch_decode_calls: int = 0

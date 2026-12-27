@@ -840,7 +840,13 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
                else RunnerAdapter(self.model, ram_cache_bytes=self.cache_ram_bytes))
     self._adapter = adapter
     pf_chunk = self.prefill_chunk if self._explicit_prefill_chunk is not None else int(getattr(adapter, "prefill_chunk", self.prefill_chunk))
-    sched = Scheduler(adapter, prefill_chunk=pf_chunk, is_end=self.tok.is_end, prefill_zero=True, decode_burst=self.decode_burst)
+    dec_pf_chunk = (int(os.environ["SCHED_DECODE_PREFILL_CHUNK"]) if "SCHED_DECODE_PREFILL_CHUNK" in os.environ
+                    else getattr(adapter, "decode_prefill_chunk", None))
+    dec_burst = (self.decode_burst if self.decode_burst is not None else
+                 (int(os.environ["SCHED_DECODE_BURST"]) if "SCHED_DECODE_BURST" in os.environ
+                  else getattr(adapter, "decode_burst", None)))
+    sched = Scheduler(adapter, prefill_chunk=pf_chunk, is_end=self.tok.is_end, prefill_zero=True,
+                      decode_burst=dec_burst, decode_prefill_chunk=dec_pf_chunk)
     tracked: dict[Request, _ParallelReqMeta] = {}
     media_queue: list[Request] = []
     deferred_text: list[Request] = []

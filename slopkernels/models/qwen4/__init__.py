@@ -1822,7 +1822,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   vision_kernels = (K.gfx900_gemm_dense, K.gfx900_vit_flash_attn) if tgt == (9, 0, 0) else None
   n_pipe_stages = len(stages) if pipe_stage_fxns is not None else (len(unique_devs) if amd_pipe else 1)
   p_out_dev = out_dev if amd_pipe else None
-  default_pf_chunk = max_cs if (tgt == (9, 0, 0) and sharded) else (256 if sharded else 512)
+  pipe_pf_chunk = 512 * max(n_pipe_stages + 1, 4) if (amd_pipe and n_pipe_stages >= 2 and 512 in cs_list) else 512
+  default_pf_chunk = max_cs if (tgt == (9, 0, 0) and sharded) else (256 if sharded else pipe_pf_chunk)
   def _bank_kv_specs(b:_SlotBank) -> list[KVCacheSliceSpec]:
     if use_paged_kv:
       return [*(KVCacheSliceSpec(shared_kvs[i], 3, PAGE_SIZE) for i in sorted(shared_kvs)),
