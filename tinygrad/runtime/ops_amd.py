@@ -393,11 +393,14 @@ def mec_exec(ctx:MECCtx, call:UOp, prg:UOp) -> list[sint]:
   pkts += wreg(gc.regCOMPUTE_PGM_LO, prog_addr >> 8)
   pkts += wreg(gc.regCOMPUTE_PGM_RSRC1, data.rsrc1, data.rsrc2)
   if gc.version[0] != 9 or gc.version >= (9, 4, 0): pkts += wreg(gc.regCOMPUTE_PGM_RSRC3, data.rsrc3)
-  pkts += wreg(gc.regCOMPUTE_RESTART_X, 0, 0, 0)
   pkts += wreg(gc.regCOMPUTE_USER_DATA_0, *user_regs)
-  pkts += wreg(gc.regCOMPUTE_RESOURCE_LIMITS, gc.regCOMPUTE_RESOURCE_LIMITS.encode(waves_per_sh=getenv("WAVES_PER_SH")))
   global_size, local_size = prg.arg.launch_dims(call)
-  pkts += wreg(gc.regCOMPUTE_START_X, 0, 0, 0, *local_size, 0, 0)
+  if getenv("AMD_PM4_FAST_EXEC", 1):
+    pkts += wreg(gc.regCOMPUTE_NUM_THREAD_X, *local_size)
+  else:
+    pkts += wreg(gc.regCOMPUTE_RESTART_X, 0, 0, 0)
+    pkts += wreg(gc.regCOMPUTE_RESOURCE_LIMITS, gc.regCOMPUTE_RESOURCE_LIMITS.encode(waves_per_sh=getenv("WAVES_PER_SH")))
+    pkts += wreg(gc.regCOMPUTE_START_X, 0, 0, 0, *local_size, 0, 0)
   pkts += pkt3(pm4.PACKET3_DISPATCH_DIRECT, *global_size, dispatch_init)
   if sqtt_on(): pkts += pkt3(pm4.PACKET3_EVENT_WRITE, pm4.EVENT_TYPE(import_soc(gc.version).THREAD_TRACE_MARKER) | pm4.EVENT_INDEX(0))
   if pmc_on() or sqtt_on():
@@ -429,11 +432,17 @@ def mec_release(ctx:MECCtx, address:UOp, value, data_sel:int, int_sel:int, cache
 
 def mec_start(ctx:MECCtx) -> list[sint]:
   pkts = acquire_mem(ctx.gc, gli=0, gl2=0)
+  if getenv("AMD_PM4_FAST_EXEC", 1):
+    pkts += wreg(ctx.gc.regCOMPUTE_RESTART_X, 0, 0, 0)
+    pkts += wreg(ctx.gc.regCOMPUTE_RESOURCE_LIMITS, ctx.gc.regCOMPUTE_RESOURCE_LIMITS.encode(waves_per_sh=getenv("WAVES_PER_SH")))
+    pkts += wreg(ctx.gc.regCOMPUTE_START_X, 0, 0, 0, 1, 1, 1, 0, 0)
   if ctx.xccs > 1: # every xcc runs the ring and takes its thread groups of a dispatch. kfd leaves that unset on a pm4 queue
     pkts += wreg(ctx.gc.regCOMPUTE_TG_CHUNK_SIZE, 1)
     xcc_id = AMDReg("regCOMPUTE_CURRENT_LOGIC_XCC_ID", 0xe25, 0, {}, ctx.gc.bases)
     for xcc in range(ctx.xccs): pkts += pred_exec(ctx.xccs, 1 << xcc, wreg(xcc_id, xcc))
   return pkts + pmc_start(ctx.devs[0]) if pmc_on() else pkts
+
+def _is_timeline(sig:UOp) -> bool: return (b:=sig.base).op is Ops.EXTERN and b.arg.name == "timeline"
 
 class MECRenderer(QueueRenderer):
   isel_matcher = PatternMatcher([
@@ -445,7 +454,9 @@ class MECRenderer(QueueRenderer):
     (UPat.native("timestamp").call(UPat.var("sig")), lambda ctx, sig: mec_release(ctx, sig.getaddr(ctx.devs) + UOp.const(8, dtypes.uint64), 0,
      pm4.data_sel__mec_release_mem__send_gpu_clock_counter, pm4.int_sel__mec_release_mem__none)),
     (UPat.var("sig").index(UPat.const(0)).store(UPat.var("val")), lambda ctx, sig, val: mec_release(ctx, sig.getaddr(ctx.devs), val,
-     pm4.data_sel__mec_release_mem__send_32_bit_low, pm4.int_sel__mec_release_mem__send_interrupt_after_write_confirm, cache_flush=True)),
+     pm4.data_sel__mec_release_mem__send_32_bit_low,
+     pm4.int_sel__mec_release_mem__send_interrupt_after_write_confirm if _is_timeline(sig) else pm4.int_sel__mec_release_mem__none,
+     cache_flush=True)),
   ])
   def ctx(self, q:UOp) -> MECCtx: return MECCtx((q.device,), gc_for(q.device), xccs_for(q.device), itertools.count())
 
@@ -492,7 +503,7 @@ def sdma_timestamp(devs:tuple[str, ...], signal:UOp) -> list[sint]:
 def sdma_signal(devs:tuple[str, ...], signal:UOp, value:UOp) -> list[sint]:
   sdma = sdma_for(devs[0])
   op = sdma.SDMA_OP_FENCE | (sdma.SDMA_PKT_FENCE_HEADER_MTYPE(3) if gc_for(devs[0]).version[0] != 9 else 0)
-  return [op, signal.getaddr(devs), value.cast(dtypes.uint32), sdma.SDMA_OP_TRAP, 0]
+  return [op, signal.getaddr(devs), value.cast(dtypes.uint32)] + ([sdma.SDMA_OP_TRAP, 0] if _is_timeline(signal) else [])
 
 pm_sdma = PatternMatcher([
   (UPat(Ops.CALL, src=(UPat(Ops.STORE, name="st"), UPat(name="dst"), UPat(name="src")), allow_any_len=True),
@@ -588,7 +599,7 @@ class KFDIface:
       ip_hw = [(id2ip[int(hwid)], int(hwid)) for hwid in FileIOInterface(ip_base).listdir() if hwid.isnumeric() and int(hwid) in id2ip]
       self.ip_versions = {ip:tuple(int(FileIOInterface(f'{ip_base}/{hw}/0/{part}').read()) for part in ['major','minor','revision']) for ip,hw in ip_hw}
     elif self.props['gfx_target_version'] == 90000:
-      self.ip_versions = {am.GC_HWIP: (9, 0, 1), am.SDMA0_HWIP: (4, 0, 0), am.NBIF_HWIP: (6, 1, 0)}
+      self.ip_versions = {am.GC_HWIP: (9, 0, 1), am.SDMA0_HWIP: (4, 0, 0), am.SDMA1_HWIP: (4, 0, 0), am.NBIF_HWIP: (6, 1, 0)}
     else: raise FileNotFoundError(ip_base)
     self.drm_fd = FileIOInterface(f"/dev/dri/renderD{self.props['drm_render_minor']}", os.O_RDWR)
 
@@ -611,13 +622,13 @@ class KFDIface:
       buf = addr = cpu_addr or FileIOInterface.anon_mmap(0, size, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED | mmap.MAP_ANONYMOUS, 0)
     else: buf, addr = 0, FileIOInterface.anon_mmap(0, size, 0, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS | MAP_NORESERVE, 0)
 
-    for attempt in range(16):
+    for _attempt in range(16):
       try:
         mem = kfd.AMDKFD_IOC_ALLOC_MEMORY_OF_GPU(self.kfd, va_addr=addr, size=size, gpu_id=self.gpu_id, flags=flags, mmap_offset=buf)
         break
       except OSError as e:
-        if e.errno in (errno.EAGAIN, errno.EINTR) and attempt < 15:
-          time.sleep(0.001 * (attempt + 1))
+        if e.errno in (errno.EAGAIN, errno.EINTR) and _attempt < 15:
+          time.sleep(0.01 * (_attempt + 1))
           continue
         if e.errno == errno.EINVAL and (flags & kfd.KFD_IOC_ALLOC_MEM_FLAGS_VRAM) and cpu_access:
           raise MemoryError("Cannot allocate host-visible VRAM. Ensure the resizable BAR option is enabled on your system.") from e
