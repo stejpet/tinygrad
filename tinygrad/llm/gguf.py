@@ -326,7 +326,7 @@ class GGUFPackedTable:
   """
   Quantized rows mmapped from the GGUF file: `write` copies rows into host memory slots, `read` decodes the slots on device.
   """
-  __slots__ = ("data", "width", "typ", "row_bytes", "table", "rows")
+  __slots__ = ("data", "width", "typ", "row_bytes", "table", "rows", "_rows_ref", "_rows_mv")
   def __init__(self, entry:tuple[Tensor, tuple[int, ...], int]):
     data, (n_rows, self.width), self.typ = entry
     self.data, self.row_bytes, self.table = data, data.nbytes() // n_rows, data._buffer().as_memoryview(allow_zero_copy=True)
@@ -345,7 +345,10 @@ class GGUFPackedTable:
           threading.Thread(target=_warm_ple_table, args=(filename, mem, off_a, length), daemon=True).start()
   def write(self, start:int, ids:list[list[int]], slots:int):
     if not hasattr(self, "rows"): self.rows = Tensor.empty(slots, len(ids[0]), self.row_bytes, dtype=dtypes.uint8, device="CPU").realize()
-    rows, rb = self.rows._buffer().as_memoryview(allow_zero_copy=True), self.row_bytes
+    if getattr(self, "_rows_ref", None) is not self.rows:
+      self._rows_ref = self.rows
+      self._rows_mv = self.rows._buffer().as_memoryview(allow_zero_copy=True)
+    rows, rb = self._rows_mv, self.row_bytes
     rows[start*len(ids[0])*rb:(start+len(ids))*len(ids[0])*rb] = b"".join(self.table[i*rb:(i+1)*rb] for slot in ids for i in slot)
   def read(self, start:int|UOp, n:int, device:str|tuple[str, ...]|None) -> Tensor:
     return ggml_data_to_tensor(self.rows[start:start+n].to(device).flatten(), n*int(self.rows.shape[1])*self.width, self.typ)

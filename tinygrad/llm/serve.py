@@ -335,8 +335,11 @@ class Handler(VizHandler):
       for r in source:
         if isinstance(r, str): self.wfile.write(r.encode("utf-8"))
         else:
-          if isinstance(r, dict) and "error" in r: errored = True
-          self.wfile.write(f"data: {json.dumps({k:v for k, v in r.items() if not k.startswith('_')})}\n\n".encode("utf-8"))
+          if isinstance(r, dict):
+            if "error" in r: errored = True
+            payload = {k:v for k, v in r.items() if not k.startswith('_')} if any(k.startswith('_') for k in r) else r
+          else: payload = r
+          self.wfile.write(f"data: {json.dumps(payload)}\n\n".encode("utf-8"))
         self.wfile.flush()
       if not errored:
         self.wfile.write(b"data: [DONE]\n\n")
@@ -451,11 +454,12 @@ class Handler(VizHandler):
     filter_stop = _make_stop_filter(req.stop)
     stopped = False
     tool_call_count = 0
-    last_emit = time.monotonic()
+    use_ping = bool(ping_interval and ping_interval > 0)
+    last_emit = time.monotonic() if use_ping else 0.0
     def emit_tool_calls(final:bool=False):
       nonlocal tool_call_count, last_emit
       for raw, inner in router.pop_tool_calls(final=final):
-        last_emit = time.monotonic()
+        if use_ping: last_emit = time.monotonic()
         if (parsed := parse_tool_call(inner, tool_schemas)) is None:
           stderr_log(f"{colored('failed to parse tool call', 'red')}: {inner[:200]}\n")
           yield chunk({"content":raw})  # don't silently drop output the client can't use
@@ -467,9 +471,9 @@ class Handler(VizHandler):
           yield chunk({"tool_calls":[tc]})
     self.server.waiting.put(req)
     yield chunk({"role":"assistant", "content":""})
-    last_emit = time.monotonic()
+    if use_ping: last_emit = time.monotonic()
     while True:
-      if ping_interval and ping_interval > 0:
+      if use_ping:
         try: next_id = req.out.get(timeout=ping_interval)
         except queue.Empty:
           yield ": keep-alive\n\n"
@@ -485,13 +489,13 @@ class Handler(VizHandler):
           for field, delta in router.route(piece):
             emitted = True
             if field == "reasoning_content": has_reasoning = True
-            last_emit = time.monotonic()
+            if use_ping: last_emit = time.monotonic()
             yield chunk({field:delta})
           for tc_chunk in emit_tool_calls(final=False):
             emitted = True
             yield tc_chunk
       if has_reasoning or (not emitted and router.mode == "reasoning"): reasoning_tokens += 1
-      if not emitted and ping_interval and ping_interval > 0 and time.monotonic() - last_emit >= ping_interval:
+      if not emitted and use_ping and time.monotonic() - last_emit >= ping_interval:
         yield ": keep-alive\n\n"
         last_emit = time.monotonic()
     if req.error is not None:
@@ -883,6 +887,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     def _check_tracked() -> None:
       now = time.perf_counter()
       busy = set()
+      stopped_any = False
       for req, meta in list(tracked.items()):
         if meta.slot is None and req.state is not None and hasattr(req.state, "slot"):
           meta.slot = req.state.slot
@@ -900,6 +905,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
             meta.stop_tail += meta.stop_dec(tid)
             if any(s in meta.stop_tail for s in req.stop):
               sched._finish(req, keep=True, reason="stop")
+              stopped_any = True
               break
             if len(meta.stop_tail) > meta.max_stop: meta.stop_tail = meta.stop_tail[-meta.max_stop:]
           meta.stop_checked = len(req.generated)
@@ -921,9 +927,10 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
                      f"out:{n:5d}  {colored('--', 'BLACK')}  {colored(total, 'red') if not finished else total}\n")
           if req.error is not None: traceback.print_exception(type(req.error), req.error, req.error.__traceback__)
       for i in range(self.n_slots): self._slot_busy[i] = i in busy
-      sched.pending = [r for r in sched.pending if not r.done]
-      sched.filling = [r for r in sched.filling if not r.done]
-      sched.decoding = [r for r in sched.decoding if not r.done]
+      if stopped_any:
+        sched.pending = [r for r in sched.pending if not r.done]
+        sched.filling = [r for r in sched.filling if not r.done]
+        sched.decoding = [r for r in sched.decoding if not r.done]
 
     while not shutting_down:
       if sched.idle and not media_queue and not deferred_text:

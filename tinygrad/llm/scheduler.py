@@ -33,6 +33,9 @@ class Request:
 
   @property
   def history(self) -> list[int]: return self.ids + self.generated
+  def token_at(self, pos:int) -> int:
+    n_ids = len(self.ids)
+    return self.ids[pos] if pos < n_ids else self.generated[pos - n_ids]
   @property
   def prefill_target(self) -> int:
     # On resume, replay everything except the last emitted token; decode consumes that token next.
@@ -212,7 +215,7 @@ class Scheduler:
               else: self.filling.append(req)
       changed = True
 
-    changed |= self._cancel_disconnected()
+    if prefill_tokens > 0: changed |= self._cancel_disconnected()
     self.decoding = [r for r in self.decoding if not r.done]
     rows = [r for r in decode_rows if not r.done] if do_decode else []
     decode_count = 0

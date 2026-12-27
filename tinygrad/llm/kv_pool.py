@@ -20,6 +20,7 @@ class PageManager:
     self._free: list[int] = list(range(num_pages - 1, -1, -1))
     self.refcount: list[int] = [0] * num_pages
     self.block_tables: dict[int, list[int]] = {}
+    self.version: int = 0
 
   @property
   def num_free_pages(self) -> int: return len(self._free)
@@ -80,6 +81,7 @@ class PageManager:
       raise MemoryError(f"insufficient KV pages for slot {slot}: need {missing}, free {len(self._free)}")
     for _ in range(missing):
       tbl.append(self._alloc_page())
+    self.version += 1
     return tbl
 
   def share_prefix_pages(self, dst_slot:int, pages:Sequence[int]) -> list[int]:
@@ -90,6 +92,7 @@ class PageManager:
     for pg in pages: self.retain_page(pg)
     tbl = list(pages)
     self.block_tables[dst_slot] = tbl
+    self.version += 1
     return tbl
 
   def truncate_slot(self, slot:int, keep_tokens:int) -> int:
@@ -98,9 +101,11 @@ class PageManager:
     if not tbl: return 0
     keep_pages = self.logical_pages_for_tokens(keep_tokens)
     freed = 0
+    mutated = len(tbl) > keep_pages
     while len(tbl) > keep_pages:
       if self.release_page(tbl.pop()): freed += 1
     if not tbl: self.block_tables.pop(slot, None)
+    if mutated: self.version += 1
     return freed
 
   def free_slot(self, slot:int) -> int:
@@ -110,6 +115,7 @@ class PageManager:
     freed = 0
     for pg in tbl:
       if self.release_page(pg): freed += 1
+    self.version += 1
     return freed
 
   def unique_pages(self, slot:int) -> int:

@@ -7,6 +7,7 @@ import numpy as np
 from tinygrad import Device, Tensor, UOp, dtypes
 from tinygrad.device import Buffer, BufferSpec
 from tinygrad.engine.jit import TinyJit, _TinyJit
+from tinygrad.engine.realize import link_linear
 from tinygrad.helpers import Context, ContextVar, getenv
 from tinygrad.nn.state import get_state_dict
 from tinygrad.uop.ops import Ops
@@ -14,6 +15,7 @@ from tinygrad.llm.kv_pool import KVCacheSliceSpec, PageManager, RamPrefixCache, 
 from tinygrad.llm.scheduler import Request as SchedulerRequest, StepResult
 
 PIPE_OVERLAP = ContextVar("PIPE_OVERLAP", 1)
+PIPE_OVERLAP_256_MAX = ContextVar("PIPE_OVERLAP_256_MAX", 3072)
 MTP_ADAPTIVE = ContextVar("MTP_ADAPTIVE", 1)
 MTP_COST_RATIO = ContextVar("MTP_COST_RATIO", 0.0)
 
@@ -22,11 +24,16 @@ def sample_logits(logits:np.ndarray, temperature:float=0.0, top_k:int=0, top_p:f
   if isinstance(logits, np.ndarray) and logits.dtype == np.uint32 and logits.ndim == 2 and logits.shape[0] == 2:
     vals = logits[0].view(np.float32)
     idxs = logits[1].view(np.int32)
+    if temperature <= 0.0 or top_k == 1 or top_p <= 0.0 or min_p >= 1.0:
+      bi = int(np.argmax(vals))
+      if math.isfinite(float(vals[bi])): return int(idxs[bi])
+      valid = np.isfinite(vals) & (vals > -1e37)
+      if not np.any(valid): return int(idxs[bi])
+      vals, idxs = vals[valid], idxs[valid]
+      return int(idxs[int(np.argmax(vals))])
     valid = np.isfinite(vals) & (vals > -1e37)
     if not np.any(valid): return int(idxs[int(np.argmax(vals))])
     vals, idxs = vals[valid], idxs[valid]
-    if temperature <= 0.0 or top_k == 1 or top_p <= 0.0 or min_p >= 1.0:
-      return int(idxs[int(np.argmax(vals))])
     max_l = float(vals.max())
     if 0 < top_k < vals.size:
       part = np.argpartition(vals, -top_k)[-top_k:]
@@ -144,19 +151,20 @@ def _snapshot_states(states:list[Tensor]) -> list[list[memoryview]]:
   return [[memoryview(bytearray(c._buffer().as_memoryview(allow_zero_copy=True))) if c is not None else out[i][j]  # type: ignore[misc]
            for j, c in enumerate(crow)] for i, crow in enumerate(cpu)]
 
-def _restore_states(states:list[Tensor], snap:list[list[memoryview]]) -> None:
-  by_dev: dict[Any, list[tuple[Buffer, int, memoryview, int]]] = {}
+def _restore_states(states:list[Tensor], snap:list[list[memoryview]], *, by_dev:dict[Any, list[tuple[Buffer, int, memoryview, int]]]|None=None) -> None:
+  own = by_dev is None
+  if by_dev is None: by_dev = {}
   for t, bufs_mv in zip(states, snap):
     for b, mv in zip(_tensor_buffers(t), bufs_mv):
       b.ensure_allocated()
       if (host := b._host_mv()) is not None:
-        b.allocator.dev.synchronize()
+        if own: b.allocator.dev.synchronize()
         host[:] = mv
       elif _dev_can_batch_copy(dev := Device[b.device]):
         by_dev.setdefault(dev, []).append((b, 0, mv, b.nbytes))
       else:
         b.copy_from(Buffer("NPY", b.nbytes, opaque=mv))
-  if by_dev: _run_batch_copy_host(by_dev, to_device=True)
+  if own and by_dev: _run_batch_copy_host(by_dev, to_device=True)
 
 def _sync_devices(tensors:Sequence[Tensor]) -> None:
   seen: set[str] = set()
@@ -258,12 +266,14 @@ def _read_kv_slices(kv_specs:Sequence[KVCacheSliceSpec], *, n_tokens:int, pages:
   return blobs, total_bytes
 
 def _write_kv_slices(kv_specs:Sequence[KVCacheSliceSpec], blobs:Sequence[Sequence[memoryview]], *,
-                     entry_tokens:int, entry_pages:int, restore_tokens:int, dst_pages:Sequence[int]) -> None:
+                     entry_tokens:int, entry_pages:int, restore_tokens:int, dst_pages:Sequence[int],
+                     by_dev:dict[Any, list[tuple[Buffer, int, memoryview, int]]]|None=None, sync:bool=True) -> None:
   if not kv_specs or not blobs: return
   tensors = [s.tensor for s in kv_specs]
-  _sync_devices(tensors)
+  if sync: _sync_devices(tensors)
   runs = coalesce_page_runs(dst_pages)
-  by_dev: dict[Any, list[tuple[Buffer, int, memoryview, int]]] = {}
+  own = by_dev is None
+  if by_dev is None: by_dev = {}
   for spec, shard_blobs in zip(kv_specs, blobs):
     for b, mv in zip(_tensor_buffers(spec.tensor), shard_blobs):
       b.ensure_allocated()
@@ -311,8 +321,8 @@ def _write_kv_slices(kv_specs:Sequence[KVCacheSliceSpec], blobs:Sequence[Sequenc
           for o in range(outer):
             vb = b.view(copy_b, o * slice_stride).ensure_allocated()
             vb.copy_from(Buffer("NPY", copy_b, opaque=mv[o * entry_stride:o * entry_stride + copy_b]))
-  if by_dev: _run_batch_copy_host(by_dev, to_device=True)
-  _sync_devices(tensors)
+  if own and by_dev: _run_batch_copy_host(by_dev, to_device=True)
+  if sync: _sync_devices(tensors)
 
 def _cands_dist(cands:np.ndarray, temperature:float=0.0, top_k:int=0, top_p:float=1.0, min_p:float=0.0) -> tuple[np.ndarray, np.ndarray]:
   vals = cands[0].view(np.float32)
@@ -369,10 +379,82 @@ class _HostArray:
   def numpy(self) -> np.ndarray: return self._arr
   def numel(self) -> int: return int(self._arr.size)
 
+_NP_DTYPE_MAP = {dtypes.uint32: np.uint32, dtypes.float32: np.float32, dtypes.int32: np.int32}
+
+def _fast_host_numpy(t:Any, rows:int|None=None) -> np.ndarray:
+  """Zero-copy host-mapped read bypassing Tensor._buffer()/contiguous().realize() on AMD/CPU."""
+  if isinstance(t, _HostArray): return t._arr[:rows] if rows is not None else t._arr
+  sb = t.uop.storage_base
+  if (t.uop.is_realized and sb.op is Ops.BUFFER and isinstance(t.device, str)
+      and (hmv := sb.buffer._host_mv()) is not None and (np_dt := _NP_DTYPE_MAP.get(t.dtype)) is not None
+      and (off := t.uop.contiguous_view_offset()) is not None):
+    Device[t.device].synchronize()
+    sh = tuple(int(x) for x in t.shape)
+    if rows is not None and len(sh) >= 1 and 0 <= rows <= sh[0]: sh = (rows, *sh[1:])
+    return np.frombuffer(hmv, dtype=np_dt, count=int(math.prod(sh)), offset=off).reshape(sh).copy()
+  arr = t.numpy()
+  return arr[:rows] if rows is not None else arr
+
+def _fast_host_int(t:Any) -> int:
+  if isinstance(t, int): return int(t)
+  sb = t.uop.storage_base
+  if (t.uop.is_realized and sb.op is Ops.BUFFER and isinstance(t.device, str)
+      and (hmv := sb.buffer._host_mv()) is not None and t.dtype == dtypes.int32
+      and (off := t.uop.contiguous_view_offset()) is not None):
+    Device[t.device].synchronize()
+    return int(hmv[off:off + 4].cast("i")[0])
+  return int(t.item())
+
+def _fast_cands_argmax(cands:np.ndarray) -> int:
+  vals = cands[0].view(np.float32)
+  idxs = cands[1].view(np.int32)
+  bi = int(np.argmax(vals))
+  if math.isfinite(float(vals[bi])): return int(idxs[bi])
+  valid = np.isfinite(vals) & (vals > -1e37)
+  if not np.any(valid): return int(idxs[bi])
+  vals, idxs = vals[valid], idxs[valid]
+  return int(idxs[int(np.argmax(vals))])
+
+class _ReqSeq:
+  """Zero-copy sequence view over `req.ids + req.generated` for O(1) decode token/window access."""
+  __slots__ = ("_ids", "_gen", "_n_ids")
+  def __init__(self, ids:list[int], gen:list[int]):
+    self._ids, self._gen, self._n_ids = ids, gen, len(ids)
+  def __len__(self) -> int: return self._n_ids + len(self._gen)
+  def __getitem__(self, key):
+    if isinstance(key, slice):
+      start, stop, step = key.indices(self._n_ids + len(self._gen))
+      if step == 1:
+        if stop <= self._n_ids: return self._ids[start:stop]
+        if start >= self._n_ids: return self._gen[start - self._n_ids:stop - self._n_ids]
+        return self._ids[start:] + self._gen[:stop - self._n_ids]
+      return [self[i] for i in range(start, stop, step)]
+    if key < 0: key += self._n_ids + len(self._gen)
+    return self._ids[key] if key < self._n_ids else self._gen[key - self._n_ids]
+
+def _req_tok_at(req:SchedulerRequest, pos:int) -> int:
+  n_ids = len(req.ids)
+  return req.ids[pos] if pos < n_ids else req.generated[pos - n_ids]
+
 def _realize_ret(x):
-  if isinstance(x, (tuple, list)): Tensor.realize(*(t for t in x if isinstance(t, Tensor)))
-  elif isinstance(x, Tensor): x.realize()
+  if isinstance(x, (tuple, list)):
+    unrealized = [t for t in x if isinstance(t, Tensor) and not t.uop.is_realized]
+    if unrealized: Tensor.realize(*unrealized)
+  elif isinstance(x, Tensor) and not x.uop.is_realized: x.realize()
   return x
+
+def _prelink_jit(j:Any) -> bool:
+  """Pre-links a captured _TinyJit without GPU execution, sharing its configured _scratch_pool."""
+  if not isinstance(j, _TinyJit) or j.captured is None or j._linked is not None: return False
+  linear, expected, held, _ = j.captured.src
+  n_in = max((u.arg.slot for u in expected.toposort() if u.op is Ops.EXTERN and u.arg.name is None), default=-1) + 1
+  for u in linear.toposort():
+    if u.op is Ops.EXTERN and u.arg.name is None:
+      idx = u.arg.slot - n_in
+      if not (0 <= idx < len(held.src)) or held.src[idx].as_extern(u.arg.slot) is not u:
+        return False
+  j._linked = link_linear(linear, [UOp(Ops.NOOP)] * n_in + list(held.src), scratch_pool=j._scratch_pool)
+  return True
 
 class MTPBundle:
   def __init__(self, max_draft:int, draft_jits:dict[int, _TinyJit], draft_chain_jit:_TinyJit|None,
@@ -565,6 +647,10 @@ class LLMRunner:
     self._sb_pos_bufs: dict[int, Tensor] = {}
     self._sb_bt_bufs: dict[int, Tensor] = {}
     self._sb_temp_bufs: dict[int, Tensor] = {}
+    self._sb_bt_last: dict[int, tuple[int, tuple[int, ...]]] = {}
+    self._sb_sid_last: dict[int, tuple[int, ...]] = {}
+    self._sb_temp_last: dict[int, tuple[float, ...]] = {}
+    self._v_start_pos = UOp.variable("start_pos", 0, max(max_context - 1, 1))
     self.is_sharded: bool = any(isinstance(w.device, tuple) for w in weights.values()) or (
       self._slot_runners is not None and any(getattr(sr, "is_sharded", False) for sr in self._slot_runners))
     self.prefill_chunk: int = int(prefill_chunk) if prefill_chunk is not None else (256 if self.is_sharded else 512)
@@ -666,13 +752,15 @@ class LLMRunner:
   def _pipe_overlap_cs(self, chunk_size:int, remaining:int|None=None) -> int|None:
     if not PIPE_OVERLAP.value or self._pipe_stages < 2 or not self._caches: return None
     rem = self.max_context - 1 if remaining is None else min(remaining, self.max_context - 1)
-    for cs in (512, 256):
+    use_stages = self._pipe_stage_fxns is not None or bool(self._pipe_stage_jits)
+    cs_256_max = int(PIPE_OVERLAP_256_MAX.value)
+    order = (256, 512) if (cs_256_max > 0 and rem <= cs_256_max) else (512, 256)
+    for cs in order:
       if cs <= chunk_size and cs in self._buckets:
-        has_stages = self._pipe_stage_fxns is not None or cs in self._pipe_stage_jits
-        min_rem = (cs + 1) if has_stages else (2 * cs)
-        if rem >= min_rem and (has_stages or cs in self._pipe_jits or self.jits[cs].fxn is not None): return cs
-        # Prefer warmed serial jits[512] over compiling an unwarmed pipe_stage_jits[256] when <= 512 tokens fit in one chunk.
-        if cs == 512 and has_stages and 256 not in self._pipe_stage_jits: return None
+        if use_stages:
+          if (cs in self._pipe_stage_jits or self._pipe_stage_fxns is not None) and rem >= cs + 1: return cs
+        else:
+          if rem >= 2 * cs and (cs in self._pipe_jits or self.jits[cs].fxn is not None): return cs
     return None
 
   def _pipe_scratch_pool(self, slot_idx:int) -> dict:
@@ -790,11 +878,12 @@ class LLMRunner:
       buf_t.uop.buffer.copy_from(Buffer("NPY", 4 * k, opaque=memoryview(array.array("i", toks)).cast("B")))
     return buf_t
 
-  def _sb_i32_tensor(self, cache:dict[int, Tensor], key:int, shape:tuple[int, ...], vals:list[int]|array.array) -> Tensor:
-    arr = vals if isinstance(vals, array.array) else array.array("i", vals)
-    n = len(arr)
-    if Device.DEFAULT == "NULL": return Tensor(list(arr), dtype=dtypes.int32).reshape(shape)
+  def _sb_i32_tensor(self, cache:dict[int, Tensor], key:int, shape:tuple[int, ...], vals:list[int]|array.array,
+                     last_cache:dict[int, tuple[int, ...]]|None=None) -> Tensor:
+    if Device.DEFAULT == "NULL": return Tensor(list(vals), dtype=dtypes.int32).reshape(shape)
     if (buf_t := cache.get(key)) is None:
+      arr = vals if isinstance(vals, array.array) else array.array("i", vals)
+      n = len(arr)
       if Device.DEFAULT.split(":")[0] == "AMD":
         b = Buffer(Device.DEFAULT, 4 * n, options=BufferSpec(host=True, uncached=True, cpu_access=True)).allocate()
         b._host_mv()[:] = memoryview(arr).cast("B")
@@ -802,47 +891,80 @@ class LLMRunner:
       else:
         buf_t = Tensor(list(arr), dtype=dtypes.int32).reshape(shape).realize()
       cache[key] = buf_t
-    elif (hmv := buf_t.uop.buffer._host_mv()) is not None:
-      hmv[:] = memoryview(arr).cast("B")
+      if last_cache is not None: last_cache[key] = tuple(vals)
+      return buf_t
+    if last_cache is not None:
+      tvals = tuple(vals)
+      if last_cache.get(key) == tvals: return buf_t
+      last_cache[key] = tvals
+    if (hmv := buf_t.uop.buffer._host_mv()) is not None:
+      if len(vals) <= 8:
+        imv = hmv.cast("i")
+        for idx_v, v in enumerate(vals): imv[idx_v] = v
+      else:
+        arr = vals if isinstance(vals, array.array) else array.array("i", vals)
+        hmv[:] = memoryview(arr).cast("B")
     else:
-      buf_t.uop.buffer.copy_from(Buffer("NPY", 4 * n, opaque=memoryview(arr).cast("B")))
+      arr = vals if isinstance(vals, array.array) else array.array("i", vals)
+      buf_t.uop.buffer.copy_from(Buffer("NPY", 4 * len(arr), opaque=memoryview(arr).cast("B")))
     return buf_t
 
   def _sb_bt_tensor(self, B_pad:int, sid_pad:list[int]) -> Tensor:
     n = B_pad * self.max_pages
+    pm = self.page_manager
+    assert pm is not None
+    bt_key = (pm.version, tuple(sid_pad))
     if Device.DEFAULT == "NULL" or Device.DEFAULT.split(":")[0] != "AMD":
+      if Device.DEFAULT != "NULL" and (buf_t := self._sb_bt_bufs.get(B_pad)) is not None and self._sb_bt_last.get(B_pad) == bt_key:
+        return buf_t
       bt_arr = array.array("i", [0]) * n
-      self.page_manager.fill_block_table_buf(sid_pad, bt_arr, max_pages=self.max_pages)
-      return self._sb_i32_tensor(self._sb_bt_bufs, B_pad, (B_pad, self.max_pages), bt_arr)
+      pm.fill_block_table_buf(sid_pad, bt_arr, max_pages=self.max_pages)
+      buf_t = self._sb_i32_tensor(self._sb_bt_bufs, B_pad, (B_pad, self.max_pages), bt_arr)
+      if Device.DEFAULT != "NULL": self._sb_bt_last[B_pad] = bt_key
+      return buf_t
     if (buf_t := self._sb_bt_bufs.get(B_pad)) is None:
       b = Buffer(Device.DEFAULT, 4 * n, options=BufferSpec(host=True, uncached=True, cpu_access=True)).allocate()
       b._host_mv()[:] = bytes(4 * n)
       buf_t = Tensor(UOp.from_buffer(b, dtypes.int32).reshape((B_pad, self.max_pages)))
       self._sb_bt_bufs[B_pad] = buf_t
-    hmv = buf_t.uop.buffer._host_mv().cast("i")
+    elif self._sb_bt_last.get(B_pad) == bt_key:
+      return buf_t
+    hmv_b = buf_t.uop.buffer._host_mv()
     for bi, sid in enumerate(sid_pad):
       if sid >= 0:
-        pages = self.page_manager.block_tables[sid]
-        base = bi * self.max_pages
-        for pi, pid in enumerate(pages): hmv[base + pi] = pid
+        pages = pm.block_tables[sid]
+        n_pg = min(len(pages), self.max_pages)
+        if n_pg > 0:
+          base_b = bi * self.max_pages * 4
+          hmv_b[base_b:base_b + n_pg * 4] = memoryview(array.array("i", pages[:n_pg])).cast("B")
+    self._sb_bt_last[B_pad] = bt_key
     return buf_t
 
-  def _sb_f32_tensor(self, cache:dict[int, Tensor], key:int, shape:tuple[int, ...], vals:list[float]) -> Tensor:
-    arr = array.array("f", [float(v) for v in vals])
-    n = len(arr)
-    if Device.DEFAULT == "NULL": return Tensor(list(arr), dtype=dtypes.float32).reshape(shape)
+  def _sb_f32_tensor(self, cache:dict[int, Tensor], key:int, shape:tuple[int, ...], vals:list[float],
+                     last_cache:dict[int, tuple[float, ...]]|None=None) -> Tensor:
+    fvals = tuple(float(v) for v in vals)
+    if Device.DEFAULT == "NULL": return Tensor(list(fvals), dtype=dtypes.float32).reshape(shape)
     if (buf_t := cache.get(key)) is None:
+      arr = array.array("f", fvals)
+      n = len(arr)
       if Device.DEFAULT.split(":")[0] == "AMD":
         b = Buffer(Device.DEFAULT, 4 * n, options=BufferSpec(host=True, uncached=True, cpu_access=True)).allocate()
         b._host_mv()[:] = memoryview(arr).cast("B")
         buf_t = Tensor(UOp.from_buffer(b, dtypes.float32).reshape(shape))
       else:
-        buf_t = Tensor(list(arr), dtype=dtypes.float32).reshape(shape).realize()
+        buf_t = Tensor(list(fvals), dtype=dtypes.float32).reshape(shape).realize()
       cache[key] = buf_t
-    elif (hmv := buf_t.uop.buffer._host_mv()) is not None:
-      hmv[:] = memoryview(arr).cast("B")
+      if last_cache is not None: last_cache[key] = fvals
+      return buf_t
+    if last_cache is not None:
+      if last_cache.get(key) == fvals: return buf_t
+      last_cache[key] = fvals
+    if (hmv := buf_t.uop.buffer._host_mv()) is not None:
+      fmv = hmv.cast("f")
+      for idx_v, v in enumerate(fvals): fmv[idx_v] = v
     else:
-      buf_t.uop.buffer.copy_from(Buffer("NPY", 4 * n, opaque=memoryview(arr).cast("B")))
+      arr = array.array("f", fvals)
+      buf_t.uop.buffer.copy_from(Buffer("NPY", 4 * len(arr), opaque=memoryview(arr).cast("B")))
     return buf_t
 
   def _tok1_tensor(self, tok:int) -> Tensor:
@@ -981,17 +1103,21 @@ class LLMRunner:
     assert out is not None
     return out
 
-  def decode_one(self, token:int, start_pos:int, history:list[int], temperature:float=0.0) -> Tensor:
+  def decode_one(self, token:int, start_pos:int, history:Sequence[int], temperature:float=0.0) -> Tensor:
     self._ensure_slot_pages(start_pos + 1)
     max_cs = self._buckets[-1] if self._buckets else 1
     for write in self.ple_writes: write(history, start_pos, 1, max_cs)
-    v_start_pos = UOp.variable("start_pos", 0, self.max_context - 1)
     inp = self._tok1_tensor(token)
     temp = self._temp_tensor(0, temperature)
     self._ring_hwm = max(self._ring_hwm, start_pos + 1)
+    prev_cached = self._cached_tokens
     if self.recurrent: self._cached_tokens = []
-    out = self(inp, (v_start_pos.bind(start_pos),), temp).realize()
-    self._cached_tokens = list(history[:start_pos + 1])
+    out = _realize_ret(self(inp, (self._v_start_pos.bind(start_pos),), temp))
+    if len(prev_cached) == start_pos:
+      prev_cached.append(token)
+      self._cached_tokens = prev_cached
+    else:
+      self._cached_tokens = list(history[:start_pos + 1])
     return out
 
   def decode_mtp_step(self, last_tok:int, start_pos:int, history:list[int], mtp_ctrl:_AdaptiveMTP,
@@ -1016,51 +1142,65 @@ class LLMRunner:
     if depth >= 2 and is_greedy and mtp.draft2_jits is not None:
       d12_out = _realize_ret(mtp.draft2_jits[k_catch](
         self._mtp_tok_tensor(d_in_toks), temp, v_start_pos.bind(d_pos), v_start_pos2.bind(start_pos + 1)))
-      use_cands = False
       if isinstance(d12_out, (tuple, list)):
-        draft_toks = [int(d12_out[0].item()), int(d12_out[1].item())]
+        draft_toks = [_fast_host_int(d12_out[0]), _fast_host_int(d12_out[1])]
       else:
-        draft_toks = [int(x) for x in d12_out.numpy().reshape(-1)[:2]]
+        d12_np = _fast_host_numpy(d12_out).reshape(-1)
+        draft_toks = [int(d12_np[0]), int(d12_np[1])]
     else:
       d1_out = _realize_ret(mtp.draft_jits[k_catch](self._mtp_tok_tensor(d_in_toks), temp, v_start_pos.bind(d_pos)))
-      use_cands = d1_out.dtype != dtypes.int32
-      if use_cands:
-        d1_idxs, d1_probs = _cands_dist(d1_out.numpy(), temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p)
-        d1_tok = _sample_from_dist(d1_idxs, d1_probs)
-        draft_toks.append(d1_tok)
-        draft_dists.append((d1_idxs, d1_probs))
+      d_use_cands = d1_out.dtype != dtypes.int32
+      if d_use_cands:
+        d1_np = _fast_host_numpy(d1_out)
+        if is_greedy:
+          d1_tok = _fast_cands_argmax(d1_np)
+          draft_toks.append(d1_tok)
+        else:
+          d1_idxs, d1_probs = _cands_dist(d1_np, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p)
+          d1_tok = _sample_from_dist(d1_idxs, d1_probs)
+          draft_toks.append(d1_tok)
+          draft_dists.append((d1_idxs, d1_probs))
       else:
-        d1_tok = int(d1_out.item())
+        d1_tok = _fast_host_int(d1_out)
         draft_toks.append(d1_tok)
       if depth >= 2 and mtp.draft_chain_jit is not None:
         d2_out = _realize_ret(mtp.draft_chain_jit(self._mtp_tok_tensor([d1_tok]), temp, v_start_pos.bind(start_pos + 1)))
-        if use_cands:
-          d2_idxs, d2_probs = _cands_dist(d2_out.numpy(), temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p)
-          d2_tok = _sample_from_dist(d2_idxs, d2_probs)
-          draft_toks.append(d2_tok)
-          draft_dists.append((d2_idxs, d2_probs))
+        if d_use_cands:
+          d2_np = _fast_host_numpy(d2_out)
+          if is_greedy:
+            draft_toks.append(_fast_cands_argmax(d2_np))
+          else:
+            d2_idxs, d2_probs = _cands_dist(d2_np, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p)
+            d2_tok = _sample_from_dist(d2_idxs, d2_probs)
+            draft_toks.append(d2_tok)
+            draft_dists.append((d2_idxs, d2_probs))
         else:
-          draft_toks.append(int(d2_out.item()))
+          draft_toks.append(_fast_host_int(d2_out))
     depth = len(draft_toks)
     T_ver = depth + 1
     ver_toks = [last_tok, *draft_toks]
-    cand_seq = history[:start_pos + 1] + draft_toks
-    for write in self.ple_writes: write(cand_seq, start_pos, T_ver, max_cs)
+    if self.ple_writes:
+      cand_seq = list(history[:start_pos + 1]) + draft_toks
+      for write in self.ple_writes: write(cand_seq, start_pos, T_ver, max_cs)
     self._ring_hwm = max(self._ring_hwm, start_pos + T_ver)
+    prev_cached = self._cached_tokens
     if self.recurrent: self._cached_tokens = []
     ver_out = _realize_ret(mtp.verify_jits[T_ver](self._mtp_tok_tensor(ver_toks), temp, v_start_pos.bind(start_pos)))
+    ver_use_cands = (ver_out[0].dtype != dtypes.int32) if isinstance(ver_out, (tuple, list)) else (ver_out.dtype != dtypes.int32)
     step: list[int] = []
     n_acc = 0
-    if use_cands:
-      ver_np = [o.numpy() for o in ver_out] if isinstance(ver_out, (tuple, list)) else ver_out.numpy()
-      for j in range(depth):
-        p_idxs, p_probs = _cands_dist(ver_np[j], temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p)
-        dj = draft_toks[j]
-        if is_greedy:
-          tj = int(p_idxs[0])
-          if dj == tj: step.append(dj); n_acc += 1
+    if ver_use_cands:
+      ver_np = [_fast_host_numpy(o) for o in ver_out] if isinstance(ver_out, (tuple, list)) else _fast_host_numpy(ver_out)
+      if is_greedy:
+        for j in range(depth):
+          tj = _fast_cands_argmax(ver_np[j])
+          if draft_toks[j] == tj: step.append(tj); n_acc += 1
           else: step.append(tj); break
-        else:
+        if n_acc == depth: step.append(_fast_cands_argmax(ver_np[depth]))
+      else:
+        for j in range(depth):
+          p_idxs, p_probs = _cands_dist(ver_np[j], temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p)
+          dj = draft_toks[j]
           q_idxs, q_probs = draft_dists[j]
           q_map = {int(i): float(p) for i, p in zip(q_idxs, q_probs)}
           p_map = {int(i): float(p) for i, p in zip(p_idxs, p_probs)}
@@ -1072,11 +1212,11 @@ class LLMRunner:
             rs = float(res_p.sum())
             step.append(_sample_from_dist(p_idxs, res_p / rs) if rs > 1e-12 else _sample_from_dist(p_idxs, p_probs))
             break
-      if n_acc == depth:
-        pb_idxs, pb_probs = _cands_dist(ver_np[depth], temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p)
-        step.append(_sample_from_dist(pb_idxs, pb_probs))
+        if n_acc == depth:
+          pb_idxs, pb_probs = _cands_dist(ver_np[depth], temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p)
+          step.append(_sample_from_dist(pb_idxs, pb_probs))
     else:
-      ver_ids = [int(o.item()) for o in ver_out] if isinstance(ver_out, (tuple, list)) else [int(x) for x in ver_out.numpy().reshape(-1)]
+      ver_ids = [_fast_host_int(o) for o in ver_out] if isinstance(ver_out, (tuple, list)) else [int(x) for x in _fast_host_numpy(ver_out).reshape(-1)]
       for j in range(depth):
         if draft_toks[j] == ver_ids[j]: step.append(draft_toks[j]); n_acc += 1
         else: step.append(ver_ids[j]); break
@@ -1089,7 +1229,12 @@ class LLMRunner:
     self.mtp_stats["accepted"] += n_acc
     self.mtp_stats["tokens"] += len(step)
     self.mtp_stats["depth1" if depth == 1 else "depth2"] += 1
-    self._cached_tokens = list(history[:start_pos + 1] + draft_toks[:n_acc])
+    if len(prev_cached) == start_pos:
+      prev_cached.append(last_tok)
+      if n_acc > 0: prev_cached.extend(draft_toks[:n_acc])
+      self._cached_tokens = prev_cached
+    else:
+      self._cached_tokens = list(history[:start_pos + 1]) + draft_toks[:n_acc]
     return step, n_acc, draft_toks[:n_acc], depth
 
   def sync_mtp_on_exit(self, last_pos:int, last_depth:int, prev_acc:int, prev_toks:list[int],
@@ -1115,51 +1260,61 @@ class LLMRunner:
     return prev_acc
 
   def decode_static_batch(self, slot_ids:tuple[int, ...], tokens:list[int], start_poses:list[int],
-                          histories:list[list[int]], temperatures:list[float]) -> tuple[Tensor, ...]:
+                          histories:Sequence[Sequence[int]], temperatures:list[float]) -> tuple[Any, ...]:
     B = len(slot_ids)
     B_pad = self._static_bucket_for(B)
     assert B_pad is not None, f"no static_batch_jit available for B={B}"
     bjit = self.static_batch_jits[B_pad]
+    prev_cached: list[list[int]] = []
     for bi, s in enumerate(slot_ids):
       sr = self.slot_runners[s]
       if self.page_manager is not None: self.page_manager.allocate_for_range(s, 0, start_poses[bi] + 1)
       sr._ring_hwm = max(sr._ring_hwm, start_poses[bi] + 1)
+      prev_cached.append(sr._cached_tokens)
       if sr.recurrent: sr._cached_tokens = []
     if self.batch_ple_writes:
       for write in self.batch_ple_writes: write(slot_ids, histories, start_poses, B_pad)
-    tok_pad = list(tokens) + [0] * (B_pad - B)
-    sid_pad = list(slot_ids) + [-1] * (B_pad - B)
-    pos_pad = list(start_poses) + [0] * (B_pad - B)
-    temp_pad = list(temperatures) + [0.0] * (B_pad - B)
+    if B == B_pad:
+      tok_pad, sid_pad, pos_pad, temp_pad = tokens, list(slot_ids), start_poses, temperatures
+    else:
+      pad = B_pad - B
+      tok_pad = [*tokens, *([0] * pad)]
+      sid_pad = [*slot_ids, *([-1] * pad)]
+      pos_pad = [*start_poses, *([0] * pad)]
+      temp_pad = [*temperatures, *([0.0] * pad)]
     inp = self._sb_i32_tensor(self._sb_tok_bufs, B_pad, (1, B_pad), tok_pad)
-    sids_t = self._sb_i32_tensor(self._sb_sid_bufs, B_pad, (B_pad,), sid_pad)
+    sids_t = self._sb_i32_tensor(self._sb_sid_bufs, B_pad, (B_pad,), sid_pad, self._sb_sid_last)
     pos_t = self._sb_i32_tensor(self._sb_pos_bufs, B_pad, (B_pad,), pos_pad)
-    temp_t = self._sb_f32_tensor(self._sb_temp_bufs, B_pad, (B_pad,), temp_pad)
+    temp_t = self._sb_f32_tensor(self._sb_temp_bufs, B_pad, (B_pad,), temp_pad, self._sb_temp_last)
     if self.page_manager is not None and self.max_pages > 0:
       bt_t = self._sb_bt_tensor(B_pad, sid_pad)
-      max_pos_v = UOp.variable("start_pos", 0, self.max_context - 1).bind(max(start_poses))
+      max_pos_v = self._v_start_pos.bind(max(start_poses))
       raw_out = _realize_ret(bjit(inp, sids_t, pos_t, bt_t, temp_t, max_pos_v))
     else:
       raw_out = _realize_ret(bjit(inp, sids_t, pos_t, temp_t))
     if isinstance(raw_out, (tuple, list)):
-      outs = tuple(raw_out[:B])
+      outs: tuple[Any, ...] = tuple(raw_out[:B])
     elif raw_out.dtype == dtypes.int32:
-      if (b := getattr(raw_out.uop, "buffer", None)) is not None and (hmv := b._host_mv()) is not None:
+      sb = raw_out.uop.storage_base
+      if (raw_out.uop.is_realized and sb.op is Ops.BUFFER and isinstance(raw_out.device, str)
+          and (hmv := sb.buffer._host_mv()) is not None and (off := raw_out.uop.contiguous_view_offset()) is not None):
         Device[raw_out.device].synchronize()
-        iv = hmv.cast("i")
+        iv = hmv[off:off + 4 * B].cast("i")
         outs = tuple(_HostToken(int(iv[bi])) for bi in range(B))
       else:
         arr_np = raw_out.numpy().reshape(-1)
         outs = tuple(_HostToken(int(arr_np[bi])) for bi in range(B))
     else:
-      if (b := getattr(raw_out.uop, "buffer", None)) is not None and (hmv := b._host_mv()) is not None and raw_out.dtype == dtypes.float32:
-        Device[raw_out.device].synchronize()
-        arr_np = np.frombuffer(hmv, dtype=np.float32).reshape(raw_out.shape).copy()
-      else:
-        arr_np = raw_out.numpy()
+      arr_np = _fast_host_numpy(raw_out, rows=B)
       outs = tuple(_HostArray(arr_np[bi], raw_out.dtype) for bi in range(B))
     for bi, s in enumerate(slot_ids):
-      self.slot_runners[s]._cached_tokens = list(histories[bi][:start_poses[bi] + 1])
+      sr = self.slot_runners[s]
+      pc = prev_cached[bi]
+      if len(pc) == start_poses[bi]:
+        pc.append(tokens[bi])
+        sr._cached_tokens = pc
+      else:
+        sr._cached_tokens = list(histories[bi][:start_poses[bi] + 1])
     return outs
 
   def decode_batch(self, slot_ids:tuple[int, ...], tokens:list[int], start_poses:list[int],
@@ -1211,6 +1366,30 @@ class LLMRunner:
       self._checkpoints.clear()
     self._sync_pipe_stage_clones(stage_slots)
 
+  def prelink_jits(self) -> int:
+    """Pre-links all captured JITs across all slots largest-bucket-first (0 extra VRAM via shared scratch pools, 0 first-call stall)."""
+    linked = 0
+    for sr in self.slot_runners:
+      for cs in sorted(sr.jits, reverse=True):
+        if _prelink_jit(sr.jits[cs]): linked += 1
+      for cs in sorted(sr._pipe_stage_jits, reverse=True):
+        for st_jits in sr._pipe_stage_jits[cs]:
+          for sj in st_jits:
+            if _prelink_jit(sj): linked += 1
+      for cs in sorted(sr._pipe_jits, reverse=True):
+        for pj in sr._pipe_jits[cs]:
+          if _prelink_jit(pj): linked += 1
+      if sr.mtp is not None:
+        for grp in (sr.mtp.verify_jits, sr.mtp.draft2_jits or {}, sr.mtp.draft_jits, sr.mtp.rollback_jits, sr.mtp.sync_pending_jits):
+          for j in grp.values():
+            if _prelink_jit(j): linked += 1
+        if sr.mtp.draft_chain_jit is not None and _prelink_jit(sr.mtp.draft_chain_jit): linked += 1
+    for b in sorted(self.static_batch_jits, reverse=True):
+      if _prelink_jit(self.static_batch_jits[b]): linked += 1
+    for bj in self.batch_decode_jits.values():
+      if _prelink_jit(bj): linked += 1
+    return linked
+
   def warmup(self, prefill:int=1):
     if self._slot_runners is not None:
       sr0 = self._slot_runners[0]
@@ -1230,6 +1409,8 @@ class LLMRunner:
           if self.get_batch_decode_jit(slot_ids) is not None:
             for i in range(2):
               self.decode_batch(slot_ids, [i] * b, [1] * b, [[i, i]] * b, [0.0] * b)
+      # Pre-link all cloned slot prefill/pipe JITs (sharing scratch pools -> 0 extra VRAM, 0 first-call link_linear pause).
+      self.prelink_jits()
       for s, sr in enumerate(self._slot_runners):
         sr._cached_tokens.clear()
         sr._cached_media = ()
@@ -1239,11 +1420,23 @@ class LLMRunner:
       return
     full = bool(getenv("WARMUP_FULL", 0))
     max_cs = self._buckets[-1] if self._buckets else 1
-    pipe_cs = self._pipe_overlap_cs(max_cs, prefill if prefill > 1 else None)
+    pipe_avail = PIPE_OVERLAP.value and self._pipe_stages >= 2 and bool(self._caches)
+    if pipe_avail:
+      if prefill == 1:
+        # Warm 512 first (allocates shared _pipe_stage_scratch_pools at max size once), then 256 (0 extra scratch VRAM).
+        warm_pipe_cs = [cs for cs in (512, 256) if cs <= max_cs and cs in self._buckets
+                        and self.max_context - 1 >= ((cs + 1) if self._pipe_stage_fxns is not None else (2 * cs))
+                        and (self._pipe_stage_fxns is not None or full or cs == 512)]
+      else:
+        p_one = self._pipe_overlap_cs(max_cs, prefill)
+        warm_pipe_cs = [p_one] if p_one is not None else []
+    else:
+      warm_pipe_cs = []
+    max_pipe_cs = max(warm_pipe_cs) if warm_pipe_cs else None
     with Context(PIPE_OVERLAP=0):
       warm_buckets: list[int] = []
       for cs in self._buckets:
-        if pipe_cs is not None and cs > pipe_cs and not full: continue
+        if max_pipe_cs is not None and cs > max_pipe_cs and not full: continue
         warm_buckets.append(cs)
         if prefill != 1 and cs >= prefill: break
       # Warm largest prefill bucket first so the shared prefill scratch pool allocates at max size once, then decode (cs=1).
@@ -1253,19 +1446,18 @@ class LLMRunner:
           self._cached_tokens.clear()
           self._cached_media = ()
           self._checkpoints.clear()
-    if pipe_cs is not None:
-      warm_cs = ([cs for cs in (512, 256) if self._pipe_overlap_cs(cs, self.max_context - 1) == cs]
-                 if (prefill == 1 and full) else [pipe_cs])
-      for pcs in warm_cs:
-        n_tok = min(min(self._pipe_stages, 3) * pcs, self.max_context - 1)
-        if n_tok >= 2 * pcs:
-          if self._pipe_stage_fxns is not None:
-            self._warm_pipe_stage_slot0(pcs)
+    for pcs in warm_pipe_cs:
+      n_tok = min(min(self._pipe_stages, 3) * pcs, self.max_context - 1)
+      if n_tok >= 2 * pcs:
+        if self._pipe_stage_fxns is not None:
+          self._warm_pipe_stage_slot0(pcs)
+          with Context(PIPE_OVERLAP_256_MAX=(self.max_context if pcs == 256 else 0)):
             next(self.generate([2] * n_tok, chunk_size=pcs, checkpoint=False))
-            self._cached_tokens.clear()
-            self._cached_media = ()
-            self._checkpoints.clear()
-          else:
+          self._cached_tokens.clear()
+          self._cached_media = ()
+          self._checkpoints.clear()
+        else:
+          with Context(PIPE_OVERLAP_256_MAX=(self.max_context if pcs == 256 else 0)):
             for i in range(3):
               next(self.generate([i] * n_tok, chunk_size=pcs, checkpoint=False))
               self._cached_tokens.clear()
@@ -1286,6 +1478,7 @@ class LLMRunner:
       self._cached_tokens.clear()
       self._cached_media = ()
       self._checkpoints.clear()
+    self.prelink_jits()
 
   def get_start_pos(self, tokens:list[int], media_spans:tuple[MediaSpan, ...]=(), max_len:int|None=None) -> int:
     if self._slot_runners is not None: return self._slot_runners[0].get_start_pos(tokens, media_spans=media_spans, max_len=max_len)
@@ -1373,59 +1566,73 @@ class LLMRunner:
           d_pos = start_pos - mtp_prev_acc
           draft_toks: list[int] = []
           draft_dists: list[tuple[np.ndarray, np.ndarray]] = []
-          if depth >= 2 and is_greedy and mtp.draft2_jits is not None and (out is None or out.dtype == dtypes.int32):
+          if depth >= 2 and is_greedy and mtp.draft2_jits is not None:
             d12_out = _realize_ret(mtp.draft2_jits[k_catch](
               self._mtp_tok_tensor(d_in_toks), temp, v_start_pos.bind(d_pos), v_start_pos2.bind(start_pos + 1)))
-            use_cands = False
             if isinstance(d12_out, (tuple, list)):
-              draft_toks = [int(d12_out[0].item()), int(d12_out[1].item())]
+              draft_toks = [_fast_host_int(d12_out[0]), _fast_host_int(d12_out[1])]
             else:
-              draft_toks = [int(x) for x in d12_out.numpy().reshape(-1)[:2]]
+              d12_np = _fast_host_numpy(d12_out).reshape(-1)
+              draft_toks = [int(d12_np[0]), int(d12_np[1])]
           else:
             d1_out = _realize_ret(mtp.draft_jits[k_catch](self._mtp_tok_tensor(d_in_toks), temp, v_start_pos.bind(d_pos)))
-            use_cands = d1_out.dtype != dtypes.int32
-            if use_cands:
-              d1_idxs, d1_probs = _cands_dist(d1_out.numpy(), temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p)
-              d1_tok = _sample_from_dist(d1_idxs, d1_probs)
-              draft_toks.append(d1_tok)
-              draft_dists.append((d1_idxs, d1_probs))
+            d_use_cands = d1_out.dtype != dtypes.int32
+            if d_use_cands:
+              d1_np = _fast_host_numpy(d1_out)
+              if is_greedy:
+                d1_tok = _fast_cands_argmax(d1_np)
+                draft_toks.append(d1_tok)
+              else:
+                d1_idxs, d1_probs = _cands_dist(d1_np, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p)
+                d1_tok = _sample_from_dist(d1_idxs, d1_probs)
+                draft_toks.append(d1_tok)
+                draft_dists.append((d1_idxs, d1_probs))
             else:
-              d1_tok = int(d1_out.item())
+              d1_tok = _fast_host_int(d1_out)
               draft_toks.append(d1_tok)
             # 2. Optional chained draft token 2 (MTP=2 stochastic or fallback)
             if depth >= 2 and mtp.draft_chain_jit is not None:
               d2_out = _realize_ret(mtp.draft_chain_jit(self._mtp_tok_tensor([d1_tok]), temp, v_start_pos.bind(start_pos + 1)))
-              if use_cands:
-                d2_idxs, d2_probs = _cands_dist(d2_out.numpy(), temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p)
-                d2_tok = _sample_from_dist(d2_idxs, d2_probs)
-                draft_toks.append(d2_tok)
-                draft_dists.append((d2_idxs, d2_probs))
+              if d_use_cands:
+                d2_np = _fast_host_numpy(d2_out)
+                if is_greedy:
+                  draft_toks.append(_fast_cands_argmax(d2_np))
+                else:
+                  d2_idxs, d2_probs = _cands_dist(d2_np, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p)
+                  d2_tok = _sample_from_dist(d2_idxs, d2_probs)
+                  draft_toks.append(d2_tok)
+                  draft_dists.append((d2_idxs, d2_probs))
               else:
-                draft_toks.append(int(d2_out.item()))
+                draft_toks.append(_fast_host_int(d2_out))
           depth = len(draft_toks)
           # 3. Verify [last_tok, d1, ...] in ONE multi-token weight-reusing trunk pass!
           T_ver = depth + 1
           ver_toks = [tokens[-1], *draft_toks]
-          cand_seq = tokens + draft_toks
-          for write in self.ple_writes: write(cand_seq, start_pos, T_ver, max_cs)
+          if self.ple_writes:
+            cand_seq = tokens + draft_toks
+            for write in self.ple_writes: write(cand_seq, start_pos, T_ver, max_cs)
           self._ring_hwm = max(self._ring_hwm, start_pos + T_ver)
           if self.recurrent: self._cached_tokens = []
           ver_out = _realize_ret(mtp.verify_jits[T_ver](self._mtp_tok_tensor(ver_toks), temp, v_start_pos.bind(start_pos)))
+          ver_use_cands = (ver_out[0].dtype != dtypes.int32) if isinstance(ver_out, (tuple, list)) else (ver_out.dtype != dtypes.int32)
           # 4. Lossless verification (greedy exact match OR stochastic exact rejection sampling)
           step = []
           n_acc = 0
-          if use_cands:
-            ver_np = [o.numpy() for o in ver_out] if isinstance(ver_out, (tuple, list)) else ver_out.numpy()
-            for j in range(depth):
-              p_idxs, p_probs = _cands_dist(ver_np[j], temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p)
-              dj = draft_toks[j]
-              if is_greedy:
-                tj = int(p_idxs[0])
-                if dj == tj:
-                  step.append(dj); n_acc += 1
+          if ver_use_cands:
+            ver_np = [_fast_host_numpy(o) for o in ver_out] if isinstance(ver_out, (tuple, list)) else _fast_host_numpy(ver_out)
+            if is_greedy:
+              for j in range(depth):
+                tj = _fast_cands_argmax(ver_np[j])
+                if draft_toks[j] == tj:
+                  step.append(tj); n_acc += 1
                 else:
                   step.append(tj); break
-              else:
+              if n_acc == depth:
+                step.append(_fast_cands_argmax(ver_np[depth]))
+            else:
+              for j in range(depth):
+                p_idxs, p_probs = _cands_dist(ver_np[j], temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p)
+                dj = draft_toks[j]
                 q_idxs, q_probs = draft_dists[j]
                 q_map = {int(i): float(p) for i, p in zip(q_idxs, q_probs)}
                 p_map = {int(i): float(p) for i, p in zip(p_idxs, p_probs)}
@@ -1440,11 +1647,11 @@ class LLMRunner:
                   else:
                     step.append(_sample_from_dist(p_idxs, p_probs))
                   break
-            if n_acc == depth:
-              pb_idxs, pb_probs = _cands_dist(ver_np[depth], temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p)
-              step.append(_sample_from_dist(pb_idxs, pb_probs))
+              if n_acc == depth:
+                pb_idxs, pb_probs = _cands_dist(ver_np[depth], temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p)
+                step.append(_sample_from_dist(pb_idxs, pb_probs))
           else:
-            ver_ids = [int(o.item()) for o in ver_out] if isinstance(ver_out, (tuple, list)) else [int(x) for x in ver_out.numpy().reshape(-1)]
+            ver_ids = [_fast_host_int(o) for o in ver_out] if isinstance(ver_out, (tuple, list)) else [int(x) for x in _fast_host_numpy(ver_out).reshape(-1)]
             for j in range(depth):
               if draft_toks[j] == ver_ids[j]:
                 step.append(draft_toks[j]); n_acc += 1
@@ -1581,9 +1788,9 @@ class LLMRunner:
             self._save_checkpoint(tokens[:prompt_len], media_spans)
             saved_prefill_cp = True
           if out.dtype == dtypes.int32 and out.numel() == 1:
-            step = [int(out.item())]
+            step = [_fast_host_int(out)]
           else:
-            step = [sample_logits(out.numpy(), temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p)]
+            step = [sample_logits(_fast_host_numpy(out), temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p)]
           pipe_in_flight = False
         for tok in step:
           tokens.append(tok)
@@ -1633,8 +1840,8 @@ class RunnerAdapter:
     self.max_context = runner.max_context
     self.prefill_chunk: int = int(getattr(runner, "prefill_chunk", 256 if getattr(runner, "is_sharded", False) else 512))
     pipe_ov = getattr(runner, "_pipe_stages", 1) >= 2 and self.prefill_chunk >= 1024 and not getattr(runner, "is_sharded", False)
-    self.decode_prefill_chunk: int|None = 1024 if pipe_ov else None
-    self.decode_burst: int|None = 12 if pipe_ov else None
+    self.decode_prefill_chunk: int|None = 512 if pipe_ov else None
+    self.decode_burst: int|None = 8 if pipe_ov else None
     self.free_slots: list[int] = list(range(runner.n_slots))
     self.active: dict[int, SchedulerRequest] = {}
     self.batch_decode_calls: int = 0
@@ -1728,12 +1935,16 @@ class RunnerAdapter:
     sr = self.runner.slot_runners[slot]
     kv_specs = self._slot_kv_specs(sr)
     rec_states = self._slot_rec_states(sr)
+    all_ts = [*(s.tensor for s in kv_specs), *rec_states]
+    if all_ts: _sync_devices(all_ts)
+    by_dev: dict[Any, list[tuple[Buffer, int, memoryview, int]]] = {}
     if kv_specs and entry.kv_blobs:
       _write_kv_slices(kv_specs, entry.kv_blobs, entry_tokens=len(entry.tokens), entry_pages=entry.n_pages,
-                       restore_tokens=restore_n, dst_pages=dst_pages)
+                       restore_tokens=restore_n, dst_pages=dst_pages, by_dev=by_dev, sync=False)
     if rec_states and entry.rec_blobs:
-      _restore_states(rec_states, entry.rec_blobs)
-    _sync_devices([*(s.tensor for s in kv_specs), *rec_states])
+      _restore_states(rec_states, entry.rec_blobs, by_dev=by_dev)
+    if by_dev: _run_batch_copy_host(by_dev, to_device=True)
+    if all_ts: _sync_devices(all_ts)
     if self.runner.page_manager is not None and sr._sync_slot_bt_fn is not None:
       if (inv := getattr(sr._sync_slot_bt_fn, "invalidate", None)) is not None: inv()
       sr._sync_slot_bt_fn(slot, dst_pages)
@@ -1929,10 +2140,10 @@ class RunnerAdapter:
     return True
 
   @staticmethod
-  def _sample_out(out:int|Tensor, req:SchedulerRequest) -> int:
+  def _sample_out(out:Any, req:SchedulerRequest) -> int:
     if isinstance(out, int): return int(out)
-    if out.dtype == dtypes.int32 and out.numel() == 1: return int(out.item())
-    return sample_logits(out.numpy(), temperature=req.temperature, top_k=req.top_k, top_p=req.top_p, min_p=req.min_p)
+    if out.dtype == dtypes.int32 and out.numel() == 1: return _fast_host_int(out)
+    return sample_logits(_fast_host_numpy(out), temperature=req.temperature, top_k=req.top_k, top_p=req.top_p, min_p=req.min_p)
 
   def prefill(self, req:SchedulerRequest, end:int, *, replay:bool=False) -> StepResult:
     lease: _SlotLease = req.state
@@ -1960,7 +2171,7 @@ class RunnerAdapter:
       if (mtp is not None and lease.mtp_ready and lease.mtp_ctrl is not None
           and 0 < r.n < sr.max_context - mtp.max_draft - 1 and (is_greedy or lease.mtp_cands_ok)):
         step_toks, n_acc, acc_drafts, depth = sr.decode_mtp_step(
-          r.history[r.n], r.n, r.history, lease.mtp_ctrl, lease.mtp_prev_acc, lease.mtp_prev_toks,
+          _req_tok_at(r, r.n), r.n, _ReqSeq(r.ids, r.generated), lease.mtp_ctrl, lease.mtp_prev_acc, lease.mtp_prev_toks,
           temperature=r.temperature, top_k=r.top_k, top_p=r.top_p, min_p=r.min_p)
         lease.mtp_last_pos = r.n
         lease.mtp_last_depth = depth
@@ -1994,9 +2205,9 @@ class RunnerAdapter:
           if self.runner.get_batch_decode_jit(slot_ids) is not None:
             outs = self.runner.decode_batch(
               slot_ids,
-              [r.history[r.n] for _, _, r in grp],
+              [_req_tok_at(r, r.n) for _, _, r in grp],
               [r.n for _, _, r in grp],
-              [r.history for _, _, r in grp],
+              [_ReqSeq(r.ids, r.generated) for _, _, r in grp],
               [r.temperature for _, _, r in grp],
             )
             self.batch_decode_calls += 1
@@ -2007,11 +2218,12 @@ class RunnerAdapter:
             break
       if not used_batch:
         s, orig_idx, r = ordered[i]
+        r_seq = _ReqSeq(r.ids, r.generated)
         if self.runner.static_batch_jits and 1 in self.runner.static_batch_jits and self.runner.page_manager is not None:
-          (out,) = self.runner.decode_static_batch((s,), [r.history[r.n]], [r.n], [r.history], [r.temperature])
+          (out,) = self.runner.decode_static_batch((s,), [_req_tok_at(r, r.n)], [r.n], [r_seq], [r.temperature])
         else:
           sr = self.runner.slot_runners[s]
-          out = sr.decode_one(r.history[r.n], r.n, r.history, temperature=r.temperature)
+          out = sr.decode_one(_req_tok_at(r, r.n), r.n, r_seq, temperature=r.temperature)
         self.single_decode_calls += 1
         results[orig_idx] = StepResult(tokens=[self._sample_out(out, r)], n=r.n + 1)
         i += 1
