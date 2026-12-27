@@ -55,10 +55,11 @@ class FallbackTemplate:
     if self.tok.preset == 'glm4': return ""
     if self.tok.preset == 'tekken': return "[/INST]"
     return self.tok.decode([self.tok.eos_id])
-  def render(self, messages:list[dict], tools=None, add_generation_prompt:bool=True, preserve_thinking:bool=False, **kwargs) -> str:
+  def render(self, messages:list[dict], tools=None, add_generation_prompt:bool=True, preserve_thinking:bool=False,
+             continue_final_message:bool=False, **kwargs) -> str:
     out = self.tok.decode([self.tok.bos_id] if self.tok.add_bos and self.tok.bos_id is not None else [])
     out += "<sop>" if self.tok.preset == 'glm4' else ""
-    for msg in messages:
+    for i, msg in enumerate(messages):
       out += self.role(msg["role"])
       content = msg.get("content")
       if isinstance(content, str): out += content
@@ -67,8 +68,8 @@ class FallbackTemplate:
           if c["type"] == "text": out += c["text"]
           else: raise RuntimeError(f"unhandled type: {c['type']}")
       elif content is not None: raise RuntimeError(f"unknown content type: {type(content)}")
-      out += self.end_turn()
-    return out + self.role("assistant") if add_generation_prompt else out
+      if not (continue_final_message and i == len(messages) - 1): out += self.end_turn()
+    return out + self.role("assistant") if (add_generation_prompt and not continue_final_message) else out
 
 from tinygrad.llm.serve import LLMServer
 
@@ -78,6 +79,8 @@ def main():
                       help=f"Model choice ({', '.join(models.keys())}) or local GGUF file/HF checkpoint directory")
   parser.add_argument("--max_context", type=int, default=4096, help="Max Context Length")
   parser.add_argument("--serve", nargs='?', type=int, const=8000, metavar="PORT", help="Run OpenAI compatible API (optional port, default 8000)")
+  parser.add_argument("--predict", type=int, default=None, help="Default maximum tokens to generate per request")
+  parser.add_argument("--api_key", default=None, help="Require API key (Authorization: Bearer or X-Api-Key)")
   parser.add_argument("--warmup", action="store_true", help="warmup the JIT")
   parser.add_argument("--benchmark", nargs='?', type=lambda s: tuple(int(x) for x in (s if "," in s else f"0,{s}").split(",", 1)), const=(0, 20),
                       metavar="[PREFILL,]DECODE", help="Benchmark tok/s (PREFILL prompt tokens then DECODE new tokens, default 0,20)")
@@ -156,7 +159,7 @@ def main():
     return jit_save(jits, args.export, metadata, refs={**refs, "caches":caches})
 
   # start server
-  if args.serve: LLMServer(('', args.serve), model, model_name, tok, template).serve_forever()
+  if args.serve: LLMServer(('', args.serve), model, model_name, tok, template, default_max_tokens=args.predict, api_key=args.api_key).serve_forever()
 
   # do benchmark
   if args.benchmark is not None:
