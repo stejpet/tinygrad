@@ -2067,7 +2067,7 @@ def gfx900_q6k_repack_soa(rb_total:int, n_blks_exp:int, chunk_e:int, *, reverse:
   src_t = _p(1, (rb_total,), dtypes.uint8)
   off_u16_v = UOp.variable("repack_off_u16", 0, (1 << 32) - 1).replace(arg=ParamArg(2, dtypes.weakint, (0, (1 << 32) - 1), "repack_off_u16", AddrSpace.ALU, None))
   total_blks = chunk_e * n_blks_exp
-  n_wg = min(total_blks, 16384)
+  n_wg = min(total_blks, 256)
   max_iters = (total_blks + n_wg - 1) // n_wg
   bid, tid = UOp.range(n_wg, 0, AxisType.GLOBAL), UOp.range(128, 1, AxisType.LOCAL)
   if not reverse:
@@ -2110,7 +2110,7 @@ def gfx900_copy_chunk_back(rb_total:int, chunk_b:int) -> UOp:
   src_t = _p(1, (chunk_b,), dtypes.uint8)
   off_u16_v = UOp.variable("copy_off_u16", 0, (1 << 32) - 1).replace(arg=ParamArg(2, dtypes.weakint, (0, (1 << 32) - 1), "copy_off_u16", AddrSpace.ALU, None))
   n_u2 = chunk_b // 2
-  n_wg = min((n_u2 + 255) // 256, 4096)
+  n_wg = min((n_u2 + 255) // 256, 256)
   max_iters = (n_u2 + n_wg * 256 - 1) // (n_wg * 256)
   bid, tid = UOp.range(n_wg, 0, AxisType.GLOBAL), UOp.range(256, 1, AxisType.LOCAL)
   c_src = f"""({{

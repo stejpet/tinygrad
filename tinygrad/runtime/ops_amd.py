@@ -61,7 +61,7 @@ def amd_push(cmdbuf:UOp, words:UOp, ring:UOp, wptr:UOp, doorbell:UOp, put:UOp) -
   first = (rs - (tail:=(p % rs).cast(dtypes.int))).minimum(n)
   for dst, src, count in ((tail, 0, first), (0, first, n - first)):
     cmdbuf = UOp.ccall(libc.memcpy, ring.after(cmdbuf).index(dst), words.bitcast(dtypes.uint32).index(src), (count * 4).cast(dtypes.uint64))
-  w = put.after(wptr.after(cmdbuf).index(0).store(nxt:=p + n).barrier()).index(0).store(nxt)
+  w = put.after(wptr.after(cmdbuf.barrier()).index(0).store(nxt:=p + n).barrier()).index(0).store(nxt)
   return UOp.sink(*[doorbell.after(w).index(i).store(nxt) for i in range(doorbell.max_numel())])
 
 @uopfunc
@@ -76,7 +76,7 @@ def amd_sdma_submit(cmdbuf:UOp, ring:UOp, wptr:UOp, doorbell:UOp, put:UOp) -> UO
   zero_tail = UOp.ccall(libc.memset, ring.after(cmdbuf).index(tail), 0, (zero_amt * 4).cast(dtypes.uint64))
   copy = UOp.ccall(libc.memcpy, ring.after(zero_tail).index(start_dw), cmdbuf.bitcast(dtypes.uint32).index(0), UOp.const(size_dw * 4, dtypes.uint64))
   next_put = put_b + ((zero_amt + size_dw) * 4).cast(put_b.dtype)
-  w = wptr.after(copy).index(0).store(next_put).barrier()
+  w = wptr.after(copy.barrier()).index(0).store(next_put).barrier()
   return doorbell.after(put.after(w).index(0).store(next_put)).index(0).store(next_put).sink()
 
 @functools.cache
