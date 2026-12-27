@@ -565,7 +565,7 @@ class LLMRunner:
     hmv = buf_t.uop.buffer._host_mv().cast("i")
     for bi, sid in enumerate(sid_pad):
       if sid >= 0:
-        pages = self.page_manager.block_table(sid)
+        pages = self.page_manager.block_tables[sid]
         base = bi * self.max_pages
         for pi, pid in enumerate(pages): hmv[base + pi] = pid
     return buf_t
