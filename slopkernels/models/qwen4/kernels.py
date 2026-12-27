@@ -1220,83 +1220,23 @@ def gfx900_hc_up_mix_q8(C:int, D:int, R:int, di_w:int, raw_bytes:int, *, di_dt:D
   kname = "gfx900_hc_up_mix_q8" if T_pad == 1 else f"gfx900_hc_up_mix_q8_t{T_pad}"
   if ultra:
     n_waves = 4
-    bid, tid = UOp.range(D // n_waves, 0, AxisType.GLOBAL), UOp.range(n_waves * 64, 1, AxisType.LOCAL)
-    if T_pad == 1:
-      src = f"""({{ typedef decltype(__builtin_amdgcn_cvt_pkrtz(0.0f, 0.0f)) _h2;
-        typedef unsigned int _u4 __attribute__((ext_vector_type(4), aligned(2)));
-        const unsigned short* _raw = (const unsigned short*)(@0@); const float* _di = (const float*)(@1@);
-        const float* _xn = (const float*)(@2@); float* _out = (float*)(@3@);
-        int _bid = (int)(@4@), _tid = (int)(@5@);
-        __attribute__((shared)) unsigned int _ds[128];
-        if (_tid < 128) {{
-          int _k = _tid * 2;
-          float _v0 = _di[_k] * 0.25f, _v1 = _di[_k + 1] * 0.25f;
-          float _s0 = _v0 / (1.0f + __builtin_amdgcn_exp2f(-_v0 * 1.4426950408889634f));
-          float _s1 = _v1 / (1.0f + __builtin_amdgcn_exp2f(-_v1 * 1.4426950408889634f));
-          _ds[_tid] = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_s0, _s1)); }}
-        __builtin_amdgcn_s_barrier();
-        int _w = _tid >> 6, _l = _tid & 63; int _c = _l >> 4, _sub = _l & 15; int _g = _sub >> 1, _h = _sub & 1;
-        int _d = _bid * {n_waves} + _w;
-        _h2 _sc = __builtin_bit_cast(_h2, 0x20002000u), _bi = __builtin_bit_cast(_h2, 0xc880c880u);
-        const unsigned short* _rp = _raw + ((long long)(_c * {D} + _d) * 8 + _g) * 17;
-        float _df = (float)__builtin_bit_cast(_Float16, _rp[0]) * 128.0f;
-        _u4 _wv = *(const _u4*)(_rp + 1 + _h * 8);
-        _h2 _ha = __builtin_bit_cast(_h2, 0u);
-        int _xo = _sub * 8;
-        unsigned int _ws[4] = {{ _wv.x ^ 0x80808080u, _wv.y ^ 0x80808080u, _wv.z ^ 0x80808080u, _wv.w ^ 0x80808080u }};
-        _Pragma("unroll") for (int _j = 0; _j < 4; ++_j) {{
-          unsigned int _wm = _ws[_j];
-          _ha = __builtin_elementwise_fma(__builtin_bit_cast(_h2, _ds[_xo + _j * 2]),
-            __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _wm, 0x05010500u)), _sc, _bi), _ha);
-          _ha = __builtin_elementwise_fma(__builtin_bit_cast(_h2, _ds[_xo + _j * 2 + 1]),
-            __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _wm, 0x05030502u)), _sc, _bi), _ha); }}
-        float _up = ((float)_ha[0] + (float)_ha[1]) * _df;
-        _up += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _up), 0x201f));
-        _up += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _up), 0x101f));
-        _up += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _up), 0x081f));
-        _up += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _up), 0x041f));
-        float _val = 0.0f;
-        if (_sub == 0) _val = _xn[_c * {D} + _d] / (1.0f + __builtin_amdgcn_exp2f(-_up * 1.4426950408889634f));
-        _val += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _val), 0x401f));
-        int _bp_addr = (_l ^ 32) << 2, _pv;
-        __asm__ volatile("ds_bpermute_b32 %0, %1, %2\\n\\ts_waitcnt lgkmcnt(0)" : "=v"(_pv) : "v"(_bp_addr), "v"(__builtin_bit_cast(int, _val)));
-        _val += __builtin_bit_cast(float, _pv);
-        if (_l == 0) _out[_d] = _val * 0.25f; 0; }})"""
-    else:
-      sw_lines = []
-      for m in (0x201f, 0x101f, 0x081f, 0x041f):
-        decls = " ".join(f"float _sw{t} = __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _up[{t}]), 0x{m:04x}));" for t in range(T_pad))
-        adds = " ".join(f"_up[{t}] += _sw{t};" for t in range(T_pad))
-        sw_lines.append(f"{{ {decls} {adds} }}")
-      sw_c = "\n        ".join(sw_lines)
-      c_sw_decls = " ".join(f"float _cs{t} = __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _val[{t}]), 0x401f));" for t in range(T_pad))
-      c_sw_adds = " ".join(f"_val[{t}] += _cs{t};" for t in range(T_pad))
-      bp_lines = "\n        ".join(
-        f'{{ int _pv; __asm__ volatile("ds_bpermute_b32 %0, %1, %2\\n\\ts_waitcnt lgkmcnt(0)" : "=v"(_pv) : "v"(_bp_addr), "v"(__builtin_bit_cast(int, _val[{t}]))); _val[{t}] += __builtin_bit_cast(float, _pv); }}'
-        for t in range(T_pad))
-      src = f"""({{ typedef decltype(__builtin_amdgcn_cvt_pkrtz(0.0f, 0.0f)) _h2;
-        typedef unsigned int _u4 __attribute__((ext_vector_type(4), aligned(2)));
-        const unsigned short* _raw = (const unsigned short*)(@0@); const float* _di = (const float*)(@1@);
-        const float* _xn = (const float*)(@2@); float* _out = (float*)(@3@);
-        int _bid = (int)(@4@), _tid = (int)(@5@);
-        __attribute__((shared)) unsigned int _ds[{T_pad * 128}];
-        for (int _p = _tid; _p < {T_pad * 128}; _p += {n_waves * 64}) {{
-          int _t = _p >> 7, _i = _p & 127, _k = _i * 2;
-          float _v0 = _di[_t * {di_w} + _k] * 0.25f, _v1 = _di[_t * {di_w} + _k + 1] * 0.25f;
-          float _s0 = _v0 / (1.0f + __builtin_amdgcn_exp2f(-_v0 * 1.4426950408889634f));
-          float _s1 = _v1 / (1.0f + __builtin_amdgcn_exp2f(-_v1 * 1.4426950408889634f));
-          int _idx = (((_i >> 2) & 1) * 64) + ((_i >> 3) << 2) + (_i & 3);
-          _ds[_t * 128 + _idx] = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_s0, _s1)); }}
-        __builtin_amdgcn_s_barrier();
-        int _w = _tid >> 6, _l = _tid & 63; int _c = _l >> 4, _sub = _l & 15; int _g = _sub >> 1, _h = _sub & 1;
-        int _d = _bid * {n_waves} + _w;
-        _h2 _sc = __builtin_bit_cast(_h2, 0x20002000u), _bi = __builtin_bit_cast(_h2, 0xc880c880u);
-        const unsigned short* _rp = _raw + ((long long)(_c * {D} + _d) * 8 + _g) * 17;
-        float _df = (float)__builtin_bit_cast(_Float16, _rp[0]) * 128.0f;
-        _u4 _wv = *(const _u4*)(_rp + 1 + _h * 8);
+    n_wg = D // (n_waves * 2)  # 256 WGs -> 2 d-cols/wave (halves SiLU+barrier, pinned 2x-in-flight, batched ds_bpermute!)
+    bid, tid = UOp.range(n_wg, 0, AxisType.GLOBAL), UOp.range(n_waves * 64, 1, AxisType.LOCAL)
+    sw_lines = []
+    for m in (0x201f, 0x101f, 0x081f, 0x041f):
+      decls = " ".join(f"float _sw{t} = __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _up[{t}]), 0x{m:04x}));" for t in range(T_pad))
+      adds = " ".join(f"_up[{t}] += _sw{t};" for t in range(T_pad))
+      sw_lines.append(f"{{ {decls} {adds} }}")
+    sw_c = "\n        ".join(sw_lines)
+    c_sw_decls = " ".join(f"float _cs{t} = __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _val[{t}]), 0x401f));" for t in range(T_pad))
+    c_sw_adds = " ".join(f"_val[{t}] += _cs{t};" for t in range(T_pad))
+    bp_decls = " ".join(f"float _bp{t} = __builtin_bit_cast(float, __builtin_amdgcn_ds_bpermute(_bp_addr, __builtin_bit_cast(int, _val[{t}])));" for t in range(T_pad))
+    bp_adds = " ".join(f"_val[{t}] += _bp{t};" for t in range(T_pad))
+    def _hc_step(si:int) -> str:
+      return f"""{{
+        float _df = (float)__builtin_bit_cast(_Float16, _ds{si}) * 128.0f;
         _h2 _ha[{T_pad}]; _Pragma("unroll") for (int _t = 0; _t < {T_pad}; ++_t) _ha[_t] = __builtin_bit_cast(_h2, 0u);
-        int _xo4 = _sub * 4;
-        unsigned int _w0u = _wv.x ^ 0x80808080u, _w1u = _wv.y ^ 0x80808080u;
+        unsigned int _w0u = _wv{si}.x ^ 0x80808080u, _w1u = _wv{si}.y ^ 0x80808080u;
         _h2 _w00 = __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _w0u, 0x05010500u)), _sc, _bi);
         _h2 _w01 = __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _w0u, 0x05030502u)), _sc, _bi);
         _h2 _w10 = __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _w1u, 0x05010500u)), _sc, _bi);
@@ -1307,8 +1247,7 @@ def gfx900_hc_up_mix_q8(C:int, D:int, R:int, di_w:int, raw_bytes:int, *, di_dt:D
           _ha[_t] = __builtin_elementwise_fma(__builtin_bit_cast(_h2, _ds[_xb + 1]), _w01, _ha[_t]);
           _ha[_t] = __builtin_elementwise_fma(__builtin_bit_cast(_h2, _ds[_xb + 2]), _w10, _ha[_t]);
           _ha[_t] = __builtin_elementwise_fma(__builtin_bit_cast(_h2, _ds[_xb + 3]), _w11, _ha[_t]); }}
-        __asm__ volatile("" ::: "memory");
-        unsigned int _w2u = _wv.z ^ 0x80808080u, _w3u = _wv.w ^ 0x80808080u;
+        unsigned int _w2u = _wv{si}.z ^ 0x80808080u, _w3u = _wv{si}.w ^ 0x80808080u;
         _h2 _w20 = __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _w2u, 0x05010500u)), _sc, _bi);
         _h2 _w21 = __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _w2u, 0x05030502u)), _sc, _bi);
         _h2 _w30 = __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _w3u, 0x05010500u)), _sc, _bi);
@@ -1319,16 +1258,41 @@ def gfx900_hc_up_mix_q8(C:int, D:int, R:int, di_w:int, raw_bytes:int, *, di_dt:D
           _ha[_t] = __builtin_elementwise_fma(__builtin_bit_cast(_h2, _ds[_xb + 1]), _w21, _ha[_t]);
           _ha[_t] = __builtin_elementwise_fma(__builtin_bit_cast(_h2, _ds[_xb + 2]), _w30, _ha[_t]);
           _ha[_t] = __builtin_elementwise_fma(__builtin_bit_cast(_h2, _ds[_xb + 3]), _w31, _ha[_t]); }}
-        float _up[{T_pad}];
-        _Pragma("unroll") for (int _t = 0; _t < {T_pad}; ++_t) _up[_t] = ((float)_ha[_t][0] + (float)_ha[_t][1]) * _df;
+        float _up[{T_pad}]; _Pragma("unroll") for (int _t = 0; _t < {T_pad}; ++_t) _up[_t] = ((float)_ha[_t][0] + (float)_ha[_t][1]) * _df;
         {sw_c}
         float _val[{T_pad}]; _Pragma("unroll") for (int _t = 0; _t < {T_pad}; ++_t) _val[_t] = 0.0f;
         if (_sub == 0) {{ _Pragma("unroll") for (int _t = 0; _t < {T_pad}; ++_t)
-          _val[_t] = _xn[_t * {C * D} + _c * {D} + _d] / (1.0f + __builtin_amdgcn_exp2f(-_up[_t] * 1.4426950408889634f)); }}
+          _val[_t] = _xn[_t * {C * D} + _c * {D} + _d{si}] / (1.0f + __builtin_amdgcn_exp2f(-_up[_t] * 1.4426950408889634f)); }}
         {{ {c_sw_decls} {c_sw_adds} }}
-        int _bp_addr = (_l ^ 32) << 2;
-        {bp_lines}
-        if (_l == 0) {{ _Pragma("unroll") for (int _t = 0; _t < {T_pad}; ++_t) _out[_t * {D} + _d] = _val[_t] * 0.25f; }} 0; }})"""
+        {{ {bp_decls} {bp_adds} }}
+        if (_l == 0) {{ _Pragma("unroll") for (int _t = 0; _t < {T_pad}; ++_t) _out[_t * {D} + _d{si}] = _val[_t] * 0.25f; }} }}"""
+    src = f"""({{ typedef decltype(__builtin_amdgcn_cvt_pkrtz(0.0f, 0.0f)) _h2;
+      typedef unsigned int _u4 __attribute__((ext_vector_type(4), aligned(2)));
+      const unsigned short* _raw = (const unsigned short*)(@0@); const float* _di = (const float*)(@1@);
+      const float* _xn = (const float*)(@2@); float* _out = (float*)(@3@);
+      int _bid = (int)(@4@), _tid = (int)(@5@);
+      __attribute__((shared)) unsigned int _ds[{T_pad * 128}];
+      for (int _p = _tid; _p < {T_pad * 128}; _p += {n_waves * 64}) {{
+        int _t = _p >> 7, _i = _p & 127, _k = _i * 2;
+        float _v0 = _di[_t * {di_w} + _k] * 0.25f, _v1 = _di[_t * {di_w} + _k + 1] * 0.25f;
+        float _s0 = _v0 / (1.0f + __builtin_amdgcn_exp2f(-_v0 * 1.4426950408889634f));
+        float _s1 = _v1 / (1.0f + __builtin_amdgcn_exp2f(-_v1 * 1.4426950408889634f));
+        int _idx = (((_i >> 2) & 1) * 64) + ((_i >> 3) << 2) + (_i & 3);
+        _ds[_t * 128 + _idx] = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_s0, _s1)); }}
+      __builtin_amdgcn_s_barrier();
+      int _w = _tid >> 6, _l = _tid & 63; int _c = _l >> 4, _sub = _l & 15; int _g = _sub >> 1, _h = _sub & 1;
+      int _d0 = _bid * {n_waves * 2} + _w * 2, _d1 = _d0 + 1;
+      int _xo4 = _sub * 4, _bp_addr = (_l ^ 32) << 2;
+      _h2 _sc = __builtin_bit_cast(_h2, 0x20002000u), _bi = __builtin_bit_cast(_h2, 0xc880c880u);
+      const unsigned short* _rp0 = _raw + ((long long)(_c * {D} + _d0) * 8 + _g) * 17;
+      const unsigned short* _rp1 = _rp0 + 8 * 17;
+      unsigned short _ds0 = _rp0[0], _ds1 = _rp1[0];
+      _u4 _wv0 = *(const _u4*)(_rp0 + 1 + _h * 8);
+      _u4 _wv1 = *(const _u4*)(_rp1 + 1 + _h * 8);
+      __asm__ volatile("" : "+v"(_ds0), "+v"(_ds1), "+v"(_wv0.x), "+v"(_wv1.x));
+      {_hc_step(0)}
+      {_hc_step(1)}
+      0; }})"""
     tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
     return tok_r[0].store(_g9_nat(src, raw[0], di[0, 0, 0], xn[0, 0, 0], out[0, 0, 0], bid, tid)).end(tid, bid).sink(arg=_nat_ki(kname, (0,)))
   n_waves = 2

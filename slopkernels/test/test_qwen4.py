@@ -298,18 +298,20 @@ class TestQwen4TrackA(unittest.TestCase):
         if cur[0]: captured[cur[0]].append(res)
         return res
 
-      st_jits = model._pipe_stage_jits[512][0]
-      v_sp, v_t = UOp.variable("start_pos", 0, model.max_context - 1), UOp.variable("toks", 1, 512)
-      inp = Tensor([[2] * 512], dtype="int32")[:, :v_t.bind(512)].contiguous()
+      pcs = next(iter(model._pipe_stage_jits))
+      st_jits = model._pipe_stage_jits[pcs][0]
+      v_sp, v_t = UOp.variable("start_pos", 0, model.max_context - 1), UOp.variable("toks", 1, pcs)
+      inp = Tensor([[2] * pcs], dtype="int32")[:, :v_t.bind(pcs)].contiguous()
       temp_pf = Tensor([0.0], device=model._pipe_out_dev).realize()
 
+      for sj in st_jits: sj.reset(); sj.cnt = 1
       with patch("tinygrad.codegen.hcq2.merge_batch", spy_merge), Context(SCACHE=0):
         cur[0] = "stage0"
-        x0, xn0 = st_jits[0](inp, v_sp.bind(0))
+        st0 = st_jits[0](inp, v_sp.bind(0))
         cur[0] = "stage1"
-        x1, xn1 = st_jits[1](x0, xn0, v_sp.bind(0), v_t.bind(512))
+        st1 = st_jits[1](*(st0 if isinstance(st0, tuple) else (st0,)), v_sp.bind(0), v_t.bind(pcs))
         cur[0] = "stage2"
-        st_jits[2](x1, xn1, temp_pf, v_sp.bind(0), v_t.bind(512))
+        st_jits[2](*(st1 if isinstance(st1, tuple) else (st1,)), temp_pf, v_sp.bind(0), v_t.bind(pcs))
         cur[0] = ""
 
       for b in captured["stage0"]:
