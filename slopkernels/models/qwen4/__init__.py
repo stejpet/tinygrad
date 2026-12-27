@@ -164,9 +164,10 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   use_idx, kp_i, K_pools = c.max_context > c.indexer_top_k, c.indexer_kpool, c.indexer_top_k // c.indexer_kpool
 
   if tgt == (9, 0, 0):
-    # Multi-GPU B2b (TP/EP): cap default prefill chunk at 256 to avoid 3-GPU simultaneous 1024-tok power transients (override via PREFILL_CS)
+    # Multi-GPU B2b (TP/EP): cap default prefill chunk at B2B_MAX_CS (default 64) to avoid 3-GPU lockstep power transients at 150W (override via B2B_MAX_CS=128/256 or PREFILL_CS)
     if ndev > 1:
-      default_cs: tuple[int, ...]|None = (64, 256) if c.max_context >= 256 else None
+      b2b_max_cs = getenv("B2B_MAX_CS", 64)
+      default_cs: tuple[int, ...]|None = tuple(cs for cs in (64, 128, 256) if cs <= b2b_max_cs and c.max_context >= cs) or None
     else:
       default_cs = (64, 256, 512, 1024) if c.max_context >= 1024 else ((64, 256, 512) if c.max_context >= 512 else None)
   else:
