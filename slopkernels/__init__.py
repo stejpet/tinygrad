@@ -302,7 +302,7 @@ def _b_gfx900_gemm() -> UOp:
 def _b_gfx900_gemm_v3() -> UOp:
   qt, tok, inf, outf, ks = _t("qtype", 8, 14), _t("tokens", 16), _t("in_features", 32), _t("out_features", 16), _t("ks", 1, 8)
   rb = _t("raw_bytes", 1, 1 << 40)
-  p_out, p_raw, p_x, vt = _p(0, (tok, outf), "f32"), _p(1, (rb,), "u8"), _p(2, (tok, inf), "u16"), _v(3, "valid_tokens")
+  p_out, p_raw, p_x, vt = _p(0, (tok, outf), "f32"), _p(1, (rb,), "u8"), _p(2, (tok, inf), "f16"), _v(3, "valid_tokens")
   # Direct path (ks == 1): zero extra allocation, zero reduce launch
   k_q8_1 = _gguf._gfx900_gemm_v3_q8_kernel(p_out, p_raw, p_x, tok=tok, out_features=outf, in_features=inf, valid_tokens=vt, ks=UOp.const(1, dtypes.weakint))
   k_q6_1 = _gguf._gfx900_gemm_v3_q6_kernel(p_out, p_raw, p_x, tok=tok, out_features=outf, in_features=inf, valid_tokens=vt, ks=UOp.const(1, dtypes.weakint))

@@ -3171,7 +3171,7 @@ def _gfx900_gemm_v3_q8_kernel(out:UOp, raw:UOp, x:UOp, *, tok:UOp, out_features:
   tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
   out_p = out[0, 0, 0] if len(out.shape) == 3 else out[0, 0]
   return tok_r[0].store(_g9_nat_gguf(src, out_p, raw[0], x[0, 0], bid, tid, tok, out_features, in_features, valid_tokens,
-                                     ks, n_nt, n_kt, k_slice, n_wg, max_iters)).end(tid, bid).sink(
+                                     ks, n_nt, n_kt, k_slice, n_wg, max_iters, UOp.const(0.0, dtypes.half))).end(tid, bid).sink(
     arg=KernelInfo(name="gfx900_gemm_v3_q8", opts_to_apply=()))
 
 @functools.cache
@@ -3312,7 +3312,7 @@ def _gfx900_gemm_v3_q6_kernel(out:UOp, raw:UOp, x:UOp, *, tok:UOp, out_features:
   tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
   out_p = out[0, 0, 0] if len(out.shape) == 3 else out[0, 0]
   return tok_r[0].store(_g9_nat_gguf(src, out_p, raw[0], x[0, 0], bid, tid, tok, out_features, in_features, valid_tokens,
-                                     ks, n_nt, hb_slice, n_steps, row_u16, n_wg, max_iters)).end(tid, bid).sink(
+                                     ks, n_nt, hb_slice, n_steps, row_u16, n_wg, max_iters, UOp.const(0.0, dtypes.half))).end(tid, bid).sink(
     arg=KernelInfo(name="gfx900_gemm_v3_q6", opts_to_apply=()))
 
 @functools.cache
