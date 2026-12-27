@@ -39,6 +39,7 @@ class FallbackTemplate:
   # minimal jinja2.Template-compatible chat template without jinja2, no tool calling support
   def __init__(self, tok:SimpleTokenizer): self.tok = tok
   def role(self, role:str) -> str:
+    if role == 'developer': role = 'system'
     if self.tok.preset == 'olmo': return "<|" + role + "|>\n"  # OLMoE Instruct format
     if self.tok.preset == 'kimi-k2': return "<|im_" + role + "|>" + role + "<|im_middle|>"
     if self.tok.preset == 'qwen2': return "<|im_start|>" + role + "\n"
@@ -55,10 +56,11 @@ class FallbackTemplate:
     if self.tok.preset == 'glm4': return ""
     if self.tok.preset == 'tekken': return "[/INST]"
     return self.tok.decode([self.tok.eos_id])
-  def render(self, messages:list[dict], tools=None, add_generation_prompt:bool=True, preserve_thinking:bool=False, **kwargs) -> str:
+  def render(self, messages:list[dict], tools=None, add_generation_prompt:bool=True, preserve_thinking:bool=False,
+             continue_final_message:bool=False, **kwargs) -> str:
     out = self.tok.decode([self.tok.bos_id] if self.tok.add_bos and self.tok.bos_id is not None else [])
     out += "<sop>" if self.tok.preset == 'glm4' else ""
-    for msg in messages:
+    for i, msg in enumerate(messages):
       out += self.role(msg["role"])
       content = msg.get("content")
       if isinstance(content, str): out += content
@@ -68,8 +70,8 @@ class FallbackTemplate:
           elif c["type"] in ("image", "image_url"): out += "<|vision_start|><|image_pad|><|vision_end|>"
           else: raise RuntimeError(f"unhandled type: {c['type']}")
       elif content is not None: raise RuntimeError(f"unknown content type: {type(content)}")
-      out += self.end_turn()
-    return out + self.role("assistant") if add_generation_prompt else out
+      if not (continue_final_message and i == len(messages) - 1): out += self.end_turn()
+    return out + self.role("assistant") if (add_generation_prompt and not continue_final_message) else out
 
 def _weight_buffer_refs(weights:dict[str, Tensor]) -> dict[str, Tensor]:
   seen: set[UOp] = set()
@@ -266,6 +268,7 @@ def main():
   parser.add_argument("--top_p", type=float, default=1.0, help="Default top-p (nucleus) sampling threshold")
   parser.add_argument("--top_k", type=int, default=0, help="Default top-k sampling limit (0 disables)")
   parser.add_argument("--min_p", type=float, default=0.0, help="Default min-p sampling threshold (0.0 disables)")
+  parser.add_argument("--predict", type=int, default=None, help="Default maximum tokens to generate per request")
   parser.add_argument("--chat_template_kwargs", default=None, help="JSON object of extra kwargs passed to chat template.render()")
   parser.add_argument("--reasoning_effort", default=None, help="Default reasoning_effort passed to chat template (e.g. xhigh, high, low, off)")
   parser.add_argument("--kv_quant", choices=("f16", "q8_0"), default=None, help="KV cache quantization (f16 or q8_0; overrides KV_Q8)")
@@ -350,6 +353,7 @@ def main():
       env.globals['bos_token'] = tok.decode([tok.bos_id]) if tok.bos_id is not None else ""
       env.globals['eos_token'] = tok.decode([tok.eos_id])
       template = env.from_string(ct)
+      template._source = ct
     except ImportError: print("warning: jinja2 is not installed, the model's chat template is disabled")
 
   # warmup the JIT (skip when already loaded from --jit)
@@ -379,7 +383,8 @@ def main():
   if args.serve:
     LLMServer((args.host, args.serve), model, model_name, tok, template,
               default_temp=args.temp, default_top_p=args.top_p, default_top_k=args.top_k, default_min_p=args.min_p,
-              api_key=args.api_key, chat_template_kwargs=chat_template_kwargs, n_slots=args.parallel, mmproj=mmproj).serve_forever()
+              default_max_tokens=args.predict, api_key=args.api_key, chat_template_kwargs=chat_template_kwargs,
+              n_slots=args.parallel, mmproj=mmproj).serve_forever()
 
   # do benchmark
   if args.benchmark is not None:
