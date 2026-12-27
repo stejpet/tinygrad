@@ -536,6 +536,8 @@ def gguf_shard(entries:dict[str, tuple[Tensor, tuple[int, ...], int]], devices:t
       Device[d].allocator.free_cache()
     for data, _, _ in entries.values(): _drop_disk_pages(data)
   else:
+    _pending: list[Tensor] = []
+    _pending_bytes = 0
     for name, ent in entries.items():
       orig_data = ent[0]
       ent, tr_ax = transform(name, ent)
@@ -564,12 +566,16 @@ def gguf_shard(entries:dict[str, tuple[Tensor, tuple[int, ...], int]], devices:t
           if isinstance(data.device, str) and data.device.startswith("DISK"): data = data.to("CPU").realize()
           t = data.reshape(n, -1).shard(devices, 0)
       packed[name] = t.realize()
-      if packed[name].nbytes() >= (16 << 20):
+      _pending.append(data)
+      _pending_bytes += packed[name].nbytes()
+      if _pending_bytes >= (16 << 20):
         for d in devices: Device[d].synchronize()
+        _pending.clear(); _pending_bytes = 0
         _drop_disk_pages(orig_data)
         gc.collect()
       del orig_data, data, ent, t
     for d in devices: Device[d].synchronize(); Device[d].allocator.free_cache()
+    _pending.clear()
     gc.collect()
     Device["CPU"].allocator.free_cache()
   def decode(name:str, shape:tuple[int, ...], typ:int) -> Tensor:

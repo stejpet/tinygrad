@@ -2065,7 +2065,7 @@ def gfx900_q6k_repack_soa(rb_total:int, n_blks_exp:int, chunk_e:int, *, reverse:
   exp_u16 = n_blks_exp * 105
   dst = _p(0, (chunk_e * exp_b,), dtypes.uint8)
   src_t = _p(1, (rb_total,), dtypes.uint8)
-  off_u16_v = _v(2, "repack_off_u16")
+  off_u16_v = UOp.variable("repack_off_u16", 0, (1 << 32) - 1).replace(arg=ParamArg(2, dtypes.weakint, (0, (1 << 32) - 1), "repack_off_u16", AddrSpace.ALU, None))
   total_blks = chunk_e * n_blks_exp
   n_wg = min(total_blks, 16384)
   max_iters = (total_blks + n_wg - 1) // n_wg
@@ -2104,25 +2104,23 @@ def gfx900_q6k_repack_soa(rb_total:int, n_blks_exp:int, chunk_e:int, *, reverse:
 
 @functools.cache
 def gfx900_copy_chunk_back(rb_total:int, chunk_b:int) -> UOp:
-  # Fast vectorized 16B copy of `chunk_b` bytes from scratch -> dst at uint16 offset `off_u16` (= byte_off // 2).
-  assert chunk_b % 16 == 0
+  # Clean 16-bit aligned copy of `chunk_b` bytes from scratch -> dst at uint16 offset `off_u16` (= byte_off // 2).
+  assert chunk_b % 2 == 0
   dst = _p(0, (rb_total,), dtypes.uint8)
   src_t = _p(1, (chunk_b,), dtypes.uint8)
-  off_u16_v = _v(2, "copy_off_u16")
-  n_u4 = chunk_b // 16
-  n_wg = min((n_u4 + 255) // 256, 4096)
-  max_iters = (n_u4 + n_wg * 256 - 1) // (n_wg * 256)
+  off_u16_v = UOp.variable("copy_off_u16", 0, (1 << 32) - 1).replace(arg=ParamArg(2, dtypes.weakint, (0, (1 << 32) - 1), "copy_off_u16", AddrSpace.ALU, None))
+  n_u2 = chunk_b // 2
+  n_wg = min((n_u2 + 255) // 256, 4096)
+  max_iters = (n_u2 + n_wg * 256 - 1) // (n_wg * 256)
   bid, tid = UOp.range(n_wg, 0, AxisType.GLOBAL), UOp.range(256, 1, AxisType.LOCAL)
   c_src = f"""({{
-    typedef unsigned int _u4 __attribute__((ext_vector_type(4), aligned(2)));
-    typedef unsigned int _u4a __attribute__((ext_vector_type(4), aligned(16)));
-    unsigned char* __restrict__ _dst = (unsigned char*)(@0@) + ((long long)(unsigned int)(int)(@2@) << 1);
-    const _u4a* __restrict__ _src = (const _u4a*)(@1@);
+    unsigned short* __restrict__ _dst = (unsigned short*)(@0@) + (long long)(unsigned int)(int)(@2@);
+    const unsigned short* __restrict__ _src = (const unsigned short*)(@1@);
     int _bid = (int)(@3@), _tid = (int)(@4@);
     for (int _it = 0; _it < {max_iters}; ++_it) {{
       int _i = (_bid + _it * {n_wg}) * 256 + _tid;
-      if (_i >= {n_u4}) break;
-      *(_u4*)(_dst + (long long)_i * 16) = _src[_i]; }}
+      if (_i >= {n_u2}) break;
+      _dst[_i] = _src[_i]; }}
     0; }})"""
   tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
   return tok_r[0].store(_g9_nat(c_src, dst[0], src_t[0], off_u16_v, bid, tid)).end(tid, bid).sink(

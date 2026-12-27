@@ -101,17 +101,26 @@ def prepare_weights(weights:dict[str, Tensor], *, all_blks:list[int]|None=None) 
         max_ce_b = max(max_ce_b, cb)
         job_meta.append((base_t, off_b, n_be, n_exp, rev, ce, cb))
       scratch_rp = Tensor.empty(max_ce_b, dtype=dtypes.uint8, device=d_rp).realize()
+      jit_rp: dict[tuple[int, int, int, int, bool], TinyJit] = {}
+      off_var = UOp.variable("repack_off_u16", 0, (1 << 32) - 1)
       for base_t, off_b, n_be, n_exp, rev, ce, cb in job_meta:
         rb_base = int(base_t.numel())
         exp_b = n_be * 210
-        k_rp = K.gfx900_q6k_repack_soa(rb_base, n_be, ce, reverse=rev)
-        k_cp = K.gfx900_copy_chunk_back(rb_base, cb)
+        jk = (rb_base, n_be, ce, cb, rev)
+        if jk not in jit_rp:
+          k_rp = K.gfx900_q6k_repack_soa(rb_base, n_be, ce, reverse=rev)
+          k_cp = K.gfx900_copy_chunk_back(rb_base, cb)
+          def _rp_step(bt:Tensor, sv:Tensor, ov:UOp, _kr=k_rp, _kc=k_cp):
+            (s_out,) = ops.run_uop(_kr, (sv,), bt, ov)
+            (b_out,) = ops.run_uop(_kc, (bt,), s_out, ov)
+            b_out.realize()
+          jit_rp[jk] = TinyJit(_rp_step)
+        runner = jit_rp[jk]
         scr_v = scratch_rp if cb == max_ce_b else scratch_rp[:cb].contiguous().realize()
         for e0 in range(0, n_exp, ce):
           off_u16 = (off_b + e0 * exp_b) // 2
-          (s_out,) = ops.run_uop(k_rp, (scr_v,), base_t, off_u16)
-          (b_out,) = ops.run_uop(k_cp, (base_t,), s_out, off_u16)
-          b_out.realize()
+          runner(base_t, scr_v, off_var.bind(off_u16))
+        Device[d_rp].synchronize()
         buf_x = base_t.uop.buffer
         soa_offs = getattr(buf_x, "_q6k_soa_offs", None)
         if soa_offs is None:
@@ -174,7 +183,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     # Multi-GPU B2b (TP/EP): cap default prefill chunk at B2B_MAX_CS (default 64) to avoid 3-GPU lockstep power transients at 150W (override via B2B_MAX_CS=128/256 or PREFILL_CS)
     if ndev > 1:
       b2b_max_cs = getenv("B2B_MAX_CS", 64)
-      default_cs: tuple[int, ...]|None = tuple(cs for cs in (64, 128, 256) if cs <= b2b_max_cs and c.max_context >= cs) or None
+      all_b2b_cs = (64, 128) if b2b_max_cs == 128 else (64, 256, 512, 1024)
+      default_cs: tuple[int, ...]|None = tuple(cs for cs in all_b2b_cs if cs <= b2b_max_cs and c.max_context >= cs) or None
     else:
       default_cs = (64, 256, 512, 1024) if c.max_context >= 1024 else ((64, 256, 512) if c.max_context >= 512 else None)
   else:
