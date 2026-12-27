@@ -97,11 +97,9 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       M_p, out_f, in_f = int(x.shape[1]), int(w.shape[0]), int(w.shape[1])
       if out_f % 64 == 0 and in_f % 32 == 0:
         vt = valid_tokens if valid_tokens is not None else M_p
-        w_arg = w.bitcast(dtypes.uint16) if w.dtype in (dtypes.bfloat16, dtypes.half) else w
-        x_arg = x.bitcast(dtypes.uint16) if x.dtype in (dtypes.bfloat16, dtypes.half) else x
         out_dt = dtypes.float32 if w.dtype == dtypes.float32 else w.dtype
-        out = ops.run_uop(K.gfx900_gemm_dense(M_p, out_f, in_f, w.dtype, x.dtype, out_dt),
-                          (_alloc((1, M_p, out_f), out_dt, d=w.device),), w_arg, x_arg, vt)[0]
+        out = ops.run_uop(K.gfx900_gemm_dense(M_p, out_f, in_f, w.dtype, x.dtype, out_dt, native_dt=True),
+                          (_alloc((1, M_p, out_f), out_dt, d=w.device),), w, x, vt)[0]
     if out is None: out = _lin_base(key, x, valid_tokens)
     if (lr := loras.get(key)) is not None: out = apply_lora(x, out, lr)
     return out
@@ -229,7 +227,12 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         and pd[3] == R_hc + C_hc and R_hc % 16 == 0 and pd[3] % 16 != 0 and int(pd[1].numel()) % pd[3] == 0):
       rb = int(pd[1].numel()) // pd[3]
       down_in = unwrap(ops.linear_quant(pd[1][:R_hc * rb].contiguous(), xn, pd[0], in_features=pd[2], out_features=R_hc, valid_tokens=T))
-      inj_out = unwrap(ops.linear_quant(pd[1][R_hc * rb:].contiguous(), xn, pd[0], in_features=pd[2], out_features=C_hc, valid_tokens=T))
+      if tgt == (9, 0, 0) and pd[0] == 8 and C_hc == 4 and pd[2] % 256 == 0 and xn.dtype == dtypes.half and getenv("GFX900_FAST_PREFILL", 1):
+        rb_tot = int(prod(int(d0) for d0 in pd[1].uop.max_shard_shape))
+        k_inj = QK.gfx900_hc_inject_q8(C_hc, pd[2], R_hc, T_pad, rb_tot)
+        (inj_out,) = ops.run_uop(k_inj, (_alloc((1, T_pad, C_hc), d=d),), pd[1], xn, T)
+      else:
+        inj_out = unwrap(ops.linear_quant(pd[1][R_hc * rb:].contiguous(), xn, pd[0], in_features=pd[2], out_features=C_hc, valid_tokens=T))
     else:
       down_in = inj_out = _lin(di_k, xn, T)
       if T_pad in (1, 2, 3) and up_k not in loras and (pu := q8_up.get(up_k)) is not None and R_hc % 32 == 0:
@@ -243,7 +246,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     (ds,) = ops.run_uop(QK.hc_down_silu(R_hc, C_hc, T_pad, int(down_in.shape[-1]), di_dt=down_in.dtype, out_dt=h_dt),
                         (_alloc((1, T_pad, R_hc), h_dt, d=d),), down_in, T)
     up = _lin(up_k, ds, T)
-    (h,) = ops.run_uop(QK.hc_up_mix(C_hc, D, T_pad, up_dt=up.dtype, xn_dt=xn.dtype, out_dt=dtypes.float32), (_alloc((1, T_pad, D), d=d),), up, xn, T)
+    h_out_dt = h_dt if (tgt == (9, 0, 0) and getenv("GFX900_FAST_PREFILL", 1)) else dtypes.float32
+    (h,) = ops.run_uop(QK.hc_up_mix(C_hc, D, T_pad, up_dt=up.dtype, xn_dt=xn.dtype, out_dt=h_out_dt), (_alloc((1, T_pad, D), h_out_dt, d=d),), up, xn, T)
     return h, inj_out
 
   def _embed_toks(t_in:Tensor, T:int|UOp, T_pad:int) -> Tensor:
@@ -423,33 +427,50 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       rb_g = int(prod(int(d0) for d0 in mp_g[1].uop.max_shard_shape))
       rb_u = int(prod(int(d0) for d0 in mp_u[1].uop.max_shard_shape))
       moe_v3 = bool(getenv("GFX900_MOE_V3", 0))
+      moe_gu_fuse = bool(getenv("GFX900_MOE_GU_FUSE", 1))
+      mp_d_chk, wd_t_chk = moe_packed.get(p+"ffn_down_exps.weight"), weights[p+"ffn_down_exps.weight"]
+      down_is_q6 = (mp_d_chk is not None and mp_d_chk[0] == 14 and wd_t_chk.uop.axis is None
+                    and int(wd_t_chk.shape[1]) % 128 == 0 and int(wd_t_chk.shape[2]) % 256 == 0)
+      def _moe_x_in(t:Tensor, rows:int, cols:int, want_dt:DType, as_u16:bool=False) -> Tensor:
+        if t.dtype == want_dt and t.uop.has_buffer_identity(after_ok=True):
+          r = t.reshape(rows, cols)
+        else:
+          r = (t.half() if want_dt == dtypes.half else t.float()).reshape(rows, cols).contiguous()
+        return r.bitcast(dtypes.uint16) if (as_u16 and want_dt == dtypes.half) else r
       if moe_dual_pf:
-        hf_m = h.float().reshape(T_pad, D).contiguous()
+        hf_m = _moe_x_in(h, T_pad, D, dtypes.float32)
         k_mdu = K.gfx900_moe_q6_dual_swiglu(T_pad, c.num_experts_per_tok, num_experts, int(wg_t.shape[1]), int(wg_t.shape[2]), rb_g, rb_u, mt_rt)
         (x_mid,) = ops.run_uop(k_mdu, (_alloc((1, T_pad, c.num_experts_per_tok, int(wg_t.shape[1])), d=d_i),), mp_g[1], mp_u[1], hf_m, *rt_outs)
       elif moe_v3:
-        hh_m = h.half().reshape(T_pad, D).contiguous().bitcast(dtypes.uint16)
+        hh_m = _moe_x_in(h, T_pad, D, dtypes.half, as_u16=True)
         k_mg = K.gfx900_moe_q6_bn128_v3(T_pad, c.num_experts_per_tok, 1, num_experts, int(wg_t.shape[1]), int(wg_t.shape[2]), rb_g, mt_rt)
         k_mu = K.gfx900_moe_q6_bn128_v3(T_pad, c.num_experts_per_tok, 1, num_experts, int(wu_t.shape[1]), int(wu_t.shape[2]), rb_u, mt_rt)
         (ge,) = ops.run_uop(k_mg, (_alloc((1, T_pad, c.num_experts_per_tok, int(wg_t.shape[1])), d=d_i),), mp_g[1], hh_m, *rt_outs)
         (ue,) = ops.run_uop(k_mu, (_alloc((1, T_pad, c.num_experts_per_tok, int(wu_t.shape[1])), d=d_i),), mp_u[1], hh_m, *rt_outs)
         h_exp_loc, k_t = int(ge.shape[-1]), T_pad * c.num_experts_per_tok
-        x_mid_dt = dtypes.half if (moe_packed.get(p+"ffn_down_exps.weight") is not None and moe_packed[p+"ffn_down_exps.weight"][0] == 14
-                                   and weights[p+"ffn_down_exps.weight"].uop.axis is None
-                                   and int(weights[p+"ffn_down_exps.weight"].shape[1]) % 128 == 0
-                                   and int(weights[p+"ffn_down_exps.weight"].shape[2]) % 256 == 0) else dtypes.float32
+        x_mid_dt = dtypes.half if down_is_q6 else dtypes.float32
         k_sw_e = QK.moe_swiglu(h_exp_loc, c.num_experts_per_tok, T_pad, gate_dt=ge.dtype, up_dt=ue.dtype, out_dt=x_mid_dt)
         (x_mid_f,) = ops.run_uop(k_sw_e, (_alloc((1, k_t, h_exp_loc), x_mid_dt, d=d_i),), ge.reshape(1, k_t, -1), ue.reshape(1, k_t, -1), T)
         x_mid = x_mid_f.reshape(1, T_pad, c.num_experts_per_tok, -1)
+      elif moe_gu_fuse:
+        h_in_dt = dtypes.half if h.dtype == dtypes.half else dtypes.float32
+        h_m = _moe_x_in(h, T_pad, D, h_in_dt)
+        x_mid_dt = dtypes.half if down_is_q6 else dtypes.float32
+        k_mgu = K.gfx900_moe_q6_gu_swiglu(T_pad, c.num_experts_per_tok, num_experts, int(wg_t.shape[1]), int(wg_t.shape[2]),
+                                          rb_g, rb_u, mt_rt, x_dt=h_in_dt, out_dt=x_mid_dt)
+        (x_mid,) = ops.run_uop(k_mgu, (_alloc((1, T_pad, c.num_experts_per_tok, int(wg_t.shape[1])), x_mid_dt, d=d_i),),
+                               mp_g[1], mp_u[1], h_m, *rt_outs)
       else:
-        hf_m = h.float().reshape(T_pad, D).contiguous()
-        k_mg = K.gfx900_moe_q6_bn128(T_pad, c.num_experts_per_tok, 1, num_experts, int(wg_t.shape[1]), int(wg_t.shape[2]), rb_g, mt_rt)
-        k_mu = K.gfx900_moe_q6_bn128(T_pad, c.num_experts_per_tok, 1, num_experts, int(wu_t.shape[1]), int(wu_t.shape[2]), rb_u, mt_rt)
-        (ge,) = ops.run_uop(k_mg, (_alloc((1, T_pad, c.num_experts_per_tok, int(wg_t.shape[1])), d=d_i),), mp_g[1], hf_m, *rt_outs)
-        (ue,) = ops.run_uop(k_mu, (_alloc((1, T_pad, c.num_experts_per_tok, int(wu_t.shape[1])), d=d_i),), mp_u[1], hf_m, *rt_outs)
+        h_in_dt = dtypes.half if h.dtype == dtypes.half else dtypes.float32
+        h_m = _moe_x_in(h, T_pad, D, h_in_dt)
+        k_mg = K.gfx900_moe_q6_bn128(T_pad, c.num_experts_per_tok, 1, num_experts, int(wg_t.shape[1]), int(wg_t.shape[2]), rb_g, mt_rt, x_dt=h_in_dt)
+        k_mu = K.gfx900_moe_q6_bn128(T_pad, c.num_experts_per_tok, 1, num_experts, int(wu_t.shape[1]), int(wu_t.shape[2]), rb_u, mt_rt, x_dt=h_in_dt)
+        (ge,) = ops.run_uop(k_mg, (_alloc((1, T_pad, c.num_experts_per_tok, int(wg_t.shape[1])), d=d_i),), mp_g[1], h_m, *rt_outs)
+        (ue,) = ops.run_uop(k_mu, (_alloc((1, T_pad, c.num_experts_per_tok, int(wu_t.shape[1])), d=d_i),), mp_u[1], h_m, *rt_outs)
         h_exp_loc, k_t = int(ge.shape[-1]), T_pad * c.num_experts_per_tok
-        k_sw_e = QK.moe_swiglu(h_exp_loc, c.num_experts_per_tok, T_pad, gate_dt=ge.dtype, up_dt=ue.dtype, out_dt=dtypes.float32)
-        (x_mid_f,) = ops.run_uop(k_sw_e, (_alloc((1, k_t, h_exp_loc), d=d_i),), ge.reshape(1, k_t, -1), ue.reshape(1, k_t, -1), T)
+        x_mid_dt = dtypes.half if down_is_q6 else dtypes.float32
+        k_sw_e = QK.moe_swiglu(h_exp_loc, c.num_experts_per_tok, T_pad, gate_dt=ge.dtype, up_dt=ue.dtype, out_dt=x_mid_dt)
+        (x_mid_f,) = ops.run_uop(k_sw_e, (_alloc((1, k_t, h_exp_loc), x_mid_dt, d=d_i),), ge.reshape(1, k_t, -1), ue.reshape(1, k_t, -1), T)
         x_mid = x_mid_f.reshape(1, T_pad, c.num_experts_per_tok, -1)
     else:
       ge, ue = _moe(p+"ffn_gate_exps.weight", sel, he), _moe(p+"ffn_up_exps.weight", sel, he)
@@ -474,11 +495,20 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       if getenv("GFX900_MOE_V3", 0):
         k_md = K.gfx900_moe_q6_bn128_v3(T_pad, c.num_experts_per_tok, c.num_experts_per_tok, num_experts,
                                         int(wd_t.shape[1]), int(wd_t.shape[2]), rb_d, mt_rt)
-        xm_in = (x_mid if x_mid.dtype == dtypes.half else x_mid.half()).reshape(T_pad * c.num_experts_per_tok, int(wd_t.shape[2])).contiguous().bitcast(dtypes.uint16)
+        if x_mid.dtype == dtypes.uint16 and x_mid.uop.has_buffer_identity(after_ok=True):
+          xm_in = x_mid.reshape(T_pad * c.num_experts_per_tok, int(wd_t.shape[2]))
+        elif x_mid.dtype == dtypes.half and x_mid.uop.has_buffer_identity(after_ok=True):
+          xm_in = x_mid.reshape(T_pad * c.num_experts_per_tok, int(wd_t.shape[2])).bitcast(dtypes.uint16)
+        else:
+          xm_in = (x_mid if x_mid.dtype == dtypes.half else x_mid.half()).reshape(T_pad * c.num_experts_per_tok, int(wd_t.shape[2])).contiguous().bitcast(dtypes.uint16)
       else:
+        xm_dt = dtypes.half if x_mid.dtype == dtypes.half else dtypes.float32
         k_md = K.gfx900_moe_q6_bn128(T_pad, c.num_experts_per_tok, c.num_experts_per_tok, num_experts,
-                                     int(wd_t.shape[1]), int(wd_t.shape[2]), rb_d, mt_rt)
-        xm_in = (x_mid if x_mid.dtype == dtypes.float32 else x_mid.float()).reshape(T_pad * c.num_experts_per_tok, int(wd_t.shape[2])).contiguous()
+                                     int(wd_t.shape[1]), int(wd_t.shape[2]), rb_d, mt_rt, x_dt=xm_dt)
+        if x_mid.dtype == xm_dt and x_mid.uop.has_buffer_identity(after_ok=True):
+          xm_in = x_mid.reshape(T_pad * c.num_experts_per_tok, int(wd_t.shape[2]))
+        else:
+          xm_in = (x_mid.half() if xm_dt == dtypes.half else x_mid.float()).reshape(T_pad * c.num_experts_per_tok, int(wd_t.shape[2])).contiguous()
       (x_down,) = ops.run_uop(k_md, (_alloc((1, T_pad, c.num_experts_per_tok, int(wd_t.shape[1])), d=d_i),),
                               mp_d[1], xm_in, *rt_outs)
       ep_red = False
@@ -555,7 +585,13 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
                                            _alloc((1, c.n_k_heads, T_pad, c.head_k_dim), d=d_i),
                                            _alloc((1, c.n_v_heads, T_pad, c.head_v_dim), d=d_i), bank.conv_states[i]),
                                    qkvg, cw_s, start_pos, T)
-          core = unwrap(ops.gated_delta(q, k, v, beta, alpha, bank.rec_states[i], start_pos, T))
+          if (tgt == (9, 0, 0) and getenv("GFX900_GDN_CHUNKED", 1) and T_pad >= 32 and T_pad % 16 == 0
+              and c.head_k_dim == 128 and c.head_v_dim % 32 == 0):
+            k_gdc = QK.gfx900_gdn_chunked(c.n_k_heads, c.n_v_heads, c.head_k_dim, c.head_v_dim, T_pad)
+            core, _ = ops.run_uop(k_gdc, (_alloc((1, c.n_v_heads, T_pad, c.head_v_dim), d=d_i), bank.rec_states[i]),
+                                  q, k, v, beta, alpha, start_pos, T)
+          else:
+            core = unwrap(ops.gated_delta(q, k, v, beta, alpha, bank.rec_states[i], start_pos, T))
         w_sn = weights[p+"ssm_norm.weight"]
         k_ng = QK.gdn_norm_gate(c.n_v_heads, c.head_v_dim, T_pad, eps=c.norm_eps, gate_dt=qkvg.dtype, w_dt=w_sn.dtype,
                                 out_dt=h_dt, gate_stride=int(qkvg.shape[-1]), gate_off=conv_ch)
