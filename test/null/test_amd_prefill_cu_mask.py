@@ -12,7 +12,7 @@ def _se_mask_writes(pkts:list, gc) -> list[tuple[int, int]]:
   i = 0
   while i < len(pkts):
     p = pkts[i]
-    if isinstance(p, int) and (p & 0xffff0000) == 0xc0017600 and i + 2 < len(pkts):
+    if isinstance(p, int) and p == 0xc0017600 and i + 2 < len(pkts):
       reg = pkts[i + 1]
       if isinstance(reg, int) and (reg + 0x2c00) in se_addrs:
         out.append((se_addrs[reg + 0x2c00], pkts[i + 2]))
