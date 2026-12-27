@@ -47,7 +47,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   arch = tgt[0]
   ndev, sharded = (len(dev), True) if isinstance(dev, tuple) else (1, False)
   mtp_blk = c.n_blk
-  has_mtp = (mtp > 0 and n_slots == 1 and f"blk.{mtp_blk}.nextn.eh_proj.weight" in weights)
+  has_mtp = (mtp > 0 and f"blk.{mtp_blk}.nextn.eh_proj.weight" in weights)
   max_draft = min(int(mtp), 2) if has_mtp else 0
   if has_mtp:
     weights = {k: v for k, v in weights.items() if not k.startswith("blk.") or int(k.split(".")[1]) <= mtp_blk}
@@ -1050,14 +1050,14 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     if T_pad > 1 and amd_pipe: return out_tok
     return out_tok.to("CPU") if out_tok.dtype != dtypes.int32 else _pipe_to(out_tok, tokens_dev if tokens_dev is not None else dev)
 
-  def _make_step(bank:_SlotBank) -> Callable:
+  def _make_step(bank:_SlotBank, use_mtp:bool=False) -> Callable:
     def _step(tokens:Tensor, temperature:Tensor, start_pos:int|UOp) -> Tensor:
       T, T_pad = tokens.shape[1], int(tokens.max_shape[1])
       symbolic = isinstance(T, UOp)
       t_in = (tokens.pad_to((1, T_pad)) if symbolic else tokens).to(dev)
-      x_all, xn, x0 = _run_trunk(t_in, T, T_pad, start_pos, save_snaps=False, keep_all_last=has_mtp, bank=bank)
+      x_all, xn, x0 = _run_trunk(t_in, T, T_pad, start_pos, save_snaps=False, keep_all_last=use_mtp, bank=bank)
       deps: list[UOp]|None = None
-      if has_mtp:
+      if use_mtp:
         assert x_all is not None
         xn, deps = _mtp_post(x_all, xn, x0, start_pos, T, T_pad)
       return _head(xn, temperature, T_pad, tokens.device, deps=deps)
@@ -1094,13 +1094,13 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     t_in = tokens.to(dev)
     return _embed_toks(t_in, T, T_pad).realize()
 
-  def _make_embd_step(bank:_SlotBank) -> Callable:
+  def _make_embd_step(bank:_SlotBank, use_mtp:bool=False) -> Callable:
     def _embd_step(x0:Tensor, temperature:Tensor, start_pos:int|UOp, T:int|UOp) -> Tensor:
       T_pad = int(x0.max_shape[1])
       x0_d = x0.shard(dev) if sharded and x0.device != dev else (x0 if x0.device == dev else x0.to(dev))
-      x_all, xn, x0_r = _run_trunk_x0(x0_d, T, T_pad, start_pos, save_snaps=False, keep_all_last=has_mtp, bank=bank)
+      x_all, xn, x0_r = _run_trunk_x0(x0_d, T, T_pad, start_pos, save_snaps=False, keep_all_last=use_mtp, bank=bank)
       deps: list[UOp]|None = None
-      if has_mtp:
+      if use_mtp:
         assert x_all is not None
         xn, deps = _mtp_post(x_all, xn, x0_r, start_pos, T, T_pad)
       return _head(xn, temperature, T_pad, x0.device, deps=deps)
@@ -1119,16 +1119,16 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         if (host := b._host_mv()) is not None: host[:] = raw
         else: b.copy_from(Buffer("NPY", b.nbytes, opaque=raw))
 
-  def _make_pipe_stage_fxns(bank:_SlotBank) -> list[Callable]|None:
+  def _make_pipe_stage_fxns(bank:_SlotBank, use_mtp:bool=False) -> list[Callable]|None:
     if not (amd_pipe and len(stages) >= 2 and len(stages) == len({d for d, _ in stages})): return None
     def _make_stage0(blks:list[int]) -> Callable:
       def _s0(tokens:Tensor, start_pos:int|UOp) -> tuple[Tensor, ...]:
         x, xn, x0, T, T_pad = _embed(tokens)
         x, xn = _run_blocks(x, xn, blks, start_pos, T, T_pad, bank=bank)
-        return (x, xn, x0) if has_mtp else (x, xn)
+        return (x, xn, x0) if use_mtp else (x, xn)
       return _s0
     def _make_stage_mid(d_st:str, blks:list[int]) -> Callable:
-      if has_mtp:
+      if use_mtp:
         def _sm_mtp(x:Tensor, xn:Tensor, x0:Tensor, start_pos:int|UOp, T:int|UOp) -> tuple[Tensor, Tensor, Tensor]:
           x, xn = _run_blocks(x, xn, blks, start_pos, T, int(x.max_shape[1]), bank=bank)
           return x, xn, _pipe_to(x0, d_st)
@@ -1137,7 +1137,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         return _run_blocks(x, xn, blks, start_pos, T, int(x.max_shape[1]), bank=bank)
       return _sm
     def _make_stage_last(blks:list[int]) -> Callable:
-      if has_mtp:
+      if use_mtp:
         def _sl_mtp(x:Tensor, xn:Tensor, x0:Tensor, temperature:Tensor, start_pos:int|UOp, T:int|UOp) -> Tensor:
           T_pad = int(x.max_shape[1])
           x_all, xn = _run_blocks(x, xn, blks, start_pos, T, T_pad, keep_all_last=True, bank=bank)
@@ -1153,19 +1153,19 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
             *(_make_stage_mid(d_st, blks) for d_st, blks in stages[1:-1]),
             _make_stage_last(stages[-1][1])]
 
-  def _make_embd_stage0_fxn(bank:_SlotBank) -> Callable|None:
+  def _make_embd_stage0_fxn(bank:_SlotBank, use_mtp:bool=False) -> Callable|None:
     if not (amd_pipe and len(stages) >= 2 and len(stages) == len({d for d, _ in stages})): return None
     blks = stages[0][1]
     def _es0(x0:Tensor, start_pos:int|UOp, T:int|UOp) -> tuple[Tensor, ...]:
       T_pad = int(x0.max_shape[1])
       x, xn = _embed_from_x0(x0, T, T_pad)
       x, xn = _run_blocks(x, xn, blks, start_pos, T, T_pad, bank=bank)
-      return (x, xn, x0) if has_mtp else (x, xn)
+      return (x, xn, x0) if use_mtp else (x, xn)
     return _es0
 
-  pipe_stage_fxns: list[Callable]|None = _make_pipe_stage_fxns(bank0)
-  embd_stage0_fxn: Callable|None = _make_embd_stage0_fxn(bank0)
-  embd_step0: Callable = _make_embd_step(bank0)
+  pipe_stage_fxns: list[Callable]|None = _make_pipe_stage_fxns(bank0, use_mtp=has_mtp)
+  embd_stage0_fxn: Callable|None = _make_embd_stage0_fxn(bank0, use_mtp=has_mtp)
+  embd_step0: Callable = _make_embd_step(bank0, use_mtp=has_mtp)
 
 
   mtp_bundle: MTPBundle|None = None
@@ -1250,7 +1250,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   n_pipe_stages = len(stages) if pipe_stage_fxns is not None else (len(unique_devs) if amd_pipe else 1)
   p_out_dev = out_dev if amd_pipe else None
   if n_slots == 1:
-    step0 = _make_step(bank0)
+    step0 = _make_step(bank0, use_mtp=has_mtp)
     runner = LLMRunner({cs: TinyJit(step0) for cs in (1, *cs_list)}, runner_weights, c.max_context, recurrent=True, caches=caches,
                        ple_writes=ple_writes, recurrent_states=rec_state_tensors,
                        pipe_stages=n_pipe_stages, pipe_out_dev=p_out_dev, pipe_stage_fxns=pipe_stage_fxns, mtp=mtp_bundle,
@@ -1261,21 +1261,24 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     return runner
   slot_runners: list[LLMRunner] = []
   for s, b in enumerate(banks):
-    s_step = _make_step(b)
+    s_use_mtp = has_mtp and s == 0
+    s_step = _make_step(b, use_mtp=s_use_mtp)
     s_ple = [functools.partial(_write_ple, pt, li) for li, pt in enumerate(b.ple_tables.values())]
-    s_rec = [*b.conv_states.values(), *b.rec_states.values(), *b.ple_states.values()]
-    s_pipe = pipe_stage_fxns if s == 0 else _make_pipe_stage_fxns(b)
-    s_embd_s0 = embd_stage0_fxn if s == 0 else _make_embd_stage0_fxn(b)
-    s_embd_step = embd_step0 if s == 0 else _make_embd_step(b)
+    s_rec = rec_state_tensors if s == 0 else [*b.conv_states.values(), *b.rec_states.values(), *b.ple_states.values()]
+    s_pipe = pipe_stage_fxns if s == 0 else _make_pipe_stage_fxns(b, use_mtp=False)
+    s_embd_s0 = embd_stage0_fxn if s == 0 else _make_embd_stage0_fxn(b, use_mtp=False)
+    s_embd_step = embd_step0 if s == 0 else _make_embd_step(b, use_mtp=False)
     slot_runners.append(LLMRunner({cs: TinyJit(s_step) for cs in (1, *cs_list)}, {}, c.max_context, recurrent=True, caches=slot_cache_lists[s],
                                   ple_writes=s_ple, recurrent_states=s_rec,
                                   pipe_stages=n_pipe_stages, pipe_out_dev=p_out_dev, pipe_stage_fxns=s_pipe,
+                                  mtp=mtp_bundle if s == 0 else None,
                                   embed_toks_fn=_embed_toks_pub, embd_stage0_fxn=s_embd_s0, embd_step_fxn=s_embd_step, set_mrope_fn=_set_mrope,
                                   vision_kernels=vision_kernels))
   batch_decode_jits = {(0, 1): TinyJit(_make_batch_step((0, 1)))}
   runner = LLMRunner(slot_runners[0].jits, runner_weights, c.max_context, recurrent=True, caches=[],
                      ple_writes=slot_runners[0].ple_writes, recurrent_states=slot_runners[0]._recurrent_states,
                      pipe_stages=n_pipe_stages, pipe_out_dev=p_out_dev, pipe_stage_fxns=slot_runners[0]._pipe_stage_fxns,
+                     mtp=mtp_bundle,
                      slot_runners=slot_runners, batch_decode_jits=batch_decode_jits,
                      batch_decode_factory=lambda sids: TinyJit(_make_batch_step(sids)), max_batch_decode=min(n_slots, 3),
                      share_slot_jits=True,

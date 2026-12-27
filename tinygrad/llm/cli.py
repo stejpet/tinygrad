@@ -121,16 +121,31 @@ def export_llm_jit(model:LLMRunner, fn:str, refs:dict[str, Any], *, arch:str="",
     if bj.captured is not None: jits[f"batch:{'_'.join(map(str, sids))}"] = bj
 
   n_slots = model.n_slots
-  sr0_caches = [t.uop.storage_base for t in sr0._cache_tensors] if sr0._cache_tensors else [u.storage_base for u in sr0.caches]
-  caches_per_slot = len(sr0_caches)
-  cache_idx = {b: i for i, b in enumerate(sr0_caches)}
-  rec_indices = [cache_idx[t.uop.storage_base] for t in (sr0._recurrent_states or []) if t.uop.storage_base in cache_idx]
+  slot_cache_counts: list[int] = []
+  slot_rec_indices: list[list[int]] = []
+  for sr in model.slot_runners:
+    sc = [t.uop.storage_base for t in sr._cache_tensors] if sr._cache_tensors else [u.storage_base for u in sr.caches]
+    slot_cache_counts.append(len(sc))
+    cidx = {b: i for i, b in enumerate(sc)}
+    slot_rec_indices.append([cidx[t.uop.storage_base] for t in (sr._recurrent_states or []) if t.uop.storage_base in cidx])
+  if n_slots > 1 and sr0.mtp is not None:
+    sr1 = model.slot_runners[1]
+    for cs, jit in sr1.jits.items():
+      if jit.captured is not None: jits[f"s1:{cs}"] = jit
+    for cs, mb_list in sr1._pipe_stage_jits.items():
+      if mb_list and all(sj.captured is not None for sj in mb_list[0]):
+        for st, sj in enumerate(mb_list[0]): jits[f"s1_pipe_s:{cs}:{st}"] = sj
+    for cs, pj_list in sr1._pipe_jits.items():
+      if pj_list and pj_list[0].captured is not None: jits[f"s1_pipe:{cs}"] = pj_list[0]
+  caches_per_slot = slot_cache_counts[0]
+  rec_indices = slot_rec_indices[0]
   metadata: dict[str, str] = {"llm": str((model.max_context, model.n_draft, [(t.shape, t.dtype.name, t.device) for t in caches]))}
   use_ext = bool(pipe_splits or pipe_s_meta or pipe_j_meta or mtp_meta is not None or n_slots > 1 or has_loras or arch == "qwen4exp")
   if use_ext:
     metadata["llm_ext"] = json.dumps({
       "arch": arch, "pipe_splits": list(pipe_splits), "pipe_stages": sr0._pipe_stages, "pipe_out_dev": sr0._pipe_out_dev,
-      "n_slots": n_slots, "caches_per_slot": caches_per_slot, "rec_indices": rec_indices,
+      "n_slots": n_slots, "caches_per_slot": caches_per_slot, "slot_cache_counts": slot_cache_counts,
+      "rec_indices": rec_indices, "slot_rec_indices": slot_rec_indices,
       "pipe_s": pipe_s_meta, "pipe_j": pipe_j_meta, "mtp": mtp_meta, "has_loras": has_loras,
       "use_weight_refs": bool(pipe_splits or has_loras or arch == "qwen4exp"),
     })
@@ -198,10 +213,25 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
     mtp_bundle = MTPBundle(mtp_meta["max_draft"], draft_jits, draft_chain_jit, verify_jits, rollback_jits, sync_jits,
                            mtp_meta["tok_dev"], draft2_jits=draft2_jits or None)
 
+  s1_jits = {int(k[3:]): jits.pop(k) for k in [k for k in jits if k.startswith("s1:")]}
+  s1_pipe_stage_jits: dict[int, list[list[Any]]] = {}
+  for cs_s, (n_mb, n_st) in (ext.get("pipe_s") or {}).items():
+    cs = int(cs_s)
+    if f"s1_pipe_s:{cs}:0" in jits:
+      mb0 = [jits.pop(f"s1_pipe_s:{cs}:{st}") for st in range(n_st)]
+      s1_pipe_stage_jits[cs] = [mb0, *([_clone_jit(sj) for sj in mb0] for _ in range(n_mb - 1))]
+  s1_pipe_jits: dict[int, list[Any]] = {}
+  for cs_s, n_mb in (ext.get("pipe_j") or {}).items():
+    cs = int(cs_s)
+    if f"s1_pipe:{cs}" in jits:
+      pj0 = jits.pop(f"s1_pipe:{cs}")
+      s1_pipe_jits[cs] = [pj0, *(_clone_jit(pj0) for _ in range(n_mb - 1))]
   base_jits = {int(cs): jit for cs, jit in jits.items()}
   n_slots = int(ext.get("n_slots", 1))
   caches_per_slot = int(ext.get("caches_per_slot", len(caches)))
+  slot_cache_counts = [int(x) for x in ext.get("slot_cache_counts", [caches_per_slot] * n_slots)]
   rec_indices = [int(i) for i in (ext.get("rec_indices") or [])]
+  slot_rec_indices = [[int(i) for i in lst] for lst in ext.get("slot_rec_indices", [rec_indices] * n_slots)]
   arch = ext.get("arch", "")
 
   def _build_ple(slot_caches:list[Tensor]) -> list[Callable]:
@@ -217,29 +247,37 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
                      pipe_stage_jits=pipe_stage_jits, pipe_jits=pipe_jits), max_context
 
   slot_runners: list[LLMRunner] = []
+  c_off = 0
   for s in range(n_slots):
-    sc = caches[s * caches_per_slot:(s + 1) * caches_per_slot]
-    s_rec = [sc[i] for i in rec_indices] if rec_indices else None
+    cnt = slot_cache_counts[s]
+    sc = caches[c_off:c_off + cnt]
+    c_off += cnt
+    s_rec_idx = slot_rec_indices[s]
+    s_rec = [sc[i] for i in s_rec_idx] if s_rec_idx else None
     s_ple = _build_ple(sc)
     if s == 0:
       slot_runners.append(LLMRunner(base_jits, {}, max_context, recurrent=True, caches=sc, ple_writes=s_ple,
                                     vocab_size=vocab_size, recurrent_states=s_rec, pipe_stages=pipe_stages,
-                                    pipe_out_dev=pipe_out_dev, pipe_stage_jits=pipe_stage_jits, pipe_jits=pipe_jits))
+                                    pipe_out_dev=pipe_out_dev, mtp=mtp_bundle, pipe_stage_jits=pipe_stage_jits, pipe_jits=pipe_jits))
+    elif s == 1 and s1_jits:
+      slot_runners.append(LLMRunner(s1_jits, {}, max_context, recurrent=True, caches=sc, ple_writes=s_ple,
+                                    vocab_size=vocab_size, recurrent_states=s_rec, pipe_stages=pipe_stages,
+                                    pipe_out_dev=pipe_out_dev, pipe_stage_jits=s1_pipe_stage_jits, pipe_jits=s1_pipe_jits))
     else:
-      sr0 = slot_runners[0]
-      buf_map = {a.uop.storage_base: b.uop.storage_base for a, b in zip(sr0._cache_tensors, sc)}
-      s_jits = {cs: _clone_jit(j, buf_map=buf_map) for cs, j in sr0.jits.items()}
+      src = slot_runners[1] if (s > 1 and s1_jits) else slot_runners[0]
+      buf_map = {a.uop.storage_base: b.uop.storage_base for a, b in zip(src._cache_tensors, sc)}
+      s_jits = {cs: _clone_jit(j, buf_map=buf_map) for cs, j in src.jits.items()}
       s_ps = {cs: [[_clone_jit(sj, buf_map=buf_map) for sj in mb0] for _ in range(len(mb_list))]
-              for cs, mb_list in sr0._pipe_stage_jits.items() for mb0 in (mb_list[0],)}
+              for cs, mb_list in src._pipe_stage_jits.items() for mb0 in (mb_list[0],)}
       s_pj = {cs: [_clone_jit(pj_list[0], buf_map=buf_map) for _ in range(len(pj_list))]
-              for cs, pj_list in sr0._pipe_jits.items()}
+              for cs, pj_list in src._pipe_jits.items()}
       slot_runners.append(LLMRunner(s_jits, {}, max_context, recurrent=True, caches=sc, ple_writes=s_ple,
                                     vocab_size=vocab_size, recurrent_states=s_rec, pipe_stages=pipe_stages,
                                     pipe_out_dev=pipe_out_dev, pipe_stage_jits=s_ps, pipe_jits=s_pj))
   return LLMRunner(slot_runners[0].jits, runner_weights, max_context, recurrent=True, caches=[],
                    ple_writes=slot_runners[0].ple_writes, vocab_size=vocab_size,
                    recurrent_states=slot_runners[0]._recurrent_states, pipe_stages=pipe_stages, pipe_out_dev=pipe_out_dev,
-                   slot_runners=slot_runners, batch_decode_jits=batch_decode_jits, share_slot_jits=True), max_context
+                   mtp=mtp_bundle, slot_runners=slot_runners, batch_decode_jits=batch_decode_jits, share_slot_jits=True), max_context
 
 from tinygrad.llm.serve import LLMServer
 

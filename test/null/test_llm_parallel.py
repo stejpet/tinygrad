@@ -9,8 +9,8 @@ from tinygrad.llm.cli import FallbackTemplate
 from tinygrad.llm.gguf import ggml_data_to_tensor
 from tinygrad.llm.lora import load_loras
 from tinygrad.llm.model import Transformer
-from tinygrad.llm.runner import LLMRunner, RunnerAdapter
-from tinygrad.llm.scheduler import Request as SchedulerRequest, Scheduler
+from tinygrad.llm.runner import LLMRunner, MTPBundle, RunnerAdapter
+from tinygrad.llm.scheduler import Request as SchedulerRequest, Scheduler, StepPlan, StepResult
 from tinygrad.llm.serve import LLMServer
 from tinygrad.uop.ops import Ops
 from slopkernels.models import qwen4 as qwen4_mod
@@ -155,7 +155,7 @@ class TestParallelSchedulerParity(unittest.TestCase):
       self.assertEqual(req_b.generated, ref_b)
       self.assertEqual(_drain_req(req_a), ref_a)
       self.assertEqual(_drain_req(req_b), ref_b)
-      self.assertGreaterEqual(adapter.batch_decode_calls, 4)
+      self.assertGreaterEqual(adapter.batch_decode_calls, 3)
       self.assertEqual(sorted(adapter.free_slots), [0, 1])
       self.assertEqual(adapter.active, {})
       # Verify persistent cached token & temperature buffers reuse the exact same Buffer across updates
@@ -554,6 +554,280 @@ class TestLLMServerParallelHTTP(unittest.TestCase):
       finally:
         server.shutdown()
         server.server_close()
+
+
+
+
+class TestSchedulerITLPacingAndDynamicMTP(unittest.TestCase):
+  def test_decode_burst_pacing_and_step_plan(self):
+    class _CountingAdapter:
+      max_context = 256
+      def __init__(self, slots:int=2):
+        self.free = list(range(slots))
+        self.events: list[tuple[str, int]] = []
+      def attach(self, req:SchedulerRequest) -> bool:
+        if not self.free: return False
+        req.state = self.free.pop(0)
+        req.n = 0
+        return True
+      def prefill(self, req:SchedulerRequest, end:int, *, replay:bool=False) -> StepResult:
+        self.events.append(("prefill", end - req.n))
+        toks = [100 + end] if end == req.prefill_target and not replay else []
+        return StepResult(tokens=toks, n=end)
+      def decode(self, reqs:list[SchedulerRequest]) -> list[StepResult]:
+        self.events.append(("decode", len(reqs)))
+        return [StepResult(tokens=[200 + r.n], n=r.n + 1) for r in reqs]
+      def release(self, req:SchedulerRequest, *, keep:bool) -> None:
+        self.free.append(req.state)
+        req.state = None
+
+    adapter = _CountingAdapter(slots=2)
+    sched = Scheduler(adapter, prefill_chunk=4, decode_burst=3, is_end=lambda _: False)
+    req_dec = SchedulerRequest([1, 2], max_tokens=20)
+    sched.submit(req_dec)
+    sched.step()  # prefills req_dec (len 2 <= 4) -> enters decoding
+    self.assertEqual(sched.last_plan, StepPlan(step_kind="prefill", decode_count=0, prefill_tokens=2))
+
+    # Submit a long 16-token prompt (4 chunks of 4) while req_dec is actively decoding
+    req_long = SchedulerRequest(list(range(10, 26)), max_tokens=2)
+    sched.submit(req_long)
+
+    plans: list[StepPlan] = []
+    # Token-bucket ITL pacing: 1st chunk runs right away, then 3 decode-only steps per subsequent chunk until final chunk!
+    for _ in range(9):
+      sched.step()
+      plans.append(sched.last_plan)
+
+    # Step 1: 1st paced prefill chunk (4 tokens, rem 12) alongside decode
+    self.assertEqual(plans[0], StepPlan(step_kind="prefill+decode", decode_count=1, prefill_tokens=4))
+    # Steps 2..4: 3 decode-only burst steps (zero prefill interference!)
+    self.assertEqual([p.step_kind for p in plans[1:4]], ["decode", "decode", "decode"])
+    self.assertEqual([p.decode_count for p in plans[1:4]], [1, 1, 1])
+    # Step 5: 2nd paced prefill chunk (4 tokens, rem 8)
+    self.assertEqual(plans[4], StepPlan(step_kind="prefill+decode", decode_count=1, prefill_tokens=4))
+    # Steps 6..8: next 3 decode-only burst steps
+    self.assertEqual([p.step_kind for p in plans[5:8]], ["decode", "decode", "decode"])
+    # Step 9: 3rd paced prefill chunk (4 tokens, leaving remaining=4 <= prefill_chunk!)
+    self.assertEqual(plans[8], StepPlan(step_kind="prefill+decode", decode_count=1, prefill_tokens=4))
+    # Step 10: final chunk has remaining=4 <= prefill_chunk -> finishes promptly alongside active decode!
+    sched.step()
+    self.assertEqual(sched.last_plan, StepPlan(step_kind="prefill+decode", decode_count=1, prefill_tokens=4))
+    # Step 11: both requests now decode together!
+    sched.step()
+    self.assertEqual(sched.last_plan, StepPlan(step_kind="decode", decode_count=2, prefill_tokens=0))
+
+  def test_short_prompt_priority_over_long_prompt_and_env_burst(self):
+    import os
+    class _OrderAdapter:
+      max_context = 512
+      def __init__(self):
+        self.free = [0, 1, 2]
+        self.prefill_order: list[int] = []
+      def attach(self, req:SchedulerRequest) -> bool:
+        if not self.free: return False
+        req.state = self.free.pop(0)
+        req.n = 0
+        return True
+      def prefill(self, req:SchedulerRequest, end:int, *, replay:bool=False) -> StepResult:
+        self.prefill_order.append(len(req.ids))
+        toks = [1] if end == req.prefill_target and not replay else []
+        return StepResult(tokens=toks, n=end)
+      def decode(self, reqs:list[SchedulerRequest]) -> list[StepResult]:
+        return [StepResult(tokens=[2], n=r.n + 1) for r in reqs]
+      def release(self, req:SchedulerRequest, *, keep:bool) -> None:
+        self.free.append(req.state)
+        req.state = None
+
+    with patch.dict(os.environ, {"SCHED_DECODE_BURST": "4"}):
+      adapter = _OrderAdapter()
+      sched = Scheduler(adapter, prefill_chunk=8, is_end=lambda _: False)
+      self.assertEqual(sched.decode_burst, 4)
+      self.assertEqual(sched.prefill_chunk, 8)
+      # Submit a 64-token prompt first, then a 3-token tool call prompt
+      req_long = SchedulerRequest(list(range(64)), max_tokens=2)
+      req_short = SchedulerRequest([1, 2, 3], max_tokens=2)
+      sched.submit(req_long)
+      sched.submit(req_short)
+      sched.step()
+      # Shortest-remaining-first picks the 3-token prompt FIRST so 64-token prompt never starves it!
+      self.assertEqual(adapter.prefill_order[0], 3)
+      self.assertTrue(req_short in sched.decoding)
+      self.assertTrue(req_long in sched.filling)
+
+  def test_default_prefill_chunk_sharded_vs_pipeline(self):
+    # Single/pipeline runner defaults to 512, sharded runner defaults to 256
+    with Context(DEV="CPU"):
+      r_pipe = _make_cpu_stateful_runner(n_slots=2)
+      self.assertFalse(r_pipe.is_sharded)
+      self.assertEqual(r_pipe.prefill_chunk, 512)
+      self.assertEqual(RunnerAdapter(r_pipe).prefill_chunk, 512)
+      r_pipe.is_sharded = True
+      r_pipe.prefill_chunk = 256
+      self.assertEqual(RunnerAdapter(r_pipe).prefill_chunk, 256)
+
+  def test_dynamic_b1_mtp_and_b2_batch_switching_parity(self):
+    """Verifies dynamic B=1 MTP on slot 0 -> automatic switch to B>=2 decode_batch -> return to B=1 MTP on new request, bit-exact."""
+    with Context(DEV="CPU"):
+      ref_runner = _make_cpu_stateful_runner(n_slots=1, seed=77)
+      runner2 = _make_cpu_stateful_runner(n_slots=2, seed=77)
+      sr0 = runner2.slot_runners[0]
+
+      # Build an exact CPU MTPBundle backed by a shadow copy of slot 0's stateful step (deterministic greedy)
+      # Draft predicts the exact next token (or alternates exact/wrong to exercise both accept and rollback!)
+      ref_for_mtp = _make_cpu_stateful_runner(n_slots=1, seed=77)
+      # Access slot 0's internal rec/kv cache tensors for snapshot/rollback
+      rec0, kv0 = sr0._cache_tensors[0], sr0._cache_tensors[1]
+      rec_snaps = [Tensor.zeros_like(rec0).realize() for _ in range(2)]
+      step_fn0 = sr0.jits[1].fxn
+      draft_call_count = [0]
+
+      def _run_one_slot0(tok:int, pos:int) -> int:
+        out = step_fn0(Tensor([[tok]], dtype=dtypes.int32), Tensor([0.0]), pos).realize()
+        return int(out.item())
+
+      def _make_draft(k:int):
+        def _fn(toks:Tensor, temp:Tensor, sp:int|UOp) -> Tensor:
+          draft_call_count[0] += 1
+          # Predict token 0 every 3rd call (forced reject) and exact oracle token otherwise
+          sp_i = int(sp.unbind()[1]) if isinstance(sp, UOp) else int(sp)
+          last_t = int(toks.numpy().reshape(-1)[-1])
+          if draft_call_count[0] % 3 == 0:
+            return Tensor([[0]], dtype=dtypes.int32).realize()
+          # Snapshot rec0/kv0, run 1 step to get oracle next token, restore!
+          rec_bak = rec0.numpy().copy()
+          kv_bak = kv0.numpy().copy()
+          nxt = _run_one_slot0(last_t, sp_i + k - 1)
+          rec0.assign(Tensor(rec_bak, device="CPU")).realize()
+          kv0.assign(Tensor(kv_bak, device="CPU")).realize()
+          return Tensor([[nxt]], dtype=dtypes.int32).realize()
+        return _fn
+
+      def _draft_chain(toks:Tensor, temp:Tensor, sp:int|UOp) -> Tensor:
+        return Tensor([[1]], dtype=dtypes.int32).realize()
+
+      def _make_verify(T_v:int):
+        def _fn(toks:Tensor, temp:Tensor, sp:int|UOp) -> Tensor:
+          sp_i = int(sp.unbind()[1]) if isinstance(sp, UOp) else int(sp)
+          tlist = [int(x) for x in toks.numpy().reshape(-1)]
+          outs = []
+          for j, t in enumerate(tlist):
+            outs.append(_run_one_slot0(t, sp_i + j))
+            if j < 2: rec_snaps[j].assign(rec0).realize()
+          return Tensor([outs], dtype=dtypes.int32).realize()
+        return _fn
+
+      def _make_rollback(s:int):
+        def _fn(): rec0.assign(rec_snaps[s]).realize()
+        return _fn
+
+      def _make_sync(s:int):
+        def _fn(): pass
+        return _fn
+
+      mtp = MTPBundle(
+        max_draft=2,
+        draft_jits={k: _make_draft(k) for k in (1, 2, 3)},
+        draft_chain_jit=_draft_chain,
+        verify_jits={T_v: _make_verify(T_v) for T_v in (2, 3)},
+        rollback_jits={s: _make_rollback(s) for s in (0, 1)},
+        sync_pending_jits={s: _make_sync(s) for s in (0, 1, 2)},
+        tok_dev="CPU",
+      )
+      sr0.mtp = mtp
+      runner2.mtp = mtp
+
+      adapter = RunnerAdapter(runner2)
+      sched = Scheduler(adapter, prefill_chunk=8, decode_burst=6, is_end=lambda _: False)
+
+      prompt_a = [3, 7, 11, 15]
+      prompt_b = [20, 21, 22, 23]
+      prompt_c = [30, 31, 32]
+      ref_a = _run_seq_reference(ref_runner, prompt_a, max_tokens=10)
+      ref_b = _run_seq_reference(ref_runner, prompt_b, max_tokens=6)
+      ref_c = _run_seq_reference(ref_runner, prompt_c, max_tokens=6)
+
+      # Phase 1: req_a runs solo -> MUST use dynamic B=1 MTP!
+      req_a = SchedulerRequest(prompt_a, max_tokens=10)
+      sched.submit(req_a)
+      sched.step()  # prefill req_a
+      sched.step()  # solo decode -> MTP!
+      self.assertGreater(adapter.mtp_decode_calls, 0)
+      self.assertEqual(adapter.batch_decode_calls, 0)
+
+      # Phase 2: req_b arrives while req_a is still decoding -> switches cleanly to B=2 decode_batch!
+      req_b = SchedulerRequest(prompt_b, max_tokens=6)
+      sched.submit(req_b)
+      while not (req_a.done and req_b.done):
+        sched.step()
+      self.assertIsNone(req_a.error)
+      self.assertIsNone(req_b.error)
+      self.assertEqual(req_a.generated, ref_a)
+      self.assertEqual(req_b.generated, ref_b)
+      self.assertGreater(adapter.batch_decode_calls, 0)
+
+      # Phase 3: fresh solo req_c arrives -> slot 0 is free -> re-enables B=1 MTP!
+      mtp_before_c = adapter.mtp_decode_calls
+      req_c = SchedulerRequest(prompt_c, max_tokens=6)
+      sched.submit(req_c)
+      while not req_c.done:
+        sched.step()
+      self.assertIsNone(req_c.error)
+      self.assertEqual(req_c.generated, ref_c)
+      self.assertGreater(adapter.mtp_decode_calls, mtp_before_c)
+
+  def test_qwen4_n_slots2_with_mtp_enabled_null_gfx900(self):
+    """Confirms qwen4.build keeps MTP enabled when n_slots > 1 on slot 0 while slot 1 stays non-MTP."""
+    with Context(DEV="NULL:HIP:gfx900", SLOP=2, KV_Q8=1, TOPK_SAMPLE=1), patch("tinygrad.llm.ops.amd_target", return_value=(9, 0, 0)):
+      D, C_hc, R_hc, H, H_kv, D_h, V, ctx = 2048, 4, 256, 16, 2, 256, 4096, 2048
+      H_e, H_sh, E, I_h, I_d = 512, 512, 16, 4, 128
+      kv, entries, ple_entry = _make_full_gfx900_qwen4_entries(lambda _: "NULL", ctx=ctx, V=V)
+      kv["qwen4exp.block_count"] = 3
+      kv["qwen4exp.nextn_predict_layers"] = 1
+      # Add blk.2 (mtp_blk = 2) weights
+      def add_q8(name:str, shape:tuple[int, ...]):
+        entries[name] = (Tensor.empty((prod(shape) // 32) * 34, dtype=dtypes.uint8, device="NULL").realize(), shape, 8)
+      def add_q6k(name:str, shape:tuple[int, ...]):
+        entries[name] = (Tensor.empty((prod(shape) // 256) * 210, dtype=dtypes.uint8, device="NULL").realize(), shape, 14)
+      def add_f(name:str, shape:tuple[int, ...], bf16:bool=False):
+        entries[name] = (Tensor.empty(prod(shape) * (2 if bf16 else 4), dtype=dtypes.uint8, device="NULL").realize(), shape, 30 if bf16 else 0)
+      p = "blk.2."
+      add_f(p + "nextn.enorm.weight", (D,))
+      add_f(p + "nextn.hnorm.weight", (C_hc * D,))
+      add_q8(p + "nextn.eh_proj.weight", (D, 2 * D))
+      add_f(p + "nextn.hc_head_norm.weight", (C_hc * D,))
+      add_q8(p + "nextn.hc_head_down.weight", (R_hc, C_hc * D))
+      add_q8(p + "nextn.hc_head_up.weight", (C_hc * D, R_hc))
+      for k in ("hc_attn_norm", "hc_ffn_norm"): add_f(p + k + ".weight", (C_hc * D,))
+      for k in ("hc_attn_down_inject", "hc_ffn_down_inject"): add_q8(p + k + ".weight", (R_hc + C_hc, C_hc * D))
+      for k in ("hc_attn_up", "hc_ffn_up"): add_q8(p + k + ".weight", (C_hc * D, R_hc))
+      add_q8(p + "attn_q.weight", (2 * H * D_h, D))
+      for k in ("attn_k", "attn_v"): add_q8(p + k + ".weight", (H_kv * D_h, D))
+      add_q8(p + "attn_output.weight", (D, H * D_h))
+      for k in ("attn_q_norm", "attn_k_norm"): add_f(p + k + ".weight", (D_h,))
+      add_f(p + "indexer.q_proj.weight", (I_h * I_d, D), bf16=True)
+      add_f(p + "indexer.k_proj.weight", (I_d, D), bf16=True)
+      for k in ("indexer.q_norm", "indexer.k_norm"): add_f(p + k + ".weight", (I_d,))
+      add_f(p + "ffn_gate_inp.weight", (E, D))
+      add_q6k(p + "ffn_gate_exps.weight", (E, H_e, D))
+      add_q6k(p + "ffn_up_exps.weight", (E, H_e, D))
+      add_q6k(p + "ffn_down_exps.weight", (E, D, H_e))
+      add_q8(p + "ffn_gate_shexp.weight", (H_sh, D))
+      add_q8(p + "ffn_up_shexp.weight", (H_sh, D))
+      add_q8(p + "ffn_down_shexp.weight", (D, H_sh))
+      add_f(p + "ffn_gate_inp_shexp.weight", (D,))
+
+      weights = {k: ggml_data_to_tensor(d.flatten(), prod(sh), typ).reshape(sh) for k, (d, sh, typ) in entries.items()}
+      runner = qwen4_mod.build(kv, weights, max_context=ctx, chunk_sizes=(64,), ple_entry=ple_entry, mtp=2, n_slots=2)
+      self.assertEqual(runner.n_slots, 2)
+      self.assertIsNotNone(runner.mtp)
+      self.assertIsNotNone(runner.slot_runners[0].mtp)
+      self.assertIsNone(runner.slot_runners[1].mtp)
+      self.assertEqual(runner.mtp.max_draft, 2)
+      # Exercise slot 0 prefill + MTP draft/verify + slot 1 prefill + batch decode on NULL:HIP:gfx900
+      runner.slot_runners[0].prefill_range([1, 2, 3, 4], 0, 4, temperature=0.0)
+      runner.slot_runners[1].prefill_range([5, 6, 7, 8], 0, 4, temperature=0.0)
+      outs = runner.decode_batch((0, 1), [9, 10], [4, 4], [[1, 2, 3, 4, 9], [5, 6, 7, 8, 10]], [0.0, 0.0])
+      self.assertEqual(len(outs), 2)
 
 
 if __name__ == "__main__":

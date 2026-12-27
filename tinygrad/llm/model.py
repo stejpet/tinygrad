@@ -1431,7 +1431,7 @@ class Transformer(LLMRunner):
       if not qwen4_b2b:
         assert heads % shard == 0, f"tensor parallel needs the attention heads to split over {shard} devices"
     mtp_depth = getenv("MTP", 0) if mtp is None else mtp
-    keep_mtp = (mtp_depth > 0 and n_slots == 1 and arch == 'qwen4exp' and kv.get(f'{arch}.nextn_predict_layers', 0) > 0
+    keep_mtp = (mtp_depth > 0 and arch == 'qwen4exp' and kv.get(f'{arch}.nextn_predict_layers', 0) > 0
                 and load_model is not None and (shard == 1 or qwen4_b2b))
     state_dict, lora_map, block_devices, pipe_splits = load_gguf_weights(
       kv, entries, shard=shard, pipeline=pipeline, loras=loras, keep_mtp=keep_mtp, keep_draft=draft is not None)
