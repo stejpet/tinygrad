@@ -12,7 +12,7 @@ from tinygrad.llm.gguf import GGUFPackedTable, find_packed
 from tinygrad.llm.kv_pool import KVCacheSliceSpec, PageManager
 from tinygrad.llm.lora import apply_embd_lora, apply_lora
 from tinygrad.llm.mmproj import compute_mrope_table
-from tinygrad.llm.runner import LLMRunner, MTPBundle, _tensor_buffers
+from tinygrad.llm.runner import LLMRunner, MTPBundle, _tensor_buffers, _copy_host_to_bufs
 from tinygrad.codegen.multi import multi_pm
 from tinygrad.uop.ops import Ops, graph_rewrite
 from slopkernels.models import kernels as K
@@ -501,13 +501,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     arr = array.array("i", [0]) * max_pages
     for idx_p, pg in enumerate(pages[:max_pages]): arr[idx_p] = pg
     raw = memoryview(arr).cast("B")
-    for bt_t in bt_prefill_by_dev.values():
-      for b in _tensor_buffers(bt_t):
-        b.ensure_allocated()
-        if Device.DEFAULT == "NULL" or (isinstance(b.device, str) and b.device.startswith("NULL")): continue
-        b.allocator.dev.synchronize()
-        if (host := b._host_mv()) is not None: host[:] = raw
-        else: b.copy_from(Buffer("NPY", b.nbytes, opaque=raw))
+    _copy_host_to_bufs([(b, raw) for bt_t in bt_prefill_by_dev.values() for b in _tensor_buffers(bt_t)])
   _sync_slot_bt.invalidate = lambda: _last_bt_synced.__setitem__(0, None)  # type: ignore[attr-defined]
 
   p2p_ar_state: tuple|None = None

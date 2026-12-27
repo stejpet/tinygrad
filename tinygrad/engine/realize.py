@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from tinygrad.helpers import colored, DEBUG, GlobalCounters, ansipad, Context, to_tuple, unwrap, dedup, pluralize, to_name
 from tinygrad.helpers import time_to_str, PROFILE, ProfilePointEvent, cpu_events, perf_counter_us, cpu_profile
 from tinygrad.uop.ops import Ops, PatternMatcher, UOp, UPat, sym_infer, GroupOp, graph_rewrite, exec_alu, rewrite_group
-from tinygrad.device import Device, Buffer, ProfileGraphEntry, HOST_DEVS, BufferSpec, Compiled, host_of, last_host
+from tinygrad.device import Device, Buffer, MultiBuffer, ProfileGraphEntry, HOST_DEVS, BufferSpec, Compiled, host_of, last_host
 from tinygrad.dtype import AddrSpace, dtypes, truncate
 from tinygrad.renderer import TinyELF
 from tinygrad.codegen import to_program
@@ -159,10 +159,38 @@ def devices_of(linear:UOp) -> list[str]:
 # **** link: allocs to buffers, addresses to consts
 
 @dataclass
-class LinkCtx: inputs:list[UOp]; refs:list[UOp] = field(default_factory=list) # noqa: E702
+class LinkCtx:
+  inputs:list[UOp]
+  refs:list[UOp] = field(default_factory=list)
+  scratch_pool:dict[tuple[str, BufferSpec], list[Buffer]]|None = None
+  used_scratch:set[int] = field(default_factory=set)
+
+def _pool_alloc_single(ctx:LinkCtx, device:str, nbytes:int, spec:BufferSpec|None) -> Buffer:
+  assert ctx.scratch_pool is not None
+  dev_name = Device.canonicalize(device)
+  key = (dev_name, spec if spec is not None else BufferSpec())
+  pool = ctx.scratch_pool.setdefault(key, [])
+  best: Buffer|None = None
+  for buf in pool:
+    if id(buf) not in ctx.used_scratch and buf.nbytes >= nbytes and (best is None or buf.nbytes < best.nbytes):
+      best = buf
+  if best is None:
+    best = Buffer(dev_name, nbytes, options=spec)
+    pool.append(best)
+  ctx.used_scratch.add(id(best))
+  return best.view(nbytes, 0) if best.nbytes > nbytes else best
 
 def bufferize_buf(ctx:LinkCtx, b:UOp) -> UOp:
-  if b.arg.name is None: return UOp.new_buffer(b.device, b.max_numel(), b.dtype, options=b.arg.spec)
+  if b.arg.name is None:
+    if ctx.scratch_pool is not None and b.max_numel() > 0:
+      nbytes = b.max_numel() * b.dtype.itemsize
+      if isinstance(b.device, str):
+        return UOp.from_buffer(_pool_alloc_single(ctx, b.device, nbytes, b.arg.spec), b.dtype)
+      if isinstance(b.device, tuple):
+        mb = MultiBuffer.__new__(MultiBuffer)
+        mb.bufs = [_pool_alloc_single(ctx, d, nbytes, b.arg.spec) for d in b.device]
+        return UOp.from_buffer(mb, b.dtype)
+    return UOp.new_buffer(b.device, b.max_numel(), b.dtype, options=b.arg.spec)
   dev, spec = Device[b.device], b.arg.spec or BufferSpec(cpu_access=True)
   r = Buffer(dev.device, max(b.max_numel(), 1) * b.dtype.itemsize, options=spec, preallocate=True)
   return UOp.from_buffer(r, b.dtype, host_of())
@@ -215,12 +243,12 @@ pm_resolve_link = PatternMatcher([
   (UPat(Ops.AFTER, name="a"), resolve_after),
 ])
 
-@rewrite_group(lambda _,input_uops=None,ret=None: f"Link {pluralize('Kernel', len(ret.src))}")
-def link_linear(linear:UOp, input_uops:list[UOp]|None=None) -> UOp:
+@rewrite_group(lambda _,input_uops=None,scratch_pool=None,ret=None: f"Link {pluralize('Kernel', len(ret.src))}")
+def link_linear(linear:UOp, input_uops:list[UOp]|None=None, scratch_pool:dict|None=None) -> UOp:
   # link opens the devices the linear uses, opening a device registers its link buffers and rules
   for d in devices_of(linear): Device[d]
   linked = graph_rewrite(linear, Compiled.pm_link, walk=True, name="link programs") if Compiled.pm_link.patterns else linear
-  ctx = LinkCtx(input_uops or [])
+  ctx = LinkCtx(input_uops or [], scratch_pool=scratch_pool)
   linked = graph_rewrite(linked, pm_resolve_link+Compiled.pm_link, ctx=ctx, walk=True, name="link")
   if ctx.refs: linked = linked.replace(src=(linked.src[0].after(*dedup(ctx.refs)), *linked.src[1:])) # attach refs to linear
   return linked

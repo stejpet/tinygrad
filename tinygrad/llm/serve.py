@@ -280,6 +280,7 @@ class Request(SchedulerRequest):
 
 class Handler(VizHandler):
   server: LLMServer
+  disable_nagle_algorithm = True
   def log_request(self, code='-', size='-'): pass
   def send_response(self, code, message=None):
     self._responded = True
@@ -324,6 +325,8 @@ class Handler(VizHandler):
   def stream_json(self, source):
     errored = False
     try:
+      try: self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+      except (OSError, AttributeError): pass
       self.send_response(200)
       self.send_header("Content-Type", "text/event-stream")
       self.send_header("Cache-Control", "no-cache")

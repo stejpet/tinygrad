@@ -47,12 +47,15 @@ class ModelAdapter(Protocol):
 
 class Scheduler:
   def __init__(self, adapter:ModelAdapter, prefill_chunk:int=512, is_end:Callable[[int], bool]|None=None,
-               prefill_zero:bool=False, decode_burst:int|None=None):
+               prefill_zero:bool=False, decode_burst:int|None=None, decode_prefill_chunk:int|None=None):
     if prefill_chunk <= 0: raise ValueError("prefill_chunk must be positive")
     if decode_burst is None: decode_burst = int(os.environ.get("SCHED_DECODE_BURST", "6"))
     if decode_burst < 0: raise ValueError("decode_burst must be nonnegative")
+    if decode_prefill_chunk is None: decode_prefill_chunk = int(os.environ.get("SCHED_DECODE_PREFILL_CHUNK", "256"))
+    if decode_prefill_chunk < 0: raise ValueError("decode_prefill_chunk must be nonnegative")
     self.adapter, self.prefill_chunk, self.is_end, self.prefill_zero = adapter, prefill_chunk, is_end or (lambda _: False), prefill_zero
     self.decode_burst = decode_burst
+    self.decode_prefill_chunk = min(decode_prefill_chunk, prefill_chunk) if decode_prefill_chunk > 0 else 0
     self._decode_burst_count = decode_burst
     self.last_plan = StepPlan()
     self.waiting: queue.Queue[Request] = queue.Queue()
@@ -149,16 +152,27 @@ class Scheduler:
     changed |= admitted
 
     self.filling = [r for r in self.filling if not r.done]
+    if self.filling and (promo_fn := getattr(self.adapter, "try_promote_from_ram", None)) is not None:
+      for r in self.filling:
+        if r.n == 0 or (r.system_prefix_len > 0 and r.n < r.system_prefix_len):
+          if promo_fn(r): changed = True
     do_prefill = False
     do_decode = bool(decode_rows)
+    eff_chunk = min(self.prefill_chunk, self.decode_prefill_chunk) if (decode_rows and self.decode_prefill_chunk > 0) else self.prefill_chunk
     fill_idx = 0
+    pb_fn = getattr(self.adapter, "prefill_boundary", None)
     if self.filling:
-      # Shortest-remaining-first so a 64K prompt never starves a short tool call; ties keep arrival order.
-      fill_idx = min(range(len(self.filling)), key=lambda i: self.filling[i].prefill_target - self.filling[i].n)
+      # Prioritize finishing an in-progress uncached system prefix so siblings can promote from RAM;
+      # otherwise shortest-remaining-first so a 64K prompt never starves a short tool call; ties keep arrival order.
+      def _fill_key(i:int) -> tuple[int, int]:
+        r = self.filling[i]
+        leader = (pb_fn is not None and r.n > 0 and pb_fn(r) is not None)
+        return (0 if leader else 1, r.prefill_target - r.n)
+      fill_idx = min(range(len(self.filling)), key=_fill_key)
       best_rem = self.filling[fill_idx].prefill_target - self.filling[fill_idx].n
       if not decode_rows:
         do_prefill = True
-      elif best_rem <= self.prefill_chunk:
+      elif best_rem <= eff_chunk:
         # Promptly finish single-chunk / final-chunk prefills alongside active decode.
         do_prefill = True
       elif self.decode_burst == 0:
@@ -174,8 +188,8 @@ class Scheduler:
     if do_prefill and self.filling:
       req = self.filling.pop(fill_idx)
       target = req.prefill_target
-      end = min(req.n + self.prefill_chunk, target)
-      if (pb_fn := getattr(self.adapter, "prefill_boundary", None)) is not None:
+      end = min(req.n + eff_chunk, target)
+      if pb_fn is not None:
         if (b_end := pb_fn(req)) is not None and req.n < b_end < end:
           end = b_end
       start_n = req.n

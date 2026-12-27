@@ -10,7 +10,7 @@ from tinygrad.llm.gguf import gguf_copy, gguf_parse, GGUFPackedTable
 from tinygrad.llm.kv_pool import KVCacheSliceSpec, PageManager
 from tinygrad.llm.lora import parse_lora_specs
 from tinygrad.llm.model import PLEConfig, Transformer, load_gguf_weights, make_batch_ple_writes, make_ple_writes, prepare_model_weights
-from tinygrad.llm.runner import LLMRunner, MTPBundle, _clone_jit, _clone_slot_jits, _tensor_buffers
+from tinygrad.llm.runner import LLMRunner, MTPBundle, _clone_jit, _clone_slot_jits, _tensor_buffers, _copy_host_to_bufs
 from tinygrad.llm.tokenizer import SimpleTokenizer
 if TYPE_CHECKING:
   import jinja2
@@ -313,13 +313,7 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
     arr = array.array("i", [0]) * max_pages
     for idx_p, pg in enumerate(pages[:max_pages]): arr[idx_p] = pg
     raw = memoryview(arr).cast("B")
-    for bt_t in bt_prefill_ts:
-      for b in _tensor_buffers(bt_t):
-        b.ensure_allocated()
-        if Device.DEFAULT == "NULL" or (isinstance(b.device, str) and b.device.startswith("NULL")): continue
-        b.allocator.dev.synchronize()
-        if (host := b._host_mv()) is not None: host[:] = raw
-        else: b.copy_from(Buffer("NPY", b.nbytes, opaque=raw))
+    _copy_host_to_bufs([(b, raw) for bt_t in bt_prefill_ts for b in _tensor_buffers(bt_t)])
   sync_fn = _sync_slot_bt_loaded if paged_kv else None
   batch_ple_writes = (make_batch_ple_writes(kv, ple_entry, [caches[int(ci)] for ci in b_ple_idxs])
                       if (b_ple_idxs := ext.get("batch_ple_indices")) else [])

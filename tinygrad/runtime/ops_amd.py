@@ -14,7 +14,7 @@ from tinygrad.runtime.autogen import kfd, hsa, amdgpu_kd, amdgpu_drm, libc
 from tinygrad.runtime.autogen.am import am, pm4_nv as pm4, pm4_soc15
 from tinygrad.runtime.support.elf import elf_loader
 from tinygrad.runtime.support.memory import MMIOInterface, AddrSpace
-from tinygrad.runtime.support.system import FileIOInterface, filter_visible_devices, PCIIfaceBase, USBPCIDevice, MAP_FIXED, MAP_NORESERVE
+from tinygrad.runtime.support.system import FileIOInterface, filter_visible_devices, PCIIfaceBase, USBPCIDevice, MAP_FIXED, MAP_NORESERVE, System
 from tinygrad.runtime.support.am.amdev import AMDev, AMMemoryManager
 from tinygrad.runtime.support.amd import AMDReg, AMDIP, import_module, import_soc, import_pmc
 from tinygrad.runtime.support.usb import USB3, setup_usb_rules, usb_reset
@@ -880,6 +880,7 @@ class AMDDevice(Compiled):
     wgps = itertools.product(range(self.se_cnt), range(2), range(self.iface.props['cu_per_simd_array'] // 2))
     wgp_mask = sum(1 << i for i, (se, sa, wgp) in enumerate(wgps) if self.iface.is_wgp_active(0, se, sa, wgp))
     self.sdma_queues:dict = {}
+    self._host_copy_staging:Buffer|None = None
 
     allocator = USBAllocator(self) if self.is_usb else AMDAllocator(self)
     super().__init__(device, allocator, None, arch=self.arch, props={"gc": gc, "nbio": nbio, "xccs": self.xccs,
@@ -956,6 +957,134 @@ class AMDDevice(Compiled):
       self.sdma_queues[idx] = self.create_queue(kfd.KFD_IOC_QUEUE_TYPE_SDMA, RING_SIZE, idx=idx)
     return self.sdma_queues.get(idx, None)
 
+  def can_batch_copy_host(self) -> bool:
+    return (not self.is_usb) and self.sdma_queue(0) is not None
+
+  def _get_host_copy_staging(self) -> Buffer:
+    if self._host_copy_staging is None:
+      staging_mb = max(1, int(getenv("AMD_HOST_COPY_STAGING_MB", 16)))
+      buf = Buffer("CPU", staging_mb << 20, options=BufferSpec(nolru=True), preallocate=True)
+      buf.get_buf(self.device)  # map once onto this GPU
+      self._host_copy_staging = buf
+    return self._host_copy_staging
+
+  def _sdma_build_host_copy_dwords(self, copies:list[tuple[int, int, int]], next_tl:int) -> bytes:
+    dev = self.device
+    gc_ver = gc_for(dev).version
+    sdma = sdma_for(dev)
+    max_copy = (1 << 22) if gc_ver < (9, 4, 0) else SDMA_MAX_COPY
+    copy_op = sdma.SDMA_OP_COPY | sdma.SDMA_PKT_COPY_LINEAR_HEADER_SUB_OP(sdma.SDMA_SUBOP_COPY_LINEAR)
+    req, done = hdp_flush_for(dev)
+    poll_op = sdma.SDMA_OP_POLL_REGMEM | sdma.SDMA_PKT_POLL_REGMEM_HEADER_HDP_FLUSH(1) | sdma.SDMA_PKT_POLL_REGMEM_HEADER_FUNC(WAIT_REG_MEM_FUNCTION_EQ)
+    poll_dw5 = sdma.SDMA_PKT_POLL_REGMEM_DW5_INTERVAL(10) | sdma.SDMA_PKT_POLL_REGMEM_DW5_RETRY_COUNT(0xfff)
+    mask = req.fields_mask('sdma0')
+    dwords: list[int] = [poll_op, done.addr[0] << 2, req.addr[0] << 2, mask, mask, poll_dw5]
+    for src_addr, dst_addr, sz in copies:
+      off = 0
+      while off < sz:
+        chunk = min(sz - off, max_copy)
+        s, d = src_addr + off, dst_addr + off
+        dwords.extend((copy_op, chunk - 1, 0, s & 0xffffffff, (s >> 32) & 0xffffffff, d & 0xffffffff, (d >> 32) & 0xffffffff))
+        off += chunk
+    fence_op = sdma.SDMA_OP_FENCE | (sdma.SDMA_PKT_FENCE_HEADER_MTYPE(3) if gc_ver[0] != 9 else 0)
+    tl_addr = self.timeline.get_buf(dev)
+    dwords.extend((fence_op, tl_addr & 0xffffffff, (tl_addr >> 32) & 0xffffffff, next_tl & 0xffffffff, sdma.SDMA_OP_TRAP, 0))
+    return struct.pack(f"<{len(dwords)}I", *dwords)
+
+  def _sdma_submit_raw(self, q:AMDQueueDesc, cmd_bytes:bytes, next_tl:int) -> None:
+    ring_bytes = q.ring.nbytes
+    size_b = len(cmd_bytes)
+    assert 0 < size_b <= ring_bytes and size_b % 4 == 0, f"invalid SDMA cmd size {size_b} for ring {ring_bytes}"
+    put_mv = q.put_value.host.view(fmt='Q')
+    put_b = int(put_mv[0])
+    tail_b = put_b % ring_bytes
+    ring_b = q.ring.host.view(fmt='B')
+    if size_b <= ring_bytes - tail_b:
+      start_b, zero_b = tail_b, 0
+    else:
+      start_b, zero_b = 0, ring_bytes - tail_b
+      ring_b[tail_b:ring_bytes] = bytes(zero_b)
+    ring_b[start_b:start_b + size_b] = cmd_bytes
+    next_put = put_b + zero_b + size_b
+    System.memory_barrier()
+    q.write_ptr.host.view(fmt='Q')[0] = next_put
+    System.memory_barrier()
+    put_mv[0] = next_put
+    q.doorbell.host.view(fmt='Q')[0] = next_put
+    System.memory_barrier()
+    self.timeline.host.view(fmt='Q')[1] = next_tl
+
+  @staticmethod
+  def batch_copy_host_multi(by_dev:dict[AMDDevice, list[tuple[Buffer, int, memoryview, int]]], *, to_device:bool) -> None:
+    # Chunk each device's ops into staging-sized batches and run all GPUs in parallel per batch.
+    dev_batches: dict[AMDDevice, tuple[AMDQueueDesc, Buffer, int, list[list[tuple[int, memoryview, int, int]]]]] = {}
+    max_batches = 0
+    for dev, ops in by_dev.items():
+      if not ops: continue
+      q = dev.sdma_queue(0)
+      if q is None or dev.is_usb: raise RuntimeError(f"{dev.device} does not support direct SDMA host copy")
+      tl = dev.timeline.host.view(fmt='Q')
+      if tl[0] < tl[1]: dev.synchronize()
+      staging = dev._get_host_copy_staging()
+      st_cap = staging.nbytes
+      st_addr = staging.get_buf(dev.device)
+      max_pkts = max(1, (q.ring.nbytes // 2 - 48) // 28)
+      max_copy = (1 << 22) if gc_for(dev.device).version < (9, 4, 0) else SDMA_MAX_COPY
+      batches: list[list[tuple[int, memoryview, int, int]]] = []
+      cur: list[tuple[int, memoryview, int, int]] = []
+      cur_off, cur_pkts = 0, 0
+      for gpu_buf, gpu_off, host_mv, nbytes in ops:
+        if nbytes <= 0: continue
+        bmv = host_mv if host_mv.format == 'B' else host_mv.cast('B')
+        g_base = gpu_buf.ensure_allocated().get_buf(dev.device) + gpu_off
+        pos = 0
+        while pos < nbytes:
+          rem = nbytes - pos
+          avail = st_cap - cur_off
+          if avail <= 0 or cur_pkts >= max_pkts:
+            batches.append(cur)
+            cur, cur_off, cur_pkts = [], 0, 0
+            avail = st_cap
+          take = min(rem, avail)
+          need_pkts = ceildiv(take, max_copy)
+          if cur and cur_pkts + need_pkts > max_pkts:
+            batches.append(cur)
+            cur, cur_off, cur_pkts = [], 0, 0
+            take = min(rem, st_cap)
+            need_pkts = ceildiv(take, max_copy)
+          cur.append((g_base + pos, bmv[pos:pos + take], cur_off, take))
+          cur_off += take
+          cur_pkts += need_pkts
+          pos += take
+      if cur: batches.append(cur)
+      if batches:
+        dev_batches[dev] = (q, staging, st_addr, batches)
+        if len(batches) > max_batches: max_batches = len(batches)
+
+    for bi in range(max_batches):
+      active: list[tuple[AMDDevice, Buffer, list[tuple[int, memoryview, int, int]]]] = []
+      for dev, (q, staging, st_addr, batches) in dev_batches.items():
+        if bi >= len(batches): continue
+        batch = batches[bi]
+        st_mv = staging.host.view(fmt='B').mv
+        if to_device:
+          for _, hmv, s_off, n in batch: st_mv[s_off:s_off + n] = hmv
+          copies = [(st_addr + s_off, g_addr, n) for g_addr, _, s_off, n in batch]
+        else:
+          copies = [(g_addr, st_addr + s_off, n) for g_addr, _, s_off, n in batch]
+        next_tl = int(dev.timeline.host.view(fmt='Q')[1]) + 1
+        cmd_bytes = dev._sdma_build_host_copy_dwords(copies, next_tl)
+        dev._sdma_submit_raw(q, cmd_bytes, next_tl)
+        active.append((dev, staging, batch))
+      for dev, staging, batch in active:
+        dev.synchronize()
+        if not to_device:
+          st_mv = staging.host.view(fmt='B').mv
+          for _, hmv, s_off, n in batch: hmv[:] = st_mv[s_off:s_off + n]
+
+  def batch_copy_host(self, ops:list[tuple[Buffer, int, memoryview, int]], *, to_device:bool) -> None:
+    AMDDevice.batch_copy_host_multi({self: ops}, to_device=to_device)
+
   def scratch_buffer(self, private_segment_size):
     AMDDevice.max_scratch_psize = private_segment_size = max(private_segment_size, 128, AMDDevice.max_scratch_psize)
     if self.max_private_segment_size < private_segment_size:
@@ -1010,6 +1139,10 @@ class AMDDevice(Compiled):
           Compiled.profile_events.append(ProfileSQTTEvent(self.device, tag, se, self.sqtt_trace(slot, se), itrace, k))
       self.prof_read = log[0]
     super().collect_prof()
+
+  def finalize(self):
+    self._host_copy_staging = None
+    super().finalize()
 
   def on_device_hang(self): self.iface.on_device_hang()
 

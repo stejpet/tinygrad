@@ -94,23 +94,69 @@ def _tensor_buffers(t:Tensor) -> list[Buffer]:
   buf = t.uop.buffer
   return list(buf.bufs) if hasattr(buf, "bufs") else [buf]
 
+def _dev_can_batch_copy(dev:Any) -> bool:
+  return hasattr(dev, "batch_copy_host") and (not hasattr(dev, "can_batch_copy_host") or bool(dev.can_batch_copy_host()))
+
+def _run_batch_copy_host(by_dev:dict[Any, list[tuple[Buffer, int, memoryview, int]]], *, to_device:bool) -> None:
+  if not by_dev: return
+  by_cls: dict[type, dict[Any, list[tuple[Buffer, int, memoryview, int]]]] = {}
+  for dev, ops in by_dev.items():
+    if ops: by_cls.setdefault(type(dev), {})[dev] = ops
+  for cls, grp in by_cls.items():
+    if hasattr(cls, "batch_copy_host_multi"):
+      cls.batch_copy_host_multi(grp, to_device=to_device)
+    else:
+      for dev, ops in grp.items(): dev.batch_copy_host(ops, to_device=to_device)
+
+def _copy_host_to_bufs(ops:Sequence[tuple[Buffer, memoryview]]) -> None:
+  by_dev: dict[Any, list[tuple[Buffer, int, memoryview, int]]] = {}
+  for b, raw in ops:
+    b.ensure_allocated()
+    if Device.DEFAULT == "NULL" or (isinstance(b.device, str) and b.device.startswith("NULL")): continue
+    if (host := b._host_mv()) is not None:
+      b.allocator.dev.synchronize()
+      host[:] = raw
+    elif _dev_can_batch_copy(dev := Device[b.device]):
+      by_dev.setdefault(dev, []).append((b, 0, raw, b.nbytes))
+    else:
+      b.allocator.dev.synchronize()
+      b.copy_from(Buffer("NPY", b.nbytes, opaque=raw))
+  if by_dev: _run_batch_copy_host(by_dev, to_device=True)
+
 def _snapshot_states(states:list[Tensor]) -> list[list[memoryview]]:
   bufs = [[b.ensure_allocated() for b in _tensor_buffers(t)] for t in states]
-  cpu = [[None if (b._host_mv() is not None or b.device.startswith("NULL")) else Tensor(UOp.from_buffer(b, dtypes.uint8)).to("CPU") for b in row] for row in bufs]
+  out: list[list[memoryview|None]] = [[None] * len(row) for row in bufs]
+  by_dev: dict[Any, list[tuple[Buffer, int, memoryview, int]]] = {}
+  cpu: list[list[Tensor|None]] = [[None] * len(row) for row in bufs]
+  for i, row in enumerate(bufs):
+    for j, b in enumerate(row):
+      if b._host_mv() is not None or b.device.startswith("NULL"):
+        out[i][j] = b.as_memoryview()
+      elif _dev_can_batch_copy(dev := Device[b.device]):
+        mv = memoryview(bytearray(b.nbytes))
+        out[i][j] = mv
+        by_dev.setdefault(dev, []).append((b, 0, mv, b.nbytes))
+      else:
+        cpu[i][j] = Tensor(UOp.from_buffer(b, dtypes.uint8)).to("CPU")
+  if by_dev: _run_batch_copy_host(by_dev, to_device=False)
   to_run = [c for row in cpu for c in row if c is not None]
   if to_run: Tensor.realize(*to_run)
-  return [[memoryview(bytearray(c._buffer().as_memoryview(allow_zero_copy=True))) if c is not None else b.as_memoryview()
-           for b, c in zip(row, crow)] for row, crow in zip(bufs, cpu)]
+  return [[memoryview(bytearray(c._buffer().as_memoryview(allow_zero_copy=True))) if c is not None else out[i][j]  # type: ignore[misc]
+           for j, c in enumerate(crow)] for i, crow in enumerate(cpu)]
 
 def _restore_states(states:list[Tensor], snap:list[list[memoryview]]) -> None:
+  by_dev: dict[Any, list[tuple[Buffer, int, memoryview, int]]] = {}
   for t, bufs_mv in zip(states, snap):
     for b, mv in zip(_tensor_buffers(t), bufs_mv):
       b.ensure_allocated()
       if (host := b._host_mv()) is not None:
         b.allocator.dev.synchronize()
         host[:] = mv
+      elif _dev_can_batch_copy(dev := Device[b.device]):
+        by_dev.setdefault(dev, []).append((b, 0, mv, b.nbytes))
       else:
         b.copy_from(Buffer("NPY", b.nbytes, opaque=mv))
+  if by_dev: _run_batch_copy_host(by_dev, to_device=True)
 
 def _sync_devices(tensors:Sequence[Tensor]) -> None:
   seen: set[str] = set()
@@ -153,6 +199,7 @@ def _read_kv_slices(kv_specs:Sequence[KVCacheSliceSpec], *, n_tokens:int, pages:
   runs = coalesce_page_runs(pages)
   n_pages = len(pages)
   blobs: list[list[memoryview]] = []
+  by_dev: dict[Any, list[tuple[Buffer, int, memoryview, int]]] = {}
   total_bytes = 0
   for spec in kv_specs:
     shard_blobs: list[memoryview] = []
@@ -161,6 +208,7 @@ def _read_kv_slices(kv_specs:Sequence[KVCacheSliceSpec], *, n_tokens:int, pages:
       outer, pool_len, inner_bytes, slice_stride = _spec_layout(spec, b)
       host = b._host_mv()
       is_null = b.device.startswith("NULL")
+      batch_dev = None if (host is not None or is_null) else (d if _dev_can_batch_copy(d := Device[b.device]) else None)
       if spec.elems_per_page > 0:
         page_bytes = spec.elems_per_page * inner_bytes
         total_b = outer * n_pages * page_bytes
@@ -172,6 +220,13 @@ def _read_kv_slices(kv_specs:Sequence[KVCacheSliceSpec], *, n_tokens:int, pages:
               for p_start, count, l_start in runs:
                 rb = count * page_bytes
                 mv[oh + l_start * page_bytes:oh + l_start * page_bytes + rb] = host[og + p_start * page_bytes:og + p_start * page_bytes + rb]
+          elif batch_dev is not None:
+            dev_ops = by_dev.setdefault(batch_dev, [])
+            for o in range(outer):
+              og, oh = o * slice_stride, o * n_pages * page_bytes
+              for p_start, count, l_start in runs:
+                rb = count * page_bytes
+                dev_ops.append((b, og + p_start * page_bytes, mv[oh + l_start * page_bytes:oh + l_start * page_bytes + rb], rb))
           elif not is_null:
             for o in range(outer):
               og, oh = o * slice_stride, o * n_pages * page_bytes
@@ -188,6 +243,10 @@ def _read_kv_slices(kv_specs:Sequence[KVCacheSliceSpec], *, n_tokens:int, pages:
           if host is not None:
             for o in range(outer):
               mv[o * copy_b:(o + 1) * copy_b] = host[o * slice_stride:o * slice_stride + copy_b]
+          elif batch_dev is not None:
+            dev_ops = by_dev.setdefault(batch_dev, [])
+            for o in range(outer):
+              dev_ops.append((b, o * slice_stride, mv[o * copy_b:(o + 1) * copy_b], copy_b))
           elif not is_null:
             for o in range(outer):
               vb = b.view(copy_b, o * slice_stride).ensure_allocated()
@@ -195,6 +254,7 @@ def _read_kv_slices(kv_specs:Sequence[KVCacheSliceSpec], *, n_tokens:int, pages:
       shard_blobs.append(mv)
       total_bytes += total_b
     blobs.append(shard_blobs)
+  if by_dev: _run_batch_copy_host(by_dev, to_device=False)
   return blobs, total_bytes
 
 def _write_kv_slices(kv_specs:Sequence[KVCacheSliceSpec], blobs:Sequence[Sequence[memoryview]], *,
@@ -203,12 +263,14 @@ def _write_kv_slices(kv_specs:Sequence[KVCacheSliceSpec], blobs:Sequence[Sequenc
   tensors = [s.tensor for s in kv_specs]
   _sync_devices(tensors)
   runs = coalesce_page_runs(dst_pages)
+  by_dev: dict[Any, list[tuple[Buffer, int, memoryview, int]]] = {}
   for spec, shard_blobs in zip(kv_specs, blobs):
     for b, mv in zip(_tensor_buffers(spec.tensor), shard_blobs):
       b.ensure_allocated()
       outer, pool_len, inner_bytes, slice_stride = _spec_layout(spec, b)
       host = b._host_mv()
       is_null = b.device.startswith("NULL")
+      batch_dev = None if (host is not None or is_null) else (d if _dev_can_batch_copy(d := Device[b.device]) else None)
       if spec.elems_per_page > 0:
         if not runs: continue
         page_bytes = spec.elems_per_page * inner_bytes
@@ -218,6 +280,13 @@ def _write_kv_slices(kv_specs:Sequence[KVCacheSliceSpec], blobs:Sequence[Sequenc
             for p_start, count, l_start in runs:
               rb = count * page_bytes
               host[og + p_start * page_bytes:og + p_start * page_bytes + rb] = mv[oh + l_start * page_bytes:oh + l_start * page_bytes + rb]
+        elif batch_dev is not None:
+          dev_ops = by_dev.setdefault(batch_dev, [])
+          for o in range(outer):
+            og, oh = o * slice_stride, o * entry_pages * page_bytes
+            for p_start, count, l_start in runs:
+              rb = count * page_bytes
+              dev_ops.append((b, og + p_start * page_bytes, mv[oh + l_start * page_bytes:oh + l_start * page_bytes + rb], rb))
         elif not is_null:
           for o in range(outer):
             og, oh = o * slice_stride, o * entry_pages * page_bytes
@@ -234,10 +303,15 @@ def _write_kv_slices(kv_specs:Sequence[KVCacheSliceSpec], blobs:Sequence[Sequenc
         if host is not None:
           for o in range(outer):
             host[o * slice_stride:o * slice_stride + copy_b] = mv[o * entry_stride:o * entry_stride + copy_b]
+        elif batch_dev is not None:
+          dev_ops = by_dev.setdefault(batch_dev, [])
+          for o in range(outer):
+            dev_ops.append((b, o * slice_stride, mv[o * entry_stride:o * entry_stride + copy_b], copy_b))
         elif not is_null:
           for o in range(outer):
             vb = b.view(copy_b, o * slice_stride).ensure_allocated()
             vb.copy_from(Buffer("NPY", copy_b, opaque=mv[o * entry_stride:o * entry_stride + copy_b]))
+  if by_dev: _run_batch_copy_host(by_dev, to_device=True)
   _sync_devices(tensors)
 
 def _cands_dist(cands:np.ndarray, temperature:float=0.0, top_k:int=0, top_p:float=1.0, min_p:float=0.0) -> tuple[np.ndarray, np.ndarray]:
@@ -393,6 +467,7 @@ def _clone_jit(src:_TinyJit, fxn:Callable|None=None, buf_map:dict[UOp, UOp]|None
   new_held = UOp.sink(*(sub.get(b, b) for b in held.src))
   new_ret = ret.substitute(sub, walk=True) if sub else ret
   cloned = _TinyJit(fxn if fxn is not None else src.fxn, captured=UOp.sink(linear, expected, new_held, new_ret, arg=src.captured.arg), prune=src.prune)
+  cloned._scratch_pool = src._scratch_pool
   cloned.cnt = 2
   return cloned
 
@@ -487,6 +562,16 @@ class LLMRunner:
     self.is_sharded: bool = any(isinstance(w.device, tuple) for w in weights.values()) or (
       self._slot_runners is not None and any(getattr(sr, "is_sharded", False) for sr in self._slot_runners))
     self.prefill_chunk: int = int(prefill_chunk) if prefill_chunk is not None else (256 if self.is_sharded else 512)
+    # Share anonymous prefill scratch allocations across all prefill buckets (cs > 1) and across all slot runners.
+    self._prefill_scratch_pool: dict = {}
+    if self._slot_runners is not None:
+      for sr in self._slot_runners:
+        sr._prefill_scratch_pool = self._prefill_scratch_pool
+        for cs, j in sr.jits.items():
+          if cs > 1: j._scratch_pool = self._prefill_scratch_pool
+    else:
+      for cs, j in self.jits.items():
+        if cs > 1: j._scratch_pool = self._prefill_scratch_pool
 
   @property
   def slot_runners(self) -> list[LLMRunner]:
@@ -1123,14 +1208,18 @@ class LLMRunner:
     max_cs = self._buckets[-1] if self._buckets else 1
     pipe_cs = self._pipe_overlap_cs(max_cs, prefill if prefill > 1 else None)
     with Context(PIPE_OVERLAP=0):
-      for cs in (1, *self._buckets):
+      warm_buckets: list[int] = []
+      for cs in self._buckets:
         if pipe_cs is not None and cs > pipe_cs and not full: continue
+        warm_buckets.append(cs)
+        if prefill != 1 and cs >= prefill: break
+      # Warm largest prefill bucket first so the shared prefill scratch pool allocates at max size once, then decode (cs=1).
+      for cs in (*reversed(warm_buckets), 1):
         for i in range(2):
           next(self.generate([i] * min(cs, self.max_context - 1), chunk_size=cs, checkpoint=False))
           self._cached_tokens.clear()
           self._cached_media = ()
           self._checkpoints.clear()
-        if prefill != 1 and cs >= prefill: break
     if pipe_cs is not None:
       warm_cs = ([cs for cs in (512, 256) if self._pipe_overlap_cs(cs, self.max_context - 1) == cs]
                  if (prefill == 1 and full) else [pipe_cs])
@@ -1639,6 +1728,44 @@ class RunnerAdapter:
     if not self.ram_cache.enabled or spl <= req.n or spl > req.prefill_target or req.generated: return None
     if self.ram_cache.contains(req.ids[:spl]): return None
     return spl
+
+  def try_promote_from_ram(self, req:SchedulerRequest) -> bool:
+    """Promotes an already-attached filling request from RamPrefixCache if a longer matching prefix became available."""
+    if not self.ram_cache.enabled or req.generated or req.state is None: return False
+    lease: _SlotLease = req.state
+    slot = lease.slot
+    sr = self.runner.slot_runners[slot]
+    limit = req.prefill_target - 1
+    if limit <= req.n: return False
+    media_spans: tuple[MediaSpan, ...] = tuple(getattr(req, "media_spans", ()))
+    ram_entry, ram_n = self.ram_cache.find_longest_match(req.history, media_spans, max_len=limit, recurrent=sr.recurrent)
+    if ram_entry is None or ram_n <= req.n: return False
+    self.ram_cache.touch_entry(ram_entry)
+    pm = self.runner.page_manager
+    dst_pages: list[int] = []
+    if pm is not None:
+      need_pages = pm.logical_pages_for_tokens(max(ram_n, 1))
+      cur_pages = len(pm.get_block_table(slot))
+      extra = max(0, need_pages - cur_pages)
+      if extra > 0 and not pm.has_capacity(extra):
+        if not self._evict_idle_pages(slot, extra, watermark=0): return False
+      pm.allocate_for_range(slot, 0, max(ram_n, 1))
+      dst_pages = list(pm.get_block_table(slot))
+    self._restore_slot_from_ram(slot, ram_entry, ram_n, dst_pages)
+    self.ram_cache.record_hit(ram_entry)
+    sr._cached_tokens = list(req.history[:ram_n])
+    sr._cached_media = _media_in_prefix(media_spans, ram_n)
+    sr._ring_hwm = max(sr._ring_hwm, ram_n)
+    if sr.recurrent:
+      sr._checkpoints = ([(list(req.history[:ram_n]), sr._cached_media, ram_entry.rec_blobs)]
+                         if sr._max_checkpoints > 0 and ram_entry.rec_blobs else [])
+    self._slot_mtp_valid[slot] = False
+    lease.mtp_ready = False
+    lease.mtp_ctrl = None
+    lease.cached_tokens = ram_n
+    req.n = ram_n
+    if hasattr(req, "cached_tokens"): req.cached_tokens = ram_n
+    return True
 
   def _find_best_slot(self, req:SchedulerRequest) -> tuple[int, int, list[list[memoryview]]|None]:
     history, target = req.history, req.prefill_target

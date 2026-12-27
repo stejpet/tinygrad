@@ -68,6 +68,7 @@ class _TinyJit(Generic[ReturnType]):
     self.captured: UOp|None = captured  # SINK of the linear, the inputs as views of their slots, the held storage and the return
     self.cnt: int = 2 if self.fxn is None else 0
     self.prune = prune
+    self._scratch_pool: dict|None = None
     self.free_intermediates()
 
   def free_intermediates(self):
@@ -76,7 +77,7 @@ class _TinyJit(Generic[ReturnType]):
 
   def run(self, input_uops:list[UOp], var_vals:dict[str, int]) -> ReturnType:
     linear, _, held, ret = unwrap(self.captured).src
-    if self._linked is None: self._linked = link_linear(linear, [*input_uops, *held.src])
+    if self._linked is None: self._linked = link_linear(linear, [*input_uops, *held.src], scratch_pool=self._scratch_pool)
     # aliased inputs
     held_bufs = set(held.src)
     if (aliased:=tuple(u for u in input_uops if u in held_bufs)) not in self._copies:
