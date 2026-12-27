@@ -1,6 +1,6 @@
 from __future__ import annotations
 import sys
-import array, itertools, math, random
+import array, itertools, math, random, time
 from dataclasses import dataclass
 from typing import Callable
 import numpy as np
@@ -13,6 +13,8 @@ from tinygrad.uop.ops import Ops
 from tinygrad.llm.scheduler import Request as SchedulerRequest, StepResult
 
 PIPE_OVERLAP = ContextVar("PIPE_OVERLAP", 1)
+MTP_ADAPTIVE = ContextVar("MTP_ADAPTIVE", 1)
+MTP_COST_RATIO = ContextVar("MTP_COST_RATIO", 0.0)
 
 def sample_logits(logits:np.ndarray, temperature:float=0.0, top_k:int=0, top_p:float=1.0, min_p:float=0.0,
                   rng:np.random.Generator|None=None) -> int:
@@ -167,6 +169,53 @@ class MTPBundle:
     self.rollback_jits = rollback_jits
     self.sync_pending_jits = sync_pending_jits
     self.tok_dev = tok_dev
+
+class _AdaptiveMTP:
+  """Expected-throughput adaptive MTP depth controller (d=1 <-> d=2).
+  Compares E[tok/s | d=1] = (1 + p1) / t1 vs E[tok/s | d=2] = (1 + p1 + p1*p2) / t2."""
+  def __init__(self, max_draft:int, enabled:bool=True, cost_ratio:float=0.0, alpha:float=0.25,
+               probe_interval:int=16, hyst:float=0.02, default_ratio:float=1.18):
+    self.max_draft, self.enabled = max_draft, enabled and max_draft >= 2
+    self.cost_ratio, self.alpha, self.probe_interval, self.hyst, self.default_ratio = cost_ratio, alpha, probe_interval, hyst, default_ratio
+    self.cur_depth = 1 if self.enabled else max_draft
+    self.ema_p1, self.ema_p2 = 0.70, 0.60
+    self.ema_t1, self.ema_t2 = 0.0, 0.0
+    self.steps, self.probe_cnt = 0, 0
+
+  @property
+  def ratio(self) -> float:
+    if self.cost_ratio > 0.0: return self.cost_ratio
+    if self.ema_t1 > 0.0 and self.ema_t2 > 0.0: return min(max(self.ema_t2 / self.ema_t1, 1.05), 1.40)
+    return self.default_ratio
+
+  def next_depth(self) -> int:
+    if not self.enabled: return self.max_draft
+    if self.steps == 0: return 1  # step 0 calibrates t1 and initial p1
+    if self.cur_depth == 1:
+      e1, r = 1.0 + self.ema_p1, self.ratio
+      gain = (e1 + self.ema_p1 * self.ema_p2) / (e1 * r)
+      max_gain = (1.0 + 2.0 * self.ema_p1) / (e1 * r)
+      self.probe_cnt += 1
+      if gain > 1.0 + self.hyst or (self.probe_cnt >= self.probe_interval and max_gain > 1.0 + self.hyst):
+        self.cur_depth, self.probe_cnt = 2, 0
+    return self.cur_depth
+
+  def update(self, depth:int, n_acc:int, dt:float=0.0) -> None:
+    if not self.enabled or depth <= 0: return
+    self.steps += 1
+    a = self.alpha
+    self.ema_p1 = (1.0 - a) * self.ema_p1 + a * (1.0 if n_acc >= 1 else 0.0)
+    if depth >= 2 and n_acc >= 1:
+      self.ema_p2 = (1.0 - a) * self.ema_p2 + a * (1.0 if n_acc >= 2 else 0.0)
+    if dt >= 3e-3:
+      if depth == 1:
+        self.ema_t1 = dt if (self.ema_t1 <= 0.0 or dt < 0.5 * self.ema_t1) else 0.85 * self.ema_t1 + 0.15 * min(dt, 2.0 * self.ema_t1)
+      elif depth >= 2:
+        self.ema_t2 = dt if (self.ema_t2 <= 0.0 or dt < 0.5 * self.ema_t2) else 0.85 * self.ema_t2 + 0.15 * min(dt, 2.0 * self.ema_t2)
+    if depth >= 2 and n_acc < 2:
+      e1 = 1.0 + self.ema_p1
+      if (e1 + self.ema_p1 * self.ema_p2) / (e1 * self.ratio) < 1.0 - self.hyst:
+        self.cur_depth, self.probe_cnt = 1, 0
 
 MediaSpan = tuple[int, int, int, str]  # (tok_offset, ny, nx, sha256)
 
@@ -406,7 +455,7 @@ class LLMRunner:
 
   def _mtp_tok_tensor(self, toks:list[int]) -> Tensor:
     k = len(toks)
-    if Device.DEFAULT == "NULL": return Tensor([toks], dtype="int32")
+    if Device.DEFAULT == "NULL": return Tensor([toks], dtype="int32", device=self.mtp.tok_dev if self.mtp is not None else "NULL")
     if (buf_t := self._mtp_tok_bufs.get(k)) is None:
       dev = self.mtp.tok_dev if self.mtp is not None else Device.DEFAULT
       if isinstance(dev, str) and dev.startswith("AMD"):
@@ -757,10 +806,8 @@ class LLMRunner:
     mtp = self.mtp
     mtp_prev_acc, mtp_prev_toks, mtp_prev_pos = 0, [], 0
     mtp_in_step, mtp_step_depth, mtp_step_yielded = False, 0, 0
-    mtp_ema = 0.75
-    mtp_cur_depth = mtp.max_draft if mtp is not None else 0
-    mtp_probe_cnt = 0
-    mtp_fixed = bool(getenv("MTP_FIXED", 0))
+    mtp_adaptive = bool(MTP_ADAPTIVE.value) and not bool(getenv("MTP_FIXED", 0))
+    mtp_ctrl = _AdaptiveMTP(mtp.max_draft, enabled=mtp_adaptive, cost_ratio=float(MTP_COST_RATIO.value)) if mtp is not None else None
     is_greedy = (temperature <= 0.0 or top_k == 1 or top_p <= 0.0 or min_p >= 1.0)
     if mtp is not None:
       self.mtp_stats = {"steps": 0, "drafts": 0, "accepted": 0, "tokens": 0, "depth1": 0, "depth2": 0}
@@ -775,18 +822,9 @@ class LLMRunner:
         elif (mtp is not None and 0 < start_pos == len(tokens) - 1
               and start_pos < self.max_context - mtp.max_draft - 1
               and (is_greedy or (out is not None and out.dtype != dtypes.int32))):
-          # Choose speculative depth (1 for MTP=1, adaptive 1/2 for MTP=2)
-          if mtp.max_draft >= 2 and not mtp_fixed:
-            if mtp_cur_depth == 2 and mtp_ema < 0.35:
-              mtp_cur_depth, mtp_probe_cnt = 1, 0
-            elif mtp_cur_depth == 1:
-              mtp_probe_cnt += 1
-              if mtp_ema > 0.50 or mtp_probe_cnt >= 16:
-                mtp_cur_depth, mtp_probe_cnt = 2, 0
-            depth = mtp_cur_depth
-          else:
-            depth = mtp.max_draft
-          depth = min(depth, self.max_context - start_pos - 2)
+          assert mtp_ctrl is not None
+          depth = min(mtp_ctrl.next_depth(), self.max_context - start_pos - 2)
+          mtp_t0 = time.perf_counter()
           # 1. Draft token(s) (also catches up blk.40 KV for any accepted drafts from previous step!)
           k_catch = mtp_prev_acc + 1
           d_in_toks = [*mtp_prev_toks, tokens[-1]]
@@ -819,6 +857,7 @@ class LLMRunner:
                 draft_dists.append((d2_idxs, d2_probs))
               else:
                 draft_toks.append(int(d2_out.item()))
+          depth = len(draft_toks)
           # 3. Verify [last_tok, d1, ...] in ONE multi-token weight-reusing trunk pass!
           T_ver = depth + 1
           ver_toks = [tokens[-1], *draft_toks]
@@ -871,8 +910,8 @@ class LLMRunner:
           # 5. Zero-copy GPU recurrent state rollback if any draft was rejected
           if n_acc < depth:
             mtp.rollback_jits[n_acc]()
-          # Update adaptive EWMA & stats
-          mtp_ema = 0.85 * mtp_ema + 0.15 * (n_acc / depth)
+          # Update adaptive throughput controller & stats
+          mtp_ctrl.update(depth, n_acc, time.perf_counter() - mtp_t0)
           self.mtp_stats["steps"] += 1
           self.mtp_stats["drafts"] += depth
           self.mtp_stats["accepted"] += n_acc

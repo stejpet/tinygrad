@@ -409,7 +409,8 @@ def main():
       acc_r = (st_m["accepted"] / st_m["drafts"] * 100.0) if st_m["drafts"] > 0 else 0.0
       avg_t = (st_m["tokens"] / st_m["steps"]) if st_m["steps"] > 0 else 1.0
       print(f"MTP summary: TG{n_tg} = {n_tg / tg_dt:.2f} tok/s ({tg_dt*1e3:.1f} ms), "
-            f"steps={st_m['steps']}, drafts={st_m['drafts']}, accepted={st_m['accepted']} ({acc_r:.1f}%), avg_toks/step={avg_t:.2f}")
+            f"steps={st_m['steps']}, drafts={st_m['drafts']}, accepted={st_m['accepted']} ({acc_r:.1f}%), "
+            f"avg_toks/step={avg_t:.2f}, d1={st_m['depth1']}, d2={st_m['depth2']}")
     exit(0)
 
   # interactive chat
