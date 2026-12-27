@@ -292,34 +292,44 @@ class TestFastWarmupAndJitCloning(unittest.TestCase):
         model.warmup(1)
 
         sr0, sr1 = model.slot_runners[0], model.slot_runners[1]
-        # Default fast warmup skips unreachable cs=1024 and pipe cs=256, warms pipe cs=512 + clones all 3 mb slots & slot 1!
+        # Default fast warmup skips unreachable cs=1024, warms pipe cs=512 & 256 + clones & pre-links all 3 mb slots & slot 1!
         self.assertIsNotNone(sr0.jits[1].captured)
         self.assertIsNotNone(sr0.jits[64].captured)
         self.assertIsNotNone(sr0.jits[256].captured)
         self.assertIsNotNone(sr0.jits[512].captured)
         self.assertIsNone(sr0.jits[1024].captured)
         self.assertIn(512, sr0._pipe_stage_jits)
-        self.assertNotIn(256, sr0._pipe_stage_jits)
+        self.assertIn(256, sr0._pipe_stage_jits)
         self.assertEqual(len(sr0._pipe_stage_jits[512]), 3)
-        for mb in range(3):
-          for st in range(3):
-            self.assertIsNotNone(sr0._pipe_stage_jits[512][mb][st].captured)
-            self.assertIsNotNone(sr1._pipe_stage_jits[512][mb][st].captured)
+        self.assertEqual(len(sr0._pipe_stage_jits[256]), 3)
+        for pcs in (512, 256):
+          for mb in range(3):
+            for st in range(3):
+              self.assertIsNotNone(sr0._pipe_stage_jits[pcs][mb][st].captured)
+              self.assertIsNotNone(sr1._pipe_stage_jits[pcs][mb][st].captured)
+              self.assertIsNotNone(sr1._pipe_stage_jits[pcs][mb][st]._linked)
+        for cs in (1, 64, 256, 512):
+          self.assertIsNotNone(sr1.jits[cs]._linked)
         # Distinct output buffers across microbatch slots 0, 1, 2
         self.assertIsNot(sr0._pipe_stage_jits[512][0][0].captured.src[2], sr0._pipe_stage_jits[512][1][0].captured.src[2])
         # Slot 1 cloned from Slot 0 with shared linear and distinct caches
         self.assertIs(sr0.jits[1].captured.src[0], sr1.jits[1].captured.src[0])
         self.assertIsNot(sr0.jits[1].captured.src[2], sr1.jits[1].captured.src[2])
 
-        # Export & reload via --export / --jit (ZERO warmup!)
+        # Export & reload via --export / --jit (ZERO warmup, pre-linked on load!)
         jit_fn = str(pathlib.Path(td) / "qwen4_pipe.jit")
         export_llm_jit(model, jit_fn, refs={}, arch="qwen4exp", pipe_splits=(2, 1, 1))
         loaded, max_ctx = load_llm_jit(jit_fn, dict(kv), dict(disk_entries), refs={})
         self.assertEqual(max_ctx, 2048)
         self.assertEqual(loaded.n_slots, 2)
-        self.assertIn(512, loaded.slot_runners[0]._pipe_stage_jits)
-        self.assertEqual(len(loaded.slot_runners[0]._pipe_stage_jits[512]), 3)
-        self.assertEqual(len(loaded.slot_runners[1]._pipe_stage_jits[512]), 3)
+        for pcs in (512, 256):
+          self.assertIn(pcs, loaded.slot_runners[0]._pipe_stage_jits)
+          self.assertEqual(len(loaded.slot_runners[0]._pipe_stage_jits[pcs]), 3)
+          self.assertEqual(len(loaded.slot_runners[1]._pipe_stage_jits[pcs]), 3)
+          for mb in range(3):
+            for st in range(3):
+              self.assertIsNotNone(loaded.slot_runners[0]._pipe_stage_jits[pcs][mb][st]._linked)
+              self.assertIsNotNone(loaded.slot_runners[1]._pipe_stage_jits[pcs][mb][st]._linked)
         self.assertIn((0, 1), loaded.batch_decode_jits)
         # Execute reloaded model directly without any warmup!
         next(loaded.slot_runners[0].generate([1] * 1024, chunk_size=512, checkpoint=False))

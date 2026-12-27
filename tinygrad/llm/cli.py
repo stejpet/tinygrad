@@ -9,7 +9,7 @@ from tinygrad.helpers import DEBUG, Timing, GlobalCounters, Context, ContextVar,
 from tinygrad.llm.gguf import gguf_copy, gguf_parse, GGUFPackedTable
 from tinygrad.llm.kv_pool import KVCacheSliceSpec, PageManager
 from tinygrad.llm.lora import parse_lora_specs
-from tinygrad.llm.model import PLEConfig, Transformer, load_gguf_weights, make_batch_ple_writes, make_ple_writes, prepare_model_weights
+from tinygrad.llm.model import PLEConfig, Transformer, default_pipe_splits, load_gguf_weights, make_batch_ple_writes, make_ple_writes, prepare_model_weights
 from tinygrad.llm.runner import LLMRunner, MTPBundle, _clone_jit, _clone_slot_jits, _tensor_buffers, _copy_host_to_bufs
 from tinygrad.llm.tokenizer import SimpleTokenizer
 if TYPE_CHECKING:
@@ -308,12 +308,17 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
   page_manager = (PageManager(int(ext.get("kv_pool_pages", max_pages)), page_size=int(ext.get("page_size", 64)),
                               max_pages_per_seq=max(max_pages, 1)) if paged_kv else None)
   bt_prefill_ts = [caches[int(i)] for i in (ext.get("bt_prefill_indices") or [])]
+  _last_bt_loaded: list[tuple[int, tuple[int, ...]]|None] = [None]
   def _sync_slot_bt_loaded(slot:int, pages:list[int]) -> None:
     if not bt_prefill_ts or max_pages <= 0: return
+    key = (slot, tuple(pages[:max_pages]))
+    if _last_bt_loaded[0] == key: return
+    _last_bt_loaded[0] = key
     arr = array.array("i", [0]) * max_pages
     for idx_p, pg in enumerate(pages[:max_pages]): arr[idx_p] = pg
     raw = memoryview(arr).cast("B")
     _copy_host_to_bufs([(b, raw) for bt_t in bt_prefill_ts for b in _tensor_buffers(bt_t)])
+  _sync_slot_bt_loaded.invalidate = lambda: _last_bt_loaded.__setitem__(0, None)  # type: ignore[attr-defined]
   sync_fn = _sync_slot_bt_loaded if paged_kv else None
   batch_ple_writes = (make_batch_ple_writes(kv, ple_entry, [caches[int(ci)] for ci in b_ple_idxs])
                       if (b_ple_idxs := ext.get("batch_ple_indices")) else [])
@@ -322,12 +327,14 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
   if n_slots <= 1:
     rec_states = [caches[i] for i in rec_indices] if rec_indices else None
     kv_specs0 = [KVCacheSliceSpec(caches[int(ci)], int(ax), int(epp), int(td), shape=tuple(int(x) for x in sh)) for ci, sh, ax, epp, td in (slot_kv_specs_raw[0] if slot_kv_specs_raw else ())]
-    return LLMRunner(base_jits, runner_weights, max_context, recurrent=True, caches=caches, ple_writes=_build_ple(caches),
-                     spec_jit=spec_jit, n_draft=n_draft, vocab_size=vocab_size, recurrent_states=rec_states,
-                     pipe_stages=pipe_stages, pipe_out_dev=pipe_out_dev, mtp=mtp_bundle,
-                     pipe_stage_jits=pipe_stage_jits, pipe_jits=pipe_jits,
-                     page_manager=page_manager, max_pages=max_pages, sync_slot_bt_fn=sync_fn, prefill_chunk=prefill_chunk,
-                     kv_cache_specs=kv_specs0), max_context
+    loaded_r = LLMRunner(base_jits, runner_weights, max_context, recurrent=True, caches=caches, ple_writes=_build_ple(caches),
+                         spec_jit=spec_jit, n_draft=n_draft, vocab_size=vocab_size, recurrent_states=rec_states,
+                         pipe_stages=pipe_stages, pipe_out_dev=pipe_out_dev, mtp=mtp_bundle,
+                         pipe_stage_jits=pipe_stage_jits, pipe_jits=pipe_jits,
+                         page_manager=page_manager, max_pages=max_pages, sync_slot_bt_fn=sync_fn, prefill_chunk=prefill_chunk,
+                         kv_cache_specs=kv_specs0)
+    loaded_r.prelink_jits()
+    return loaded_r, max_context
 
   slot_runners: list[LLMRunner] = []
   c_off = 0
@@ -366,14 +373,16 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
                                     page_manager=page_manager, max_pages=max_pages, sync_slot_bt_fn=sync_fn, slot_idx=s,
                                     prefill_chunk=prefill_chunk, kv_cache_specs=s_kv_specs))
   root_extra = caches[c_off:]
-  return LLMRunner(slot_runners[0].jits, runner_weights, max_context, recurrent=True, caches=root_extra,
-                   ple_writes=slot_runners[0].ple_writes, vocab_size=vocab_size,
-                   recurrent_states=slot_runners[0]._recurrent_states, pipe_stages=pipe_stages, pipe_out_dev=pipe_out_dev,
-                   mtp=mtp_bundle, slot_runners=slot_runners, batch_decode_jits=batch_decode_jits,
-                   static_batch_jits=static_batch_jits, max_batch_decode=max_batch_decode, share_slot_jits=True,
-                   page_manager=page_manager, max_pages=max_pages, sync_slot_bt_fn=sync_fn,
-                   batch_ple_writes=batch_ple_writes, prefill_chunk=prefill_chunk,
-                   kv_cache_specs=slot_runners[0]._kv_cache_specs), max_context
+  loaded_r = LLMRunner(slot_runners[0].jits, runner_weights, max_context, recurrent=True, caches=root_extra,
+                       ple_writes=slot_runners[0].ple_writes, vocab_size=vocab_size,
+                       recurrent_states=slot_runners[0]._recurrent_states, pipe_stages=pipe_stages, pipe_out_dev=pipe_out_dev,
+                       mtp=mtp_bundle, slot_runners=slot_runners, batch_decode_jits=batch_decode_jits,
+                       static_batch_jits=static_batch_jits, max_batch_decode=max_batch_decode, share_slot_jits=True,
+                       page_manager=page_manager, max_pages=max_pages, sync_slot_bt_fn=sync_fn,
+                       batch_ple_writes=batch_ple_writes, prefill_chunk=prefill_chunk,
+                       kv_cache_specs=slot_runners[0]._kv_cache_specs)
+  loaded_r.prelink_jits()
+  return loaded_r, max_context
 
 from tinygrad.llm.serve import LLMServer
 
@@ -599,8 +608,7 @@ def main():
     arch = kv.get("general.architecture", "")
     num_blk = kv.get(f"{arch}.block_count", 0) - kv.get(f"{arch}.nextn_predict_layers", 0) if arch else 0
     pipe_splits = (tuple(args.pipeline) if isinstance(args.pipeline, tuple) else
-      tuple(num_blk // args.pipeline + (1 if i >= args.pipeline - (num_blk % args.pipeline) else 0) for i in range(args.pipeline))
-      if args.pipeline > 1 else ())
+      default_pipe_splits(num_blk, args.pipeline) if args.pipeline > 1 else ())
     return export_llm_jit(model, args.export, refs, arch=arch, pipe_splits=pipe_splits, has_loras=bool(loras))
 
   mmproj = None

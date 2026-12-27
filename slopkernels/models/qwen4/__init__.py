@@ -4,7 +4,7 @@ from typing import Callable, Sequence
 from tinygrad import Device, Tensor, TinyJit, UOp, dtypes
 from tinygrad.device import Buffer, BufferSpec, MultiBuffer
 from tinygrad.dtype import DType
-from tinygrad.helpers import ContextVar, getenv, prod, round_up, unwrap
+from tinygrad.helpers import Context, ContextVar, getenv, prod, round_up, unwrap
 GFX900_QSA_SEL_GROUP = ContextVar("GFX900_QSA_SEL_GROUP", 4)
 GFX900_B2B_SEQ_PAR_MHC = ContextVar("GFX900_B2B_SEQ_PAR_MHC", 1)
 GFX900_B2B_Q8_P2P = ContextVar("GFX900_B2B_Q8_P2P", 1)
@@ -1756,14 +1756,15 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
 
     def _make_draft2(k:int) -> TinyJit:
       def _draft2_fn(tokens:Tensor, temperature:Tensor, start_pos:int|UOp, start_pos2:int|UOp) -> Tensor:
-        t_in = tokens.to(dev)
-        h_in = mtp_verify_h[:, :k].contiguous()
-        d1_tok, h_last_d, kv_st1 = _mtp_block(t_in, h_in, start_pos, k, k, compute_head=True, temperature=temperature, save_draft_h=False)
-        assert h_last_d is not None
-        d2_tok, _, _ = _mtp_block(d1_tok.to(dev), h_last_d, start_pos2, 1, 1, compute_head=True, temperature=temperature, save_draft_h=False,
-                                  kv_state=kv_st1)
-        out_12 = Tensor.cat(d1_tok.contiguous(), d2_tok.contiguous(), dim=1).contiguous()
-        return _to_host_out(f"draft2_{k}", out_12)
+        with Context(TOPK_SAMPLE=0):
+          t_in = tokens.to(dev)
+          h_in = mtp_verify_h[:, :k].contiguous()
+          d1_tok, h_last_d, kv_st1 = _mtp_block(t_in, h_in, start_pos, k, k, compute_head=True, temperature=temperature, save_draft_h=False)
+          assert h_last_d is not None
+          d2_tok, _, _ = _mtp_block(d1_tok.to(dev), h_last_d, start_pos2, 1, 1, compute_head=True, temperature=temperature, save_draft_h=False,
+                                    kv_state=kv_st1)
+          out_12 = Tensor.cat(d1_tok.contiguous(), d2_tok.contiguous(), dim=1).contiguous()
+          return _to_host_out(f"draft2_{k}", out_12)
       return TinyJit(_draft2_fn)
 
     def _make_verify(T_ver:int) -> TinyJit:
@@ -1799,7 +1800,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
 
     draft_jits = {k: _make_draft(k) for k in range(1, max_draft + 2)}
     draft_chain_jit = TinyJit(_draft_chain_fn) if max_draft >= 2 else None
-    draft2_jits = {k: _make_draft2(k) for k in range(1, max_draft + 2)} if max_draft >= 2 and not TOPK_SAMPLE.value else None
+    draft2_jits = {k: _make_draft2(k) for k in range(1, max_draft + 2)} if max_draft >= 2 else None
     verify_jits = {T_v: _make_verify(T_v) for T_v in range(2, max_draft + 2)}
     rollback_jits = {s: _make_rollback(s) for s in range(max_draft)}
     sync_pending_jits = {s: _make_sync_pending(s) for s in range(max_draft + 1)}
@@ -1810,8 +1811,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     pt.write(sp, ple_hash_ids(tokens, sp, n_toks, c, li), c.max_context + chunk_size)
 
   def _write_batch_ple(pt:GGUFPackedTable, li:int, slot_ids:tuple[int, ...], histories:list[list[int]], start_poses:list[int], B_pad:int):
-    for bi in range(len(slot_ids)):
-      pt.write(bi, ple_hash_ids(histories[bi], start_poses[bi], 1, c, li), 4)
+    batch_ids = [ple_hash_ids(histories[bi], start_poses[bi], 1, c, li)[0] for bi in range(len(slot_ids))]
+    if batch_ids: pt.write(0, batch_ids, 4)
 
   ple_writes: list[Callable] = [functools.partial(_write_ple, pt, li) for li, pt in enumerate(ple_tables.values())]
   batch_ple_writes: list[Callable] = [functools.partial(_write_batch_ple, pt, li) for li, pt in enumerate(batch_ple_tables.values())]
@@ -1850,6 +1851,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
                        kv_cache_specs=_bank_kv_specs(bank0))
     if p2p_ar_state is not None: runner._p2p_ar_state = p2p_ar_state  # type: ignore[attr-defined]
     if _host_out_bufs: runner._mtp_host_bufs = _host_out_bufs  # type: ignore[attr-defined]
+    if bt_prefill_by_dev: runner._bt_prefill_tensors = list(bt_prefill_by_dev.values())  # type: ignore[attr-defined]
     return runner
   slot_runners: list[LLMRunner] = []
   for s, b in enumerate(banks):

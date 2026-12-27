@@ -312,12 +312,14 @@ class PLEConfig:
 
   def write_batch_rows(self, table:GGUFPackedTable, slot_ids:tuple[int, ...], histories:list[list[int]], start_poses:list[int], B_pad:int):
     n, offsets = len(self.multipliers), list(itertools.accumulate(self.vocab_sizes, initial=self.offset))
+    batch_ids: list[list[int]] = []
     for bi in range(len(slot_ids)):
       tokens, p = histories[bi], start_poses[bi]
       ctx = [self.pad if p < i or self.cut_at_pad and self.pad in tokens[p-i:p] else tokens[p-i] for i in range(n)]
       if self.token_map: ctx = [self.token_map[c] for c in ctx]
       hashes = list(itertools.accumulate((c*m for c,m in zip(ctx, self.multipliers)), lambda a,b: a^b))[1:]
-      table.write(bi, [[hashes[j*(n-1)//len(self.vocab_sizes)] % v + o for j,(v,o) in enumerate(zip(self.vocab_sizes, offsets))]], 4)
+      batch_ids.append([hashes[j*(n-1)//len(self.vocab_sizes)] % v + o for j,(v,o) in enumerate(zip(self.vocab_sizes, offsets))])
+    if batch_ids: table.write(0, batch_ids, 4)
 
 @dataclass(frozen=True)
 class IndexerCandsConfig:  # later indexers search only the top blocks of source_layer
@@ -1228,6 +1230,16 @@ def make_batch_ple_writes(kv:dict, ple_entry:tuple[Tensor, tuple[int, ...], int]
     out_pw.append(functools.partial(unwrap(ple.layer(i)).write_batch_rows, table))
   return out_pw
 
+def default_pipe_splits(num_blocks:int, n_stages:int) -> tuple[int, ...]:
+  """Balances pipeline stage block counts by placing remainder blocks on middle/earlier stages before the last stage (which also runs LM head/MTP)."""
+  if n_stages <= 1: return ()
+  q, r = divmod(num_blocks, n_stages)
+  counts = [q] * n_stages
+  # Assign remainder blocks to middle stages first (1..n-2), then stage 0, leaving the final LM-head/MTP stage lightest.
+  order = [*range(1, n_stages - 1), 0, n_stages - 1]
+  for idx in order[:r]: counts[idx] += 1
+  return tuple(counts)
+
 def load_gguf_weights(kv:dict, entries:dict[str, tuple[Tensor, tuple[int, ...], int]], *, shard:int=1,
                       pipeline:int|tuple[int, ...]=1, loras:list[tuple[pathlib.Path|str|Tensor, float]]|None=None,
                       keep_mtp:bool=False, keep_draft:bool=False) -> tuple[dict[str, Tensor], dict[str, LoraTensors], list[str], tuple[int, ...]]:
@@ -1293,7 +1305,7 @@ def load_gguf_weights(kv:dict, entries:dict[str, tuple[Tensor, tuple[int, ...], 
         return gguf_pad_interleave_qsa(ent, kind, shard, n_heads, raw_n_kv_heads, head_dim), ax
       return ent, None
   pipe_splits: tuple[int, ...] = (tuple(pipeline) if isinstance(pipeline, (tuple, list)) else
-    tuple(num_blocks_load // pipeline + (1 if i >= pipeline - (num_blocks_load % pipeline) else 0) for i in range(pipeline)) if pipeline > 1 else ())
+    default_pipe_splits(num_blocks_load, pipeline) if pipeline > 1 else ())
   assert not (shard > 1 and len(pipe_splits) > 1), "cannot combine tensor parallel --shard and layer parallel --pipeline"
   if len(pipe_splits) > 1:
     assert sum(pipe_splits) == num_blocks_load, f"pipeline splits {pipe_splits} must sum to {num_blocks_load} blocks"
