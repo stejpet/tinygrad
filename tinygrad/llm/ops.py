@@ -82,7 +82,7 @@ def _unview_float(t:Tensor) -> Tensor:
   return Tensor(uop).reshape(t.shape)
 
 def linear_quant(packed:Tensor, x:Tensor, ggml_type:int, *, in_features:int, out_features:int, groups:int=1,
-                 shard_axis:int|None=None, bias:Tensor|None=None, valid_tokens:int|UOp|None=None) -> Tensor|None:
+                 shard_axis:int|None=None, bias:Tensor|None=None, valid_tokens:int|UOp|None=None, reduce:bool=True) -> Tensor|None:
   if ggml_type not in QUANT_SIZES or (target := amd_target(packed.device)) is None: return None
   xp = x if isinstance(x.numel(), int) else x.pad_to(x.max_shape)
   dev, x_shape, x_shard = packed.device, tuple(int(d) for d in xp.shape), tuple(int(d) for d in xp.uop.max_shard_shape)
@@ -139,10 +139,13 @@ def linear_quant(packed:Tensor, x:Tensor, ggml_type:int, *, in_features:int, out
                       tokens=x_tokens, x_rows=x_tokens, out_features=local_out, in_features=in_f, raw_bytes=raw_bytes,
                       group_rows=rows if groups > 1 else 0, use_sel=0, x_share=1, ndev=1, arch=gemv_arch, num_experts=0)
   if out is None: return None
-  if splits > 1: out = out.reshape(splits, tokens, out_f).sum(0)
+  if splits > 1:
+    out = out.reshape(splits, tokens, out_f)
+    if reduce: out = out.sum(0)
   if groups > 1: out = out.reshape(groups, rows, out_f).permute(1, 0, 2)
-  out = out.reshape(*x_shape[:-1], out_f)
-  if not isinstance(x.numel(), int): out = out.shrink(tuple((0, s) for s in (*x.shape[:-1], out_f)))
+  sp_pre = (splits,) if splits > 1 and not reduce else ()
+  out = out.reshape(*sp_pre, *x_shape[:-1], out_f)
+  if not isinstance(x.numel(), int): out = out.shrink(tuple((0, s) for s in (*sp_pre, *x.shape[:-1], out_f)))
   return out if bias is None else out + (bias.reshape(groups, -1) if groups > 1 else bias)
 
 def linear_dense(weight:Tensor, x:Tensor, *, bias:Tensor|None=None) -> Tensor|None:
@@ -281,15 +284,18 @@ def rel_flash_attn(q:Tensor, ckv:Tensor, rel:Tensor, sink:Tensor, sp:int|UOp, T:
   return None if attn is None else attn[:, :, :T]
 
 def gated_delta(q:Tensor, k:Tensor, v:Tensor, beta:Tensor, alpha:Tensor, state_dep:Tensor, pos:int|UOp, T:int|UOp) -> Tensor|None:
-  if q.uop.axis is not None or state_dep.uop.axis is not None or (target := amd_target(q.device)) is None: return None
-  B, heads, k_heads, T_pad = int(v.shape[0]), int(v.shape[1]), int(q.shape[1]), int(q.shape[2])
-  head_k_dim, head_v_dim = int(q.shape[3]), int(v.shape[3])
+  if (target := amd_target(q.device)) is None: return None
+  ax = q.uop.axis
+  if ax not in (None, 1) or any(t.uop.axis != ax for t in (k, v, beta, alpha, state_dep)): return None
+  B, heads, T_pad, head_v_dim = (int(s) for s in v.uop.max_shard_shape)
+  k_heads, head_k_dim = int(q.uop.max_shard_shape[1]), int(q.uop.max_shard_shape[3])
   if not (heads % k_heads == 0 and head_k_dim % 32 == 0 and 32 <= head_k_dim <= 256 and head_v_dim % 4 == 0): return None
   alpha_k = head_k_dim if (alpha.ndim == 4 and int(alpha.shape[-1]) == head_k_dim) else 1
-  alpha_in = alpha.reshape(B, heads, T_pad, alpha_k).contiguous()
+  alpha_in = (alpha.reshape(B, heads, T_pad, alpha_k) if ax is None else
+              (alpha if alpha.ndim == 4 else alpha.unsqueeze(-1))).contiguous()
   return _run_kernel("amd_gated_delta", (B, heads, T_pad, head_v_dim), q.device,
                      q.contiguous(), k.contiguous(), v.contiguous(), beta.contiguous(), alpha_in, state_dep, pos, T,
-                     batch=B, heads=heads, k_heads=k_heads, tokens=T_pad, v_tiles=head_v_dim // 4,
+                     axis=ax, batch=B, heads=heads, k_heads=k_heads, tokens=T_pad, v_tiles=head_v_dim // 4,
                      k_blks=head_k_dim // 32, alpha_k=alpha_k, arch=target[0])
 
 def compressed_attn(q_b:Tensor, kw:Tensor, kp:Tensor|None, mask:Tensor|None, sinks:Tensor, freqs:Tensor,

@@ -1,8 +1,8 @@
-import contextlib, functools, io, mmap, os, pathlib, re, struct, threading
-from typing import Any, Callable
+import contextlib, functools, gc, io, mmap, os, pathlib, re, struct, threading
+from typing import Any, Callable, Callable
 
 from tinygrad.tensor import Tensor
-from tinygrad.device import Device
+from tinygrad.device import Buffer, Device
 from tinygrad.dtype import dtypes
 from tinygrad.helpers import dedup, getenv, prod, round_up
 from tinygrad.nn.state import TensorIO
@@ -395,38 +395,189 @@ def gguf_load_devices(entries:dict[str, tuple[Tensor, tuple[int, ...], int]], de
   for data, _, _ in entries.values(): _drop_disk_pages(data)
   return {name: ggml_data_to_tensor(packed[name].flatten(), prod(shape), typ).reshape(shape) for name, (_, shape, typ) in entries.items()}
 
+def _gguf_blk_info(typ:int) -> tuple[int, int]:
+  if (q := _GGML_QUANT.get(typ)) is not None: return q
+  return 1, _GGML_NATIVE[typ].itemsize
+
+def _raw_mv(data:Tensor) -> memoryview:
+  buf = data._buffer() if data.uop.has_buffer_identity() else data.to("CPU").realize()._buffer()
+  return buf.as_memoryview(allow_zero_copy=True).cast("B")
+
+def _bytes_tensor(ba:bytearray) -> Tensor:
+  b = Buffer("CPU", len(ba)).allocate(); b.as_memoryview(allow_zero_copy=True)[:] = ba; return Tensor(UOp.from_buffer(b, dtypes.uint8))
+
+def gguf_pad_entry(entry:tuple[Tensor, tuple[int, ...], int], axis:int, target:int) -> tuple[Tensor, tuple[int, ...], int]:
+  """Zero-pads a raw GGUF entry along `axis` to `target` elements (preserving exact quant block layout)."""
+  data, shape, typ = entry
+  if target == shape[axis]: return entry
+  assert target > shape[axis], f"target {target} < shape[{axis}]={shape[axis]}"
+  blk_e, blk_b = _gguf_blk_info(typ)
+  assert shape[-1] % blk_e == 0, f"last dim {shape[-1]} not divisible by quant block {blk_e}"
+  raw = _raw_mv(data)
+  if axis == len(shape) - 1:
+    assert target % blk_e == 0, f"target {target} not divisible by quant block {blk_e}"
+    outer, cur_b, tgt_b = prod(shape[:-1]), (shape[-1] // blk_e) * blk_b, (target // blk_e) * blk_b
+    out = bytearray(outer * tgt_b)
+    mv = memoryview(out)
+    for o in range(outer): mv[o * tgt_b : o * tgt_b + cur_b] = raw[o * cur_b : (o + 1) * cur_b]
+  else:
+    outer, unit_b = prod(shape[:axis]), (prod(shape[axis+1:]) // blk_e) * blk_b
+    cur_b, tgt_b = shape[axis] * unit_b, target * unit_b
+    out = bytearray(outer * tgt_b)
+    mv = memoryview(out)
+    if outer == 1: mv[:cur_b] = raw[:cur_b]
+    else:
+      for o in range(outer): mv[o * tgt_b : o * tgt_b + cur_b] = raw[o * cur_b : (o + 1) * cur_b]
+  return (_bytes_tensor(out), (*shape[:axis], target, *shape[axis+1:]), typ)
+
+def _pad_head_group_mv(raw:memoryview, outer:int, g:int, h_k:int, unit_b:int, n:int) -> list[bytearray]:
+  # Returns [outer * g * h_loc * unit_b] per shard (or flat per-outer shard list)
+  h_pad = round_up(h_k, n)
+  h_loc = h_pad // n
+  shard_row = g * h_loc * unit_b
+  out = [bytearray(outer * shard_row) for _ in range(n)]
+  mvs = [memoryview(b) for b in out]
+  in_o_stride = g * h_k * unit_b
+  for o in range(outer):
+    o_src = o * in_o_stride
+    o_dst = o * shard_row
+    for gi in range(g):
+      g_src = o_src + gi * h_k * unit_b
+      for hi in range(h_k):
+        si, lh = divmod(hi, h_loc)
+        dst = o_dst + (gi * h_loc + lh) * unit_b
+        src = g_src + hi * unit_b
+        mvs[si][dst : dst + unit_b] = raw[src : src + unit_b]
+  return out
+
+def _cat_shards_flat(groups:list[list[bytearray]], outer:int, n:int) -> bytearray:
+  out = bytearray(sum(len(b) for grp in groups for b in grp))
+  mv, pos = memoryview(out), 0
+  for o in range(outer):
+    for si in range(n):
+      for grp in groups:
+        sz = len(grp[si]) // outer
+        mv[pos : pos + sz] = memoryview(grp[si])[o * sz : (o + 1) * sz]
+        pos += sz
+  return out
+
+def gguf_pad_interleave_gdn(entry:tuple[Tensor, tuple[int, ...], int], kind:str, n:int,
+                            h_k:int, d_k:int, h_v:int, d_v:int) -> tuple[Tensor, tuple[int, ...], int]:
+  """Pads and per-shard head-interleaves a GDN weight entry for `n`-way TP while preserving `h_v % h_k` head pairing."""
+  data, shape, typ = entry
+  blk_e, blk_b = _gguf_blk_info(typ)
+  g, h_pad = h_v // h_k, round_up(h_k, n)
+  h_k_loc = h_pad // n
+  h_v_loc = g * h_k_loc
+  assert h_v == g * h_k, f"h_v={h_v} must be a multiple of h_k={h_k}"
+  raw = _raw_mv(data)
+  if kind == "qkv_gate":
+    rb = (shape[-1] // blk_e) * blk_b
+    qb, kb, vb, gb = h_k * d_k * rb, h_k * d_k * rb, h_v * d_v * rb, h_v * d_v * rb
+    out = _cat_shards_flat([
+      _pad_head_group_mv(raw[:qb], 1, 1, h_k, d_k * rb, n),
+      _pad_head_group_mv(raw[qb:qb+kb], 1, 1, h_k, d_k * rb, n),
+      _pad_head_group_mv(raw[qb+kb:qb+kb+vb], 1, g, h_k, d_v * rb, n),
+      _pad_head_group_mv(raw[qb+kb+vb:qb+kb+vb+gb], 1, g, h_k, d_v * rb, n)], 1, n)
+    return (_bytes_tensor(out), (n * (2 * h_k_loc * d_k + 2 * h_v_loc * d_v), *shape[1:]), typ)
+  if kind == "conv1d":
+    rb = (shape[-1] // blk_e) * blk_b
+    qb, kb, vb = h_k * d_k * rb, h_k * d_k * rb, h_v * d_v * rb
+    out = _cat_shards_flat([
+      _pad_head_group_mv(raw[:qb], 1, 1, h_k, d_k * rb, n),
+      _pad_head_group_mv(raw[qb:qb+kb], 1, 1, h_k, d_k * rb, n),
+      _pad_head_group_mv(raw[qb+kb:qb+kb+vb], 1, g, h_k, d_v * rb, n)], 1, n)
+    return (_bytes_tensor(out), (n * (2 * h_k_loc * d_k + h_v_loc * d_v), *shape[1:]), typ)
+  if kind == "beta_alpha":
+    rb = (shape[-1] // blk_e) * blk_b
+    bb = h_v * rb
+    out = _cat_shards_flat([
+      _pad_head_group_mv(raw[:bb], 1, g, h_k, rb, n),
+      _pad_head_group_mv(raw[bb:2*bb], 1, g, h_k, rb, n)], 1, n)
+    return (_bytes_tensor(out), (2 * n * h_v_loc, *shape[1:]), typ)
+  if kind == "head_vec":
+    assert len(shape) == 1 and blk_e == 1
+    out = _cat_shards_flat([_pad_head_group_mv(raw, 1, g, h_k, blk_b, n)], 1, n)
+    return (_bytes_tensor(out), (n * h_v_loc,), typ)
+  if kind == "ssm_out":
+    assert d_v % blk_e == 0, f"ssm_out head_v_dim={d_v} not divisible by quant block {blk_e}"
+    unit_b = (d_v // blk_e) * blk_b
+    out = _cat_shards_flat([_pad_head_group_mv(raw, shape[0], g, h_k, unit_b, n)], shape[0], n)
+    return (_bytes_tensor(out), (shape[0], n * h_v_loc * d_v), typ)
+  raise ValueError(f"unknown GDN pad kind: {kind}")
+
 def gguf_shard(entries:dict[str, tuple[Tensor, tuple[int, ...], int]], devices:tuple[str, ...],
-               shard_map:dict[str, int]|None=None, repeats:dict[str, int]|None=None) -> dict[str, Tensor]:
+               shard_map:dict[str, int]|None=None, repeats:dict[str, int]|None=None,
+               transform:Callable[[str, tuple[Tensor, tuple[int, ...], int]], tuple[tuple[Tensor, tuple[int, ...], int], int|None]]|None=None) -> dict[str, Tensor]:
   """
   Loads the parsed `entries` on `devices`: a tensor in `shard_map` is sharded on the given axis, the others are copied to every device.
   A tensor in `repeats` is first cut into `len(devices)//repeats` row blocks that are each repeated `repeats` times.
   """
-  n, packed, shard_map, uses_cpu = len(devices), {}, shard_map or {}, bool(repeats)
+  n, packed, meta, shard_map = len(devices), {}, {}, dict(shard_map or {})
   for name, r in (repeats or {}).items():
     data, shape, typ = entries[name]
     if n % r or shape[0] % (n//r): raise ValueError(f"{name}: can't repeat {shape} {r} times over {n} devices")
     entries[name] = (data.to("CPU").reshape(n//r, -1).repeat_interleave(r, 0).flatten(), (shape[0]*r, *shape[1:]), typ)
-  for name, (data, shape, typ) in entries.items():
-    if (axis:=shard_map.get(name)) is None: packed[name] = data.shard(devices)
-    else:
-      if shape[axis] % n or (axis == len(shape)-1 and shape[axis]//n % _GGML_QUANT.get(typ, (1,))[0]):
-        raise ValueError(f"{name}: can't split {shape} on axis {axis} over {n} devices")
-      if prod(shape[:axis]) > 1: uses_cpu = True
-      parts = (data.to("CPU") if prod(shape[:axis]) > 1 else data).reshape(*shape[:axis], n, -1)
-      packed[name] = parts.permute(axis, *range(axis), axis+1).shard(devices, 0)
-  # TODO: shard copies the full tensor to every device
-  batch_bytes = getenv("GGUF_SHARD_BATCH_MB", 512) << 20
-  _realize_batches(list(packed.values()), batch_bytes, free_devs=("CPU",) if uses_cpu else ())
-  for d in devices:
-    Device[d].synchronize()
-    Device[d].allocator.free_cache()
-  for data, _, _ in entries.values(): _drop_disk_pages(data)
+  if transform is None:
+    uses_cpu = bool(repeats)
+    for name, (data, shape, typ) in entries.items():
+      meta[name] = (shape, typ)
+      if (axis:=shard_map.get(name)) is None: packed[name] = data.shard(devices)
+      else:
+        if shape[axis] % n or (axis == len(shape)-1 and shape[axis]//n % _GGML_QUANT.get(typ, (1,))[0]):
+          raise ValueError(f"{name}: can't split {shape} on axis {axis} over {n} devices")
+        if prod(shape[:axis]) > 1: uses_cpu = True
+        parts = (data.to("CPU") if prod(shape[:axis]) > 1 else data).reshape(*shape[:axis], n, -1)
+        packed[name] = parts.permute(axis, *range(axis), axis+1).shard(devices, 0)
+    batch_bytes = getenv("GGUF_SHARD_BATCH_MB", 512) << 20
+    _realize_batches(list(packed.values()), batch_bytes, free_devs=("CPU",) if uses_cpu else ())
+    for d in devices:
+      Device[d].synchronize()
+      Device[d].allocator.free_cache()
+    for data, _, _ in entries.values(): _drop_disk_pages(data)
+  else:
+    for name, ent in entries.items():
+      orig_data = ent[0]
+      ent, tr_ax = transform(name, ent)
+      if tr_ax is not None: shard_map[name] = tr_ax
+      data, shape, typ = ent
+      meta[name] = (shape, typ)
+      if (axis:=shard_map.get(name)) is None:
+        if isinstance(data.device, str) and data.device.startswith("DISK"): data = data.to("CPU").realize()
+        t = data.shard(devices)
+      else:
+        if shape[axis] % n or (axis == len(shape)-1 and shape[axis]//n % _GGML_QUANT.get(typ, (1,))[0]):
+          raise ValueError(f"{name}: can't split {shape} on axis {axis} over {n} devices")
+        if prod(shape[:axis]) > 1:
+          raw = _raw_mv(data)
+          outer = prod(shape[:axis])
+          shard_row = len(raw) // (outer * n)
+          out = bytearray(len(raw))
+          mv = memoryview(out)
+          for o in range(outer):
+            for si in range(n):
+              dst = (si * outer + o) * shard_row
+              src = (o * n + si) * shard_row
+              mv[dst : dst + shard_row] = raw[src : src + shard_row]
+          t = _bytes_tensor(out).reshape(n, -1).shard(devices, 0)
+        else:
+          if isinstance(data.device, str) and data.device.startswith("DISK"): data = data.to("CPU").realize()
+          t = data.reshape(n, -1).shard(devices, 0)
+      packed[name] = t.realize()
+      if packed[name].nbytes() >= (16 << 20):
+        for d in devices: Device[d].synchronize()
+        _drop_disk_pages(orig_data)
+        gc.collect()
+      del orig_data, data, ent, t
+    for d in devices: Device[d].synchronize(); Device[d].allocator.free_cache()
+    gc.collect()
+    Device["CPU"].allocator.free_cache()
   def decode(name:str, shape:tuple[int, ...], typ:int) -> Tensor:
     decoded = ggml_data_to_tensor(packed[name].flatten(), prod(shape), typ)
     if (axis:=shard_map.get(name)) is None: return decoded.reshape(shape)
     local = decoded.reshape(n, *shape[:axis], shape[axis]//n, *shape[axis+1:])
     return local.permute(*range(1, axis+1), 0, *range(axis+1, local.ndim)).reshape(shape)
-  return {name: decode(name, shape, typ) for name, (_, shape, typ) in entries.items()}
+  return {name: decode(name, shape, typ) for name, (shape, typ) in meta.items()}
 
 Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K = 8, 10, 11, 12, 13, 14
 IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, MXFP4, NVFP4 = 16, 17, 18, 19, 20, 21, 22, 23, 39, 40

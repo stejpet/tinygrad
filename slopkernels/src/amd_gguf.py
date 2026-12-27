@@ -3536,8 +3536,8 @@ def _gfx900_q6k_hb_load(raw_ptr:UOp, base_u16:UOp, hb:UOp, b_grp:UOp, regs_ptr:U
   return (tok.after(*deps) if deps else tok)[0].store(call)
 
 @functools.cache
-def _gfx900_moe_gemm_kernel(out:UOp, raw:UOp, x:UOp, tok_idx:UOp, tile_exp:UOp, tile_off:UOp, tile_cnt:UOp, total_tiles:UOp, *,
-                            out_features:UOp, in_features:UOp, ggml_type:UOp, x_share:UOp, bm:int=16) -> UOp:
+def _gfx900_moe_gemm_kernel(out:UOp, raw:UOp, x:UOp, sel:UOp, tok_idx:UOp, tile_exp:UOp, tile_off:UOp, tile_cnt:UOp, total_tiles:UOp, *,
+                            out_features:UOp, in_features:UOp, ggml_type:UOp, num_experts:UOp, ndev:UOp, x_share:UOp, bm:int=16) -> UOp:
   # Vega 10 (gfx900) Wave64 routed MoE prefill GEMM:
   # - BN=64 (4 threads/row -> 100% coalesced 32B/64B loads!), adaptive BM=16 or BM=32
   # - Q6_K: BK=128 half-superblock cached in 9 VGPRs (loads ql/qh/scales/d ONCE -> 4x less HBM2 traffic!)
@@ -3555,7 +3555,9 @@ def _gfx900_moe_gemm_kernel(out:UOp, raw:UOp, x:UOp, tok_idx:UOp, tile_exp:UOp, 
   n0 = (wave % 2) * 32 + (lane % 16) * rn
   a_stride = bm + 2 if bm == 16 else 32
   a_swiz_p = (0, 0) if bm == 16 else (1, 2)
-  dyn_work = total_tiles[0].load().cast(dtypes.weakint) * n_ntiles
+  tok_tot = out.shape[0]
+  assert isinstance(tok_tot, UOp)
+  dev_off = UOp.range(ndev, 10, AxisType.DEVICE) * num_experts
   idx_lds = UOp.alloc((bm,), dtypes.int32, addrspace=AddrSpace.LOCAL)
   a_lds = UOp.alloc((16, a_stride), dtypes.uint32, addrspace=AddrSpace.LOCAL)
   b_lds = UOp.alloc((16, 64), dtypes.uint32, addrspace=AddrSpace.LOCAL)
@@ -3563,6 +3565,15 @@ def _gfx900_moe_gemm_kernel(out:UOp, raw:UOp, x:UOp, tok_idx:UOp, tile_exp:UOp, 
   acc = UOp.alloc((rm * rn,), dtypes.float32, addrspace=AddrSpace.REG)
   q6_rg = UOp.alloc((9,), dtypes.uint32, addrspace=AddrSpace.REG)
   tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+  zo_code = (
+    "({{ if ((int)({4}) < (int)({5})) {{ float* _o = (float*)({0}); const int* _s = (const int*)({1}); "
+    "int _bid = (int)({2}), _tid = (int)({3}), _tok = (int)({5}), _nwg = (int)({6}), _nf = (int)({7}), _do = (int)({8}), _ne = (int)({9}); "
+    "for (int _r = _bid; _r < _tok; _r += _nwg) {{ int _e = _s[_r] - _do; if (_e < 0 || _e >= _ne) {{ "
+    "float* _or = _o + (long long)_r * _nf; for (int _c = _tid; _c < _nf; _c += 256) _or[_c] = 0.0f; }} }} }} 0; }})"
+  )
+  zo_done = tok_r[0].store(_nat(zo_code, dtypes.int32, out[0, 0], sel[0], bid, tid, total_tiles[1].load(),
+                                tok_tot, n_wg, out_features, dev_off, num_experts, inline=False))
+  dyn_work = total_tiles.after(zo_done)[0].load().cast(dtypes.weakint) * n_ntiles
   it = UOp.range(max_iters, 5)
   work_id = bid + it * n_wg
   early = _nat("({{ if (!({0})) return; 0; }})", dtypes.int32, work_id.cast(dtypes.int32) < dyn_work.cast(dtypes.int32), inline=False)
@@ -3641,7 +3652,7 @@ def _gfx900_moe_gemm_kernel(out:UOp, raw:UOp, x:UOp, tok_idx:UOp, tile_exp:UOp, 
   done_q6 = prev.end(khb)
   k_done = UOp.group(done_q8, done_q6)
   af = acc.after(k_done)
-  ep = UOp.group(*(out.after(early)[
+  ep = UOp.group(*(out.after(zo_done, early)[
     idx_r[m0 + i].load().cast(dtypes.weakint).maximum(0).minimum(max_t).valid((m0 + i) < t_cnt),
     (n_tile * 64 + n0 + j).minimum(out_features - 1).valid((n_tile * 64 + n0 + j) < out_features)].store(
     af[i * rn + j].load().cast(out.dtype)) for i in range(rm) for j in range(rn))).barrier()
@@ -3661,10 +3672,10 @@ def _gfx900_load_xh(xh_ptr:UOp, x_ptr:UOp, x_off:UOp, valid:UOp, is_q6k:bool, to
   call = UOp.native(code, shape=(), dtype=dtypes.int32, fmt=True).call(xh_ptr, x_ptr, x_off, valid, inline=False)
   return (tok.after(*deps) if deps else tok)[0].store(call)
 
-def _gfx900_q8_dot_xh(raw_ptr:UOp, base_u16:UOp, half_idx:UOp, xh_ptr:UOp) -> UOp:
+def _gfx900_q8_dot_xh(raw_ptr:UOp, base_u16:UOp, half_idx:UOp, xh_ptr:UOp, valid:UOp) -> UOp:
   # Pure weight load (1x global_load_dwordx4 aligned(2) + 1x ushort d) dotted against pre-converted half2 xh[8]!
   code = (
-    "({{ typedef decltype(__builtin_amdgcn_cvt_pkrtz(0.0f, 0.0f)) _h2; "
+    "({{ float _res = 0.0f; if ({4}) {{ typedef decltype(__builtin_amdgcn_cvt_pkrtz(0.0f, 0.0f)) _h2; "
     "typedef unsigned int _u4 __attribute__((ext_vector_type(4), aligned(2))); "
     "const unsigned short* _rp = (const unsigned short*)({0}) + (long long)({1}); "
     "int _h = (int)({2}); const unsigned int* _xh = (const unsigned int*)({3}); "
@@ -3678,14 +3689,14 @@ def _gfx900_q8_dot_xh(raw_ptr:UOp, base_u16:UOp, half_idx:UOp, xh_ptr:UOp) -> UO
     "_h2 _w1 = __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _w, 0x05030502u)), _sc, _bi); "
     "_acc = __builtin_elementwise_fma(__builtin_bit_cast(_h2, _xh[_j * 2]), _w0, _acc); "
     "_acc = __builtin_elementwise_fma(__builtin_bit_cast(_h2, _xh[_j * 2 + 1]), _w1, _acc); }} "
-    "((float)_acc[0] + (float)_acc[1]) * _d; }})"
+    "_res = ((float)_acc[0] + (float)_acc[1]) * _d; }} _res; }})"
   )
-  return _nat(code, dtypes.float32, raw_ptr, base_u16, half_idx, xh_ptr, inline=False)
+  return _nat(code, dtypes.float32, raw_ptr, base_u16, half_idx, xh_ptr, valid, inline=False)
 
-def _gfx900_q6k_dot_xh(raw_ptr:UOp, base_u16:UOp, l16:UOp, xh_ptr:UOp) -> UOp:
+def _gfx900_q6k_dot_xh(raw_ptr:UOp, base_u16:UOp, l16:UOp, xh_ptr:UOp, valid:UOp) -> UOp:
   # Pure weight load (3x dword ql/qh + 1x dwordx2 scales + 1x ushort d) dotted against pre-converted half2 xh[8]!
   code = (
-    "({{ typedef decltype(__builtin_amdgcn_cvt_pkrtz(0.0f, 0.0f)) _h2; "
+    "({{ float _tot = 0.0f; if ({4}) {{ typedef decltype(__builtin_amdgcn_cvt_pkrtz(0.0f, 0.0f)) _h2; "
     "typedef unsigned int _u1 __attribute__((aligned(2))); "
     "typedef unsigned int _u2 __attribute__((ext_vector_type(2), aligned(2))); "
     "const unsigned short* _rp = (const unsigned short*)({0}) + (long long)({1}); "
@@ -3705,17 +3716,16 @@ def _gfx900_q6k_dot_xh(raw_ptr:UOp, base_u16:UOp, l16:UOp, xh_ptr:UOp) -> UOp:
     "  (float)(signed char)(_sc2.x >> _sh) * _d, (float)(signed char)(_sc2.x >> (_sh + 16)) * _d, "
     "  (float)(signed char)(_sc2.y >> _sh) * _d, (float)(signed char)(_sc2.y >> (_sh + 16)) * _d }}; "
     "_h2 _sc = __builtin_bit_cast(_h2, 0x28002800u), _bi = __builtin_bit_cast(_h2, 0xd020d020u); "
-    "float _tot = 0.0f; "
     "_Pragma(\"unroll\") for (int _j = 0; _j < 4; ++_j) {{ "
     "  unsigned int _q = _qs[_j]; "
     "  _h2 _w0 = __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _q, 0x05010500u)), _sc, _bi); "
     "  _h2 _w1 = __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _q, 0x05030502u)), _sc, _bi); "
     "  _h2 _a = __builtin_elementwise_fma(__builtin_bit_cast(_h2, _xh[_j * 2]), _w0, __builtin_bit_cast(_h2, 0u)); "
     "  _a = __builtin_elementwise_fma(__builtin_bit_cast(_h2, _xh[_j * 2 + 1]), _w1, _a); "
-    "  _tot = __builtin_fmaf((float)_a[0] + (float)_a[1], _ss[_j], _tot); }} "
+    "  _tot = __builtin_fmaf((float)_a[0] + (float)_a[1], _ss[_j], _tot); }} }} "
     "_tot; }})"
   )
-  return _nat(code, dtypes.float32, raw_ptr, base_u16, l16, xh_ptr, inline=False)
+  return _nat(code, dtypes.float32, raw_ptr, base_u16, l16, xh_ptr, valid, inline=False)
 
 def _gfx900_w64_hi_read(v:UOp) -> UOp:
   # Direct raw wave64 ds_bpermute reading lane 32 (byte offset 128) — 1 instruction, 0 LDS, 0 s_barrier!
@@ -3738,17 +3748,17 @@ def _gfx900_gemv_q6k_q8_kernel(out:UOp, raw:UOp, x:UOp, out_features:UOp, in_fea
     sb, l16 = ch_i // 16, ch_i % 16
     return xt_i * in_features + sb * 256 + (l16 // 8) * 128 + (l16 % 8) * 4
 
-  def _dot_row(q:int, raw_d:UOp, tok_i:UOp, row_c:UOp, ch:UOp, xh_p:UOp) -> UOp:
+  def _dot_row(q:int, raw_d:UOp, tok_i:UOp, row_c:UOp, ch:UOp, xh_p:UOp, valid:UOp) -> UOp:
     rq = _qraw(raw_d, q)
     if q == Q8_0:
       blk = ch // 2
       base = _gemv_base(Q8_0, 2, row_c, blk, out_features, in_features, UOp.const(0, dtypes.weakint), None)
       if gate is not None: base = gate(tok_i, base, Q8_0, 2)
-      return _gfx900_q8_dot_xh(rq[0], base, ch % 2, xh_p)
+      return _gfx900_q8_dot_xh(rq[0], base, ch % 2, xh_p, valid)
     sb, l16 = ch // 16, ch % 16
     base = _gemv_base(Q6_K, 2, row_c, sb * 8, out_features, in_features, UOp.const(0, dtypes.weakint), None)
     if gate is not None: base = gate(tok_i, base, Q6_K, 2)
-    return _gfx900_q6k_dot_xh(rq[0], base, l16, xh_p)
+    return _gfx900_q6k_dot_xh(rq[0], base, l16, xh_p, valid)
 
   # --- Path 1: fast wave-local path (ZERO LDS, ZERO s_barrier, R=2 rows/wave, hoisted xh for x_rows==1 & steps<=2) ---
   lanes_k = (in_features <= 512).where(32, 64)
@@ -3783,20 +3793,20 @@ def _gfx900_gemv_q6k_q8_kernel(out:UOp, raw:UOp, x:UOp, out_features:UOp, in_fea
   rc0, rc1 = row0.minimum(out_features - 1), row1.minimum(out_features - 1)
   rm_ok = row_mask(tok_i) if row_mask is not None else UOp.const(True, dtypes.bool)
   acc_z = UOp.group(acc_r.after(it, early, ld_hoist)[0].store(z), acc_r.after(it, early, ld_hoist)[1].store(z))
-  s = UOp.range(rm_ok.where(steps, 0), 10)
+  s = UOp.range(steps, 10)
   ch_raw = sub_l + s * lanes_k
   vc, ch = ch_raw < n_chunks, ch_raw.minimum(n_chunks - 1)
   xt = (xtoken(tok_i) if xtoken is not None else tok_i).minimum(x_rows - 1)
   r_ldx = UOp.range(hoist_x.logical_not().cast(dtypes.weakint), 11)
   ld_in = _qswitch(qt, [(q, _gfx900_load_xh(xh.after(acc_z, s, r_ldx)[0, 0], x.after(early, s, r_ldx)[0, 0], _xoff_q(q, xt, ch),
-                                            vc, q == Q6_K, tok_r, acc_z, s, r_ldx)) for q in (Q8_0, Q6_K)]).end(r_ldx)
+                                            rm_ok & vc, q == Q6_K, tok_r, acc_z, s, r_ldx)) for q in (Q8_0, Q6_K)]).end(r_ldx)
   xh_slot = hoist_x.where(s, UOp.const(0, dtypes.weakint))
   xh_cur = xh.after(ld_hoist, ld_in)[xh_slot, 0]
-  d0 = _qswitch(qt, [(q, _dot_row(q, raw.after(early, s, ld_in), tok_i, rc0, ch, xh_cur)) for q in (Q8_0, Q6_K)])
-  d1 = _qswitch(qt, [(q, _dot_row(q, raw.after(early, s, ld_in), tok_i, rc1, ch, xh_cur)) for q in (Q8_0, Q6_K)])
+  d0 = _qswitch(qt, [(q, _dot_row(q, raw.after(early, s, ld_in), tok_i, rc0, ch, xh_cur, rm_ok & vc & ok0)) for q in (Q8_0, Q6_K)])
+  d1 = _qswitch(qt, [(q, _dot_row(q, raw.after(early, s, ld_in), tok_i, rc1, ch, xh_cur, rm_ok & vc & ok1)) for q in (Q8_0, Q6_K)])
   k_done = UOp.group(
-    acc_r[0].store(acc_r.after(acc_z, s)[0].load() + (vc & ok0).where(d0, z)),
-    acc_r[1].store(acc_r.after(acc_z, s)[1].load() + (vc & ok1).where(d1, z))).end(s)
+    acc_r[0].store(acc_r.after(acc_z, s)[0].load() + d0),
+    acc_r[1].store(acc_r.after(acc_z, s)[1].load() + d1)).end(s)
   a0, a1 = acc_r.after(k_done)[0].load(), acc_r.after(k_done)[1].load()
   v32_0, v32_1 = warp_reduce(a0, full_wave=True, dpp=False), warp_reduce(a1, full_wave=True, dpp=False)
   vf0 = (lanes_k > 32).where(v32_0 + _gfx900_w64_hi_read(v32_0), v32_0)
@@ -3827,7 +3837,7 @@ def _gfx900_gemv_q6k_q8_kernel(out:UOp, raw:UOp, x:UOp, out_features:UOp, in_fea
   ld_w = _qswitch(qt, [(q, _gfx900_load_xh(xh_w.after(acc_wz, s_w)[0], x.after(early_w, s_w)[0, 0],
                                           _xoff_q(q, UOp.const(0, dtypes.weakint), ch_w), vc_w, q == Q6_K, tok_w, acc_wz, s_w))
                        for q in (Q8_0, Q6_K)])
-  dw = _qswitch(qt, [(q, _dot_row(q, raw.after(early_w, s_w, ld_w), UOp.const(0, dtypes.weakint), row_wc, ch_w, xh_w.after(ld_w)[0]))
+  dw = _qswitch(qt, [(q, _dot_row(q, raw.after(early_w, s_w, ld_w), UOp.const(0, dtypes.weakint), row_wc, ch_w, xh_w.after(ld_w)[0], vc_w))
                      for q in (Q8_0, Q6_K)])
   kw_done = acc_w[0].store(acc_w.after(acc_wz, s_w)[0].load() + vc_w.where(dw, z)).end(s_w)
   vw32 = warp_reduce(acc_w.after(kw_done)[0].load(), full_wave=True, dpp=False)

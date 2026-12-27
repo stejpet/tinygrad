@@ -832,10 +832,13 @@ class LLMRunner:
           draft_toks: list[int] = []
           draft_dists: list[tuple[np.ndarray, np.ndarray]] = []
           if depth >= 2 and is_greedy and mtp.draft2_jits is not None and (out is None or out.dtype == dtypes.int32):
-            d1_out, d2_out = _realize_ret(mtp.draft2_jits[k_catch](
+            d12_out = _realize_ret(mtp.draft2_jits[k_catch](
               self._mtp_tok_tensor(d_in_toks), temp, v_start_pos.bind(d_pos), v_start_pos2.bind(start_pos + 1)))
             use_cands = False
-            draft_toks = [int(d1_out.item()), int(d2_out.item())]
+            if isinstance(d12_out, (tuple, list)):
+              draft_toks = [int(d12_out[0].item()), int(d12_out[1].item())]
+            else:
+              draft_toks = [int(x) for x in d12_out.numpy().reshape(-1)[:2]]
           else:
             d1_out = _realize_ret(mtp.draft_jits[k_catch](self._mtp_tok_tensor(d_in_toks), temp, v_start_pos.bind(d_pos)))
             use_cands = d1_out.dtype != dtypes.int32

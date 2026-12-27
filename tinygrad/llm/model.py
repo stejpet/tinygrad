@@ -4,7 +4,7 @@ from dataclasses import dataclass, replace
 from typing import Callable
 from tinygrad import Tensor, nn, UOp, TinyJit, getenv, function, dtypes, Device
 from tinygrad.llm import ops
-from tinygrad.llm.gguf import gguf_parse, gguf_shard, gguf_load_devices, GGUFPackedTable, _GGML_QUANT, find_packed
+from tinygrad.llm.gguf import gguf_parse, gguf_shard, gguf_load_devices, gguf_pad_entry, gguf_pad_interleave_gdn, GGUFPackedTable, _GGML_QUANT, find_packed
 from tinygrad.llm.hf import hf_load
 from tinygrad.llm.lora import LoraTensors, apply_embd_lora, apply_lora, load_loras
 from tinygrad.llm.ops import amd_custom_kernels_supported
@@ -1211,23 +1211,45 @@ def load_gguf_weights(kv:dict, entries:dict[str, tuple[Tensor, tuple[int, ...], 
       entries[k] = (d, sh, t)
   kda = arch in ('kimi-linear', 'glm5-next', 'kimi-k3', 'bailingmoe3')
   n_heads, n_kv_heads = kv[f'{arch}.attention.head_count'], kv[f'{arch}.attention.head_count_kv']
-  shard_map, repeats = {}, {}
+  shard_map, repeats, qwen4_b2b = {}, {}, False
   if shard > 1:
     if not kv.get(f'{arch}.attention.kv_lora_rank') and n_kv_heads < shard and shard % n_kv_heads == 0:
       repeats = {k: shard // n_kv_heads for k in entries if k.split('.', 2)[-1] in ('attn_k.weight', 'attn_v.weight', 'attn_k.bias', 'attn_v.bias')}
       n_kv_heads = shard
     heads = n_heads if kv.get(f'{arch}.attention.kv_lora_rank') else n_kv_heads
-    assert heads % shard == 0, f"tensor parallel needs the attention heads to split over {shard} devices"
-    rules = {**{w: 0 for w in ('token_embd.weight', 'output.weight', 'attn_q.weight', 'attn_k.weight', 'attn_v.weight', 'ffn_gate.weight',
-      'ffn_up.weight', 'attn_q_b.weight', 'attn_k_b.weight', 'attn_v_b.weight', 'attn_output_a.weight')}, 'ffn_down_exps.weight':2,
-      **{w: 1 for w in ('attn_output.weight', 'ffn_down.weight', 'ffn_gate_exps.weight', 'ffn_up_exps.weight', 'attn_output_b.weight')}}
-    if kda: rules.update({w: 0 for w in ('ssm_conv1d_q.weight', 'ssm_conv1d_k.weight', 'ssm_f.weight',
-      'ssm_conv1d_v.weight', 'ssm_dt.bias', 'ssm_a', 'ssm_beta.weight', 'ssm_f_b.weight', 'ssm_g.weight', 'ssm_g_b.weight', 'attn_gate.weight')})
-    elif arch == 'muse-glimmer': rules['attn_gate.weight'] = 0
-    shard_map = {name: rules[k] for name in entries if (k:=re.sub(r"^blk\.\d+\.", "", name)) in rules}
+    qwen4_b2b = (arch == 'qwen4exp' and (heads % shard != 0 or kv.get(f'{arch}.expert_count', 0) % shard != 0))
+    if not qwen4_b2b:
+      assert heads % shard == 0, f"tensor parallel needs the attention heads to split over {shard} devices"
+      rules = {**{w: 0 for w in ('token_embd.weight', 'output.weight', 'attn_q.weight', 'attn_k.weight', 'attn_v.weight', 'ffn_gate.weight',
+        'ffn_up.weight', 'attn_q_b.weight', 'attn_k_b.weight', 'attn_v_b.weight', 'attn_output_a.weight')}, 'ffn_down_exps.weight':2,
+        **{w: 1 for w in ('attn_output.weight', 'ffn_down.weight', 'ffn_gate_exps.weight', 'ffn_up_exps.weight', 'attn_output_b.weight')}}
+      if kda: rules.update({w: 0 for w in ('ssm_conv1d_q.weight', 'ssm_conv1d_k.weight', 'ssm_f.weight',
+        'ssm_conv1d_v.weight', 'ssm_dt.bias', 'ssm_a', 'ssm_beta.weight', 'ssm_f_b.weight', 'ssm_g.weight', 'ssm_g_b.weight', 'attn_gate.weight')})
+      elif arch == 'muse-glimmer': rules['attn_gate.weight'] = 0
+      shard_map = {name: rules[k] for name in entries if (k:=re.sub(r"^blk\.\d+\.", "", name)) in rules}
   num_blocks_load = kv[f'{arch}.block_count'] - kv.get(f'{arch}.nextn_predict_layers', 0)
   if not keep_draft and not keep_mtp:
     entries = {k: v for k, v in entries.items() if not k.startswith('nextn.') and (not k.startswith('blk.') or int(k.split('.')[1]) < num_blocks_load)}
+  b2b_transform = None
+  if qwen4_b2b:
+    # Hybrid EP MoE + padded TP GDN & shared experts + TP emb/out, keeping attention/mHC/indexer/norms replicated
+    kv.setdefault(f'{arch}.vocab_size', entries['token_embd.weight'][1][0])
+    h_k, d_k = kv[f'{arch}.ssm.group_count'], kv[f'{arch}.ssm.state_size']
+    h_v, d_v = kv[f'{arch}.ssm.time_step_rank'], kv[f'{arch}.ssm.inner_size'] // kv[f'{arch}.ssm.time_step_rank']
+    gdn_can_shard = all(d_v % _GGML_QUANT.get(typ, (1,))[0] == 0 for k, (_, _, typ) in entries.items() if k.endswith('ssm_out.weight'))
+    gdn_kinds = {'attn_qkv_gate.weight': ('qkv_gate', 0), 'ssm_conv1d.weight': ('conv1d', 0), 'ssm_beta_alpha.weight': ('beta_alpha', 0),
+                 'ssm_a': ('head_vec', 0), 'ssm_dt.bias': ('head_vec', 0), 'ssm_out.weight': ('ssm_out', 1)}
+    sh_blk = max((_GGML_QUANT.get(typ, (1,))[0] for k, (_, _, typ) in entries.items() if k.endswith('ffn_down_shexp.weight')), default=1)
+    def b2b_transform(name:str, ent:tuple[Tensor, tuple[int, ...], int]):
+      suf = re.sub(r"^blk\.\d+\.", "", name)
+      if suf in ('token_embd.weight', 'output.weight'): return gguf_pad_entry(ent, 0, round_up(ent[1][0], shard * 16)), 0
+      if suf in ('ffn_gate_exps.weight', 'ffn_up_exps.weight', 'ffn_down_exps.weight'): return gguf_pad_entry(ent, 0, round_up(ent[1][0], shard)), 0
+      if suf in ('ffn_gate_shexp.weight', 'ffn_up_shexp.weight'): return gguf_pad_entry(ent, 0, round_up(ent[1][0], shard * max(16, sh_blk))), 0
+      if suf == 'ffn_down_shexp.weight': return gguf_pad_entry(ent, 1, round_up(ent[1][1], shard * max(16, sh_blk))), 1
+      if gdn_can_shard and suf in gdn_kinds:
+        kind, ax = gdn_kinds[suf]
+        return gguf_pad_interleave_gdn(ent, kind, shard, h_k, d_k, h_v, d_v), ax
+      return ent, None
   pipe_splits: tuple[int, ...] = (tuple(pipeline) if isinstance(pipeline, (tuple, list)) else
     tuple(num_blocks_load // pipeline + (1 if i >= pipeline - (num_blocks_load % pipeline) else 0) for i in range(pipeline)) if pipeline > 1 else ())
   assert not (shard > 1 and len(pipe_splits) > 1), "cannot combine tensor parallel --shard and layer parallel --pipeline"
@@ -1241,10 +1263,13 @@ def load_gguf_weights(kv:dict, entries:dict[str, tuple[Tensor, tuple[int, ...], 
   else:
     block_devices = []
     devices = tuple(Device.canonicalize(f'{Device.DEFAULT}:{i}') for i in range(shard))
-    ep = any(shape[-1] % (shard*_GGML_QUANT.get(typ, (1,))[0]) for k,(_,shape,typ) in entries.items() if k.endswith('ffn_down_exps.weight'))
-    ep_axis = 0 if amd_custom_kernels_supported(devices) else None
-    state_dict = gguf_shard(entries, devices, {k: v for k, v in ((k, ep_axis if ep and '_exps.' in k else v) for k, v in shard_map.items())
-                                               if v is not None}, repeats)
+    if qwen4_b2b:
+      state_dict = gguf_shard(entries, devices, shard_map, repeats, transform=b2b_transform)
+    else:
+      ep = any(shape[-1] % (shard*_GGML_QUANT.get(typ, (1,))[0]) for k,(_,shape,typ) in entries.items() if k.endswith('ffn_down_exps.weight'))
+      ep_axis = 0 if amd_custom_kernels_supported(devices) else None
+      state_dict = gguf_shard(entries, devices, {k: v for k, v in ((k, ep_axis if ep and '_exps.' in k else v) for k, v in shard_map.items())
+                                                 if v is not None}, repeats)
   state_dict = {k:v.cast('float16') if getenv("HALF", 1) and dtypes.is_float(v.dtype)
                 and not (k.startswith('dflash.') and v.dtype == dtypes.bfloat16) and not k.endswith('.scale') else v
                 for k,v in state_dict.items()}
@@ -1256,8 +1281,8 @@ def load_gguf_weights(kv:dict, entries:dict[str, tuple[Tensor, tuple[int, ...], 
       lora_dev_map = {k: v.device for k, v in state_dict.items() if isinstance(v.device, str)}
       lora_map = load_loras(loras, device_map=lora_dev_map, target_shapes=target_shapes)
     else:
-      eff_shard_map = {k: v for k, v in ((k, ep_axis if ep and '_exps.' in k else v) for k, v in shard_map.items()) if v is not None}
-      lora_map = load_loras(loras, devices=devices, shard_map=eff_shard_map, repeats=repeats, target_shapes=target_shapes)
+      eff_shard_map = {k: v.uop.axis for k, v in state_dict.items() if v.uop.axis is not None}
+      lora_map = load_loras(loras, devices=devices, shard_map=eff_shard_map, repeats=({} if qwen4_b2b else repeats), target_shapes=target_shapes)
   return state_dict, lora_map, block_devices, pipe_splits
 
 class Transformer(LLMRunner):
@@ -1398,25 +1423,16 @@ class Transformer(LLMRunner):
     n_heads, n_kv_heads = kv[f'{arch}.attention.head_count'], kv[f'{arch}.attention.head_count_kv']
     assert shard >= 1, f"shard must be at least 1, got {shard}"
     if shard > 1 and f'{arch}.attention.relative_length' in kv: raise NotImplementedError("tensor parallel is not supported for relative attention")
-    shard_map, repeats = {}, {}
+    qwen4_b2b = False
     if shard > 1:
-      if not kv.get(f'{arch}.attention.kv_lora_rank') and n_kv_heads < shard and shard % n_kv_heads == 0:
-        # too few KV heads to split: repeat each one so every device holds one
-        repeats = {k: shard // n_kv_heads for k in entries if k.split('.', 2)[-1] in ('attn_k.weight', 'attn_v.weight', 'attn_k.bias', 'attn_v.bias')}
-        n_kv_heads = shard
-      heads = n_heads if kv.get(f'{arch}.attention.kv_lora_rank') else n_kv_heads
-      assert heads % shard == 0, f"tensor parallel needs the attention heads to split over {shard} devices"
-      # shard MLA heads and routed experts while replicating latent projections, KV cache and shared experts
-      rules = {**{w: 0 for w in ('token_embd.weight', 'output.weight', 'attn_q.weight', 'attn_k.weight', 'attn_v.weight', 'ffn_gate.weight',
-        'ffn_up.weight', 'attn_q_b.weight', 'attn_k_b.weight', 'attn_v_b.weight', 'attn_output_a.weight')}, 'ffn_down_exps.weight':2,
-        **{w: 1 for w in ('attn_output.weight', 'ffn_down.weight', 'ffn_gate_exps.weight', 'ffn_up_exps.weight', 'attn_output_b.weight')}}
-      if kda: rules.update({w: 0 for w in ('ssm_conv1d_q.weight', 'ssm_conv1d_k.weight', 'ssm_f.weight',
-        'ssm_conv1d_v.weight', 'ssm_dt.bias', 'ssm_a', 'ssm_beta.weight', 'ssm_f_b.weight', 'ssm_g.weight', 'ssm_g_b.weight', 'attn_gate.weight')})
-      elif arch == 'muse-glimmer': rules['attn_gate.weight'] = 0
-      shard_map = {name: rules[k] for name in entries if (k:=re.sub(r"^blk\.\d+\.", "", name)) in rules}
-    num_blocks_load = kv[f'{arch}.block_count'] - kv.get(f'{arch}.nextn_predict_layers', 0)
+      eff_kv = shard if (not kv.get(f'{arch}.attention.kv_lora_rank') and n_kv_heads < shard and shard % n_kv_heads == 0) else n_kv_heads
+      heads = n_heads if kv.get(f'{arch}.attention.kv_lora_rank') else eff_kv
+      qwen4_b2b = (arch == 'qwen4exp' and (heads % shard != 0 or kv.get(f'{arch}.expert_count', 0) % shard != 0))
+      if not qwen4_b2b:
+        assert heads % shard == 0, f"tensor parallel needs the attention heads to split over {shard} devices"
     mtp_depth = getenv("MTP", 0) if mtp is None else mtp
-    keep_mtp = mtp_depth > 0 and n_slots == 1 and arch == 'qwen4exp' and kv.get(f'{arch}.nextn_predict_layers', 0) > 0 and load_model is not None and shard == 1
+    keep_mtp = (mtp_depth > 0 and n_slots == 1 and arch == 'qwen4exp' and kv.get(f'{arch}.nextn_predict_layers', 0) > 0
+                and load_model is not None and (shard == 1 or qwen4_b2b))
     state_dict, lora_map, block_devices, pipe_splits = load_gguf_weights(
       kv, entries, shard=shard, pipeline=pipeline, loras=loras, keep_mtp=keep_mtp, keep_draft=draft is not None)
     if load_model is not None:

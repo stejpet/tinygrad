@@ -132,17 +132,18 @@ def _b_qgemv() -> UOp:
   bm_r3m = wm_r3m * tm_r3m * 16
   bk_r3m = ((inf % 128).eq(0) & use_r3_lg.logical_not() & use_r3_bm32.logical_not() & is_r3_iq3.logical_not()).where(128, 64)
   tm_cdna = (tok >= ne_safe * 12).where(2, 1)
+  ne_rt = (nd > 1).where(local_experts, ne_safe)
   is_gfx900_q = qt.eq(_gguf.Q8_0) | (qt.eq(_gguf.Q6_K) & (inf % 256).eq(0))
-  cond_moe_gfx900 = (arch.eq(90) & is_moe & nd.eq(1) & ((tok // xs) >= 16) & (ne >= 1) & (ne <= 512) &
+  cond_moe_gfx900 = (arch.eq(90) & is_moe & ((tok // xs) >= 16) & (ne_rt >= 1) & (ne_rt <= 512) &
                      (outf >= 16) & (outf % 16).eq(0) & (inf >= 32) & (inf % 32).eq(0) & is_gfx900_q)
   cond_gemv_gfx900 = arch.eq(90) & cond_moe_gfx900.logical_not() & gr.eq(0) & is_gfx900_q
-  use_g9_m32 = cond_moe_gfx900 & (tok >= 4096)
+  use_g9_m32 = cond_moe_gfx900 & (tok >= 4096 * nd)
   bm_rt = cond_moe_gfx900.where(use_g9_m32.where(32, 16), cond_moe_cdna.where(tm_cdna * 16, cond_moe_fp8.where((inf % 128).eq(0).where(32 * tm_m128, 16),
                                                                                           cond_moe_sdot.where(8, bm_r3m))))
-  mt_rt = (tok // bm_rt + ne).maximum(1)
+  mt_rt = (tok // bm_rt + ne_rt).maximum(1)
   k_rt = _gguf._amd_moe_route_kernel(_p(0, (tok,), "i32"), _p(1, (mt_rt,), "i32"), _p(2, (mt_rt,), "i32"),
                                      _p(3, (mt_rt,), "i32"), _p(4, (2,), "i32"), _p(5, (tok,), "i32"),
-                                     num_experts=ne_safe, ndev=nd, bm=bm_rt, wave64=arch.eq(9) | arch.eq(90))
+                                     num_experts=ne_rt, ndev=nd, bm=bm_rt, wave64=arch.eq(9) | arch.eq(90))
   def _route_call(slot0:int) -> tuple[UOp, UOp, UOp, UOp, UOp]:
     t_i, t_e, t_o, t_c = (UOp.alloc((n,), dtypes.int32, slot=slot0 + j) for j, n in enumerate((tok, mt_rt, mt_rt, mt_rt)))
     t_t = UOp.alloc((2,), dtypes.int32, slot=slot0 + 4)
@@ -185,16 +186,16 @@ def _b_qgemv() -> UOp:
                                          _p(8, (2,), "i32"), out_features=outf, in_features=inf, ggml_type=qt, x_share=xs, tm=tm_cdna)
   k_moe_cdna_pipe = UOp.sink(k_cdna_m.call(p_out, p_raw, p_x, p_grid, *_route_call(28)))
   k_gfx900_m16 = _gguf._gfx900_moe_gemm_kernel(_p(0, (tok, outf), "f32"), _p(1, (rb,), "u8"), _p(2, (xrows, inf), "f32"),
-                                               _p(3, (tok,), "i32"), _p(4, (mt_rt,), "i32"), _p(5, (mt_rt,), "i32"),
-                                               _p(6, (mt_rt,), "i32"), _p(7, (2,), "i32"), out_features=outf, in_features=inf,
-                                               ggml_type=qt, x_share=xs, bm=16)
+                                               _p(3, (tok,), "i32"), _p(4, (tok,), "i32"), _p(5, (mt_rt,), "i32"), _p(6, (mt_rt,), "i32"),
+                                               _p(7, (mt_rt,), "i32"), _p(8, (2,), "i32"), out_features=outf, in_features=inf,
+                                               ggml_type=qt, num_experts=ne_rt, ndev=nd, x_share=xs, bm=16)
   k_gfx900_m32 = _gguf._gfx900_moe_gemm_kernel(_p(0, (tok, outf), "f32"), _p(1, (rb,), "u8"), _p(2, (xrows, inf), "f32"),
-                                               _p(3, (tok,), "i32"), _p(4, (mt_rt,), "i32"), _p(5, (mt_rt,), "i32"),
-                                               _p(6, (mt_rt,), "i32"), _p(7, (2,), "i32"), out_features=outf, in_features=inf,
-                                               ggml_type=qt, x_share=xs, bm=32)
+                                               _p(3, (tok,), "i32"), _p(4, (tok,), "i32"), _p(5, (mt_rt,), "i32"), _p(6, (mt_rt,), "i32"),
+                                               _p(7, (mt_rt,), "i32"), _p(8, (2,), "i32"), out_features=outf, in_features=inf,
+                                               ggml_type=qt, num_experts=ne_rt, ndev=nd, x_share=xs, bm=32)
   k_moe_gfx900_pipe = UOp(Ops.WHERE, src=(use_g9_m32,
-    UOp.sink(k_gfx900_m32.call(p_out, p_raw, p_x, *_route_call(33))),
-    UOp.sink(k_gfx900_m16.call(p_out, p_raw, p_x, *_route_call(38)))))
+    UOp.sink(k_gfx900_m32.call(p_out, p_raw, p_x, p_sel, *_route_call(33))),
+    UOp.sink(k_gfx900_m16.call(p_out, p_raw, p_x, p_sel, *_route_call(38)))))
   k_gfx900_gemv = _gguf._gfx900_gemv_q6k_q8_kernel(
     p_out, p_raw, p_x, outf, inf, qt, gate=_gate, xtoken=lambda row: row // xs,
     row_mask=lambda row: is_moe.logical_not() | ((expert(row) >= 0) & (expert(row) < local_experts)))
