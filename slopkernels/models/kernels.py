@@ -1775,7 +1775,7 @@ def gfx900_gemm_dense(M_pad:int, N:int, K:int, w_dt:DType, x_dt:DType, out_dt:DT
     arg=_nat_ki(f"gfx900_gemm_dense_{w_dt.name}", (0,)))
 
 @functools.cache
-def gfx900_moe_route(tok:int, E:int, bm:int=32) -> tuple[UOp, int]:
+def gfx900_moe_route(tok:int, E:int, bm:int=32, *, ndev:int=1) -> tuple[UOp, int]:
   from slopkernels.src import amd_gguf as _gguf
   from slopkernels import _t
   mt = tok // bm + E
@@ -1783,7 +1783,7 @@ def gfx900_moe_route(tok:int, E:int, bm:int=32) -> tuple[UOp, int]:
   k_rt = _gguf._amd_moe_route_kernel(_p(0, (vt,), dtypes.int32), _p(1, (vm,), dtypes.int32), _p(2, (vm,), dtypes.int32),
                                      _p(3, (vm,), dtypes.int32), _p(4, (2,), dtypes.int32), _p(5, (vt,), dtypes.int32),
                                      num_experts=ve, ndev=vnd, bm=vbm, wave64=UOp.const(True, dtypes.bool))
-  return k_rt.specialize(t=tok, m=mt, e=E, nd=1, bm=bm), mt
+  return k_rt.specialize(t=tok, m=mt, e=E, nd=ndev, bm=bm), mt
 
 @functools.cache
 def gfx900_moe_q6_bn128(M_tok:int, topk:int, x_slots:int, E:int, N:int, K:int, rb:int, mt:int, *, x_dt:DType=dtypes.float32) -> UOp:
@@ -2130,7 +2130,7 @@ def gfx900_copy_chunk_back(rb_total:int, chunk_b:int) -> UOp:
 
 @functools.cache
 def gfx900_moe_q6_soa(M_tok:int, topk:int, x_slots:int, E:int, N:int, K:int, rb_0:int, rb_1:int, mt:int, *,
-                      bm:int=16, is_down:bool=False, x_dt:DType=dtypes.half, out_dt:DType=dtypes.half) -> UOp:
+                      bm:int=16, is_down:bool=False, x_dt:DType=dtypes.half, out_dt:DType=dtypes.half, ndev:int=1) -> UOp:
   # Vega 10 Prefill v5 4-Plane SoA Interleaved Dual-X Shared-Y Q6_K MoE Kernel:
   # - Unified for BOTH Fused Gate+Up+SwiGLU (is_down=False, BN=64, Dual-X={up,gate}) AND Down (is_down=True, BN=128, Dual-X={slab0,slab1})!
   # - SGPR 64-bit saddr global loads + pinned _tid prevent LLVM VGPR hoisting:
@@ -2155,6 +2155,7 @@ def gfx900_moe_q6_soa(M_tok:int, topk:int, x_slots:int, E:int, N:int, K:int, rb_
     x = _p(2, (x_rows, K), x_dt)
     tok_idx, tile_exp = _p(3, (tok_tot,), dtypes.int32), _p(4, (mt,), dtypes.int32)
     tile_off, tile_cnt, total_tiles = _p(5, (mt,), dtypes.int32), _p(6, (mt,), dtypes.int32), _p(7, (2,), dtypes.int32)
+    sel_ep = _p(8, (tok_tot,), dtypes.int32) if ndev > 1 else None
     p_off = 0
   else:
     raw0, raw1 = _p(1, (rb_0,), dtypes.uint8), _p(2, (rb_1,), dtypes.uint8)
@@ -2370,6 +2371,19 @@ def gfx900_moe_q6_soa(M_tok:int, topk:int, x_slots:int, E:int, N:int, K:int, rb_
             float _rv = _gv / (1.0f + __builtin_amdgcn_exp2f(-_gv * 1.4426950408889634f)) * _s0[_c];
             {store_val} }} }} }}"""
 
+  if is_down and ndev > 1:
+    zero_ep = f"""if (__builtin_amdgcn_readfirstlane(_ttot[1]) < {tok_tot}) {{
+      const int* __restrict__ _sel = (const int*)(@10@);
+      int _do = (int)(@11@);
+      _f4* __restrict__ _of4 = (_f4*)_out;
+      for (int _r = _bid; _r < {tok_tot}; _r += {n_wg}) {{
+        int _e = __builtin_amdgcn_readfirstlane(_sel[_r]) - _do;
+        if (_e < 0 || _e >= {E}) {{
+          _f4* _or = _of4 + (long long)_r * {N // 4};
+          for (int _c = _tid; _c < {N // 4}; _c += 256) _or[_c] = (_f4){{0.0f, 0.0f, 0.0f, 0.0f}}; }} }} }}"""
+  else:
+    zero_ep = ""
+
   c_src = f"""({{ typedef decltype(__builtin_amdgcn_cvt_pkrtz(0.0f, 0.0f)) _h2;
     typedef unsigned int _u4 __attribute__((ext_vector_type(4)));
     typedef unsigned int _u2 __attribute__((ext_vector_type(2)));
@@ -2381,6 +2395,7 @@ def gfx900_moe_q6_soa(M_tok:int, topk:int, x_slots:int, E:int, N:int, K:int, rb_
     const int* __restrict__ _ttot = (const int*)(@{6 + p_off}@); {out_decl}
     int _bid = (int)(@{8 + p_off}@), _tid = (int)(@{9 + p_off}@);
     int _dyn_work = __builtin_amdgcn_readfirstlane(_ttot[0]) * {n_nt};
+    {zero_ep}
     __attribute__((shared)) _u4 _tx[16 * 65];
     __attribute__((shared)) union {{ _u2 h2[{bm * 16}]; _u4 v4[{bm * 8}]; }} _ty;
     __attribute__((shared)) int _il[{bm}];
@@ -2469,9 +2484,14 @@ def gfx900_moe_q6_soa(M_tok:int, topk:int, x_slots:int, E:int, N:int, K:int, rb_
     0; }})"""
   tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
   dt_tags = (UOp.const(0.0, dtypes.half),) if (x_dt == dtypes.half or out_dt == dtypes.half) else ()
-  kname = f"gfx900_moe_q6_soa_{'down' if is_down else 'gu'}_bm{bm}"
+  kname = f"gfx900_moe_q6_soa_{'down' if is_down else 'gu'}_bm{bm}" + ("_ep" if (is_down and ndev > 1) else "")
   if is_down:
-    args = (raw0[0], x[0, 0], tok_idx[0], tile_exp[0], tile_off[0], tile_cnt[0], total_tiles[0], out[0, 0, 0, 0], bid, tid, *dt_tags)
+    if ndev > 1:
+      assert sel_ep is not None
+      dev_off = (UOp.range(ndev, 10, AxisType.DEVICE) * E).cast(dtypes.int32)
+      args = (raw0[0], x[0, 0], tok_idx[0], tile_exp[0], tile_off[0], tile_cnt[0], total_tiles[0], out[0, 0, 0, 0], bid, tid, sel_ep[0], dev_off, *dt_tags)
+    else:
+      args = (raw0[0], x[0, 0], tok_idx[0], tile_exp[0], tile_off[0], tile_cnt[0], total_tiles[0], out[0, 0, 0, 0], bid, tid, *dt_tags)
   else:
     args = (raw0[0], raw1[0], x[0, 0], tok_idx[0], tile_exp[0], tile_off[0], tile_cnt[0], total_tiles[0], out[0, 0, 0, 0], bid, tid, *dt_tags)
   return tok_r[0].store(_g9_nat(c_src, *args)).end(tid, bid).sink(arg=_nat_ki(kname, (0,)))

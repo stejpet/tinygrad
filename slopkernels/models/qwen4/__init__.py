@@ -46,12 +46,12 @@ def prepare_weights(weights:dict[str, Tensor], *, all_blks:list[int]|None=None) 
   packed = packed_weights(weights)
   moe_packed = {k: fp for k, w in weights.items() if w.ndim == 3 and (fp := find_packed(w, int(w.shape[-1]))) is not None}
   # Load-time on-GPU 4-plane SoA repack for gfx900 Q6_K MoE weights (0 B permanent VRAM via bounded reusable scratch).
-  want_q6k_soa = (tgt == (9, 0, 0) and not sharded and bool(getenv("GFX900_Q6K_SOA", 1))
+  want_q6k_soa = (tgt == (9, 0, 0) and bool(getenv("GFX900_Q6K_SOA", 1))
                   and bool(getenv("GFX900_MOE_SWIGLU", 1)) and bool(getenv("GFX900_FAST_DEC", 1))
                   and bool(getenv("GFX900_FAST_PREFILL", 1)) and bool(getenv("GFX900_MOE_GU_FUSE", 1))
                   and not bool(getenv("GFX900_MOE_V3", 0)) and not bool(getenv("GFX900_MOE_DUAL_PREFILL", 0)))
   soa_prefixes: set[str] = set()
-  if tgt == (9, 0, 0) and not sharded:
+  if tgt == (9, 0, 0):
     repack_jobs: dict[str, list[tuple[Tensor, int, int, int, bool]]] = {}
     if all_blks is None:
       all_blks = sorted({int(k.split(".")[1]) for k in weights if k.startswith("blk.") and k.split(".")[1].isdigit()})
@@ -61,7 +61,7 @@ def prepare_weights(weights:dict[str, Tensor], *, all_blks:list[int]|None=None) 
       if not all(k in moe_packed and k in weights for k in ks_i): continue
       mps_i = [moe_packed[k] for k in ks_i]
       ws_i = [weights[k] for k in ks_i]
-      if not (all(mp[0] == 14 for mp in mps_i) and all(w.uop.axis is None for w in ws_i)): continue
+      if not (all(mp[0] == 14 for mp in mps_i) and ws_i[0].uop.axis in (None, 0) and all(w.uop.axis == ws_i[0].uop.axis for w in ws_i)): continue
       wg_i, wu_i, wd_i = ws_i
       if not (int(wg_i.shape[2]) == 2048 and int(wg_i.shape[1]) == 512 and int(wu_i.shape[2]) == 2048 and int(wu_i.shape[1]) == 512
               and int(wd_i.shape[1]) == 2048 and int(wd_i.shape[2]) == 512): continue
@@ -71,16 +71,23 @@ def prepare_weights(weights:dict[str, Tensor], *, all_blks:list[int]|None=None) 
         raw_x = mp_x[1]
         off_x = raw_x.uop.contiguous_view_offset()
         base_u = raw_x.uop.storage_base
-        if off_x is None or base_u.op is not Ops.BUFFER or off_x % 2 != 0:
+        is_multi = isinstance(base_u.device, tuple)
+        if off_x is None or base_u.op is not Ops.BUFFER or off_x % 2 != 0 or (is_multi and off_x != 0):
           all_ok = False; break
-        buf_x = base_u.buffer
-        soa_offs: set[int] = getattr(buf_x, "_q6k_soa_offs", set())
-        is_repacked = off_x in soa_offs
-        n_be = int(w_x.shape[1]) * (int(w_x.shape[2]) // 256)
-        if want_q6k_soa and not is_repacked:
-          layer_jobs.append((Tensor(base_u), off_x, n_be, int(w_x.shape[0]), False))
-        elif (not want_q6k_soa) and is_repacked:
-          layer_jobs.append((Tensor(base_u), off_x, n_be, int(w_x.shape[0]), True))
+        bufs_x = base_u.buffer.bufs if is_multi else (base_u.buffer,)
+        n_exp_loc = int(w_x.uop.shard_shape[0])
+        n_be = int(w_x.uop.shard_shape[1]) * (int(w_x.uop.shard_shape[2]) // 256)
+        ce_chk = next((x for x in range(min(n_exp_loc, 64), 0, -1) if n_exp_loc % x == 0 and (x * n_be * 210) % 16 == 0), None)
+        if ce_chk is None or any(off_x + n_exp_loc * n_be * 210 > b.nbytes for b in bufs_x):
+          all_ok = False; break
+        for b in bufs_x:
+          soa_offs: set[int] = getattr(b, "_q6k_soa_offs", set())
+          is_repacked = off_x in soa_offs
+          base_t = Tensor(UOp.from_buffer(b, dtypes.uint8)) if is_multi else Tensor(base_u)
+          if want_q6k_soa and not is_repacked:
+            layer_jobs.append((base_t, off_x, n_be, n_exp_loc, False))
+          elif (not want_q6k_soa) and is_repacked:
+            layer_jobs.append((base_t, off_x, n_be, n_exp_loc, True))
       if all_ok:
         if want_q6k_soa: soa_prefixes.add(p_i)
         for job in layer_jobs:
@@ -89,7 +96,7 @@ def prepare_weights(weights:dict[str, Tensor], *, all_blks:list[int]|None=None) 
       max_ce_b = 0
       job_meta = []
       for base_t, off_b, n_be, n_exp, rev in jobs:
-        ce = next(x for x in (64, 32, 16, 8, 4, 2, 1) if n_exp % x == 0 and (x * n_be * 210) % 16 == 0)
+        ce = next(x for x in range(min(n_exp, 64), 0, -1) if n_exp % x == 0 and (x * n_be * 210) % 16 == 0)
         cb = ce * n_be * 210
         max_ce_b = max(max_ce_b, cb)
         job_meta.append((base_t, off_b, n_be, n_exp, rev, ce, cb))
@@ -575,15 +582,18 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       (x_mid,) = ops.run_uop(k_md, (_alloc((1, T_pad, c.num_experts_per_tok, h_exp_loc), ax=0 if ep_mo else None, d=d_i),),
                              mp_g[1], mp_u[1], sel, h)
       if ep_mo: x_mid = x_mid.reshape(ndev, 1, T_pad, c.num_experts_per_tok, h_exp_loc)
-    elif ((use_soa or T_pad >= 512) and T_pad >= 4 and tgt == (9, 0, 0) and getenv("GFX900_FAST_PREFILL", 1)
+    elif ((use_soa or (T_pad >= 512 and not ep_mo)) and T_pad >= 4 and tgt == (9, 0, 0) and getenv("GFX900_FAST_PREFILL", 1)
           and mp_g is not None and mp_u is not None and mp_g[0] == 14 and mp_u[0] == 14
-          and wg_t.uop.axis is None and wu_t.uop.axis is None
+          and (wg_t.uop.axis in (None, 0) if use_soa else wg_t.uop.axis is None) and wu_t.uop.axis == wg_t.uop.axis
           and int(wg_t.shape[2]) % 256 == 0 and int(wg_t.shape[1]) % (32 if moe_dual_pf else 128) == 0):
+      ne_loc_rt = int(wg_t.uop.shard_shape[0])
+      nd_ep = ndev if ep_mo else 1
+      ax_ep = 0 if ep_mo else None
       bm_rt = (16 if T_pad <= 512 else 32) if use_soa else 32
-      k_rt, mt_rt = K.gfx900_moe_route(T_pad * c.num_experts_per_tok, num_experts, bm_rt)
-      rt_outs = ops.run_uop(k_rt, (_alloc((T_pad * c.num_experts_per_tok,), dtypes.int32, d=d_i),
-                                   _alloc((mt_rt,), dtypes.int32, d=d_i), _alloc((mt_rt,), dtypes.int32, d=d_i),
-                                   _alloc((mt_rt,), dtypes.int32, d=d_i), _alloc((2,), dtypes.int32, d=d_i)), sel.flatten())
+      k_rt, mt_rt = K.gfx900_moe_route(T_pad * c.num_experts_per_tok, ne_loc_rt, bm_rt, ndev=nd_ep)
+      rt_outs = ops.run_uop(k_rt, (_alloc((T_pad * c.num_experts_per_tok,), dtypes.int32, ax=ax_ep, d=d_i),
+                                   _alloc((mt_rt,), dtypes.int32, ax=ax_ep, d=d_i), _alloc((mt_rt,), dtypes.int32, ax=ax_ep, d=d_i),
+                                   _alloc((mt_rt,), dtypes.int32, ax=ax_ep, d=d_i), _alloc((2,), dtypes.int32, ax=ax_ep, d=d_i)), sel.flatten())
       rb_g = int(prod(int(d0) for d0 in mp_g[1].uop.max_shard_shape))
       rb_u = int(prod(int(d0) for d0 in mp_u[1].uop.max_shard_shape))
       moe_v3 = bool(getenv("GFX900_MOE_V3", 0))
@@ -601,9 +611,9 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         h_in_dt = dtypes.half if h.dtype == dtypes.half else dtypes.float32
         h_m = _moe_x_in(h, T_pad, D, h_in_dt)
         x_mid_dt = dtypes.half
-        k_mgu = K.gfx900_moe_q6_soa(T_pad, c.num_experts_per_tok, 1, num_experts, int(wg_t.shape[1]), int(wg_t.shape[2]),
+        k_mgu = K.gfx900_moe_q6_soa(T_pad, c.num_experts_per_tok, 1, ne_loc_rt, int(wg_t.shape[1]), int(wg_t.shape[2]),
                                     rb_g, rb_u, mt_rt, bm=bm_rt, is_down=False, x_dt=h_in_dt, out_dt=x_mid_dt)
-        (x_mid,) = ops.run_uop(k_mgu, (_alloc((1, T_pad, c.num_experts_per_tok, int(wg_t.shape[1])), x_mid_dt, d=d_i),),
+        (x_mid,) = ops.run_uop(k_mgu, (_alloc((1, T_pad, c.num_experts_per_tok, int(wg_t.shape[1])), x_mid_dt, ax=ax_ep, d=d_i),),
                                mp_g[1], mp_u[1], h_m, *rt_outs)
       elif moe_dual_pf:
         hf_m = _moe_x_in(h, T_pad, D, dtypes.float32)
@@ -661,17 +671,23 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       (x_down,) = ops.run_uop(k_mdf, (_alloc((1, T_pad, 1, int(wd_t.shape[1])), ax=0 if ep_dn else None, d=d_i),),
                               mp_d[1], sel, probs, x_mid)
       ep_red = True
-    elif ((use_soa or T_pad >= 512) and T_pad >= 4 and tgt == (9, 0, 0) and getenv("GFX900_FAST_PREFILL", 1) and mp_d is not None and mp_d[0] == 14
-          and wd_t.uop.axis is None and int(wd_t.shape[1]) % 128 == 0 and int(wd_t.shape[2]) % 256 == 0 and rt_outs is not None):
+    elif ((use_soa or (T_pad >= 512 and not ep_dn)) and T_pad >= 4 and tgt == (9, 0, 0) and getenv("GFX900_FAST_PREFILL", 1) and mp_d is not None and mp_d[0] == 14
+          and (wd_t.uop.axis in (None, 0) if use_soa else wd_t.uop.axis is None) and wd_t.uop.axis == wg_t.uop.axis
+          and int(wd_t.shape[1]) % 128 == 0 and int(wd_t.shape[2]) % 256 == 0 and rt_outs is not None):
+      ne_loc_d = int(wd_t.uop.shard_shape[0])
+      nd_ep_d = ndev if ep_dn else 1
+      ax_ep_d = 0 if ep_dn else None
       rb_d = int(prod(int(d0) for d0 in mp_d[1].uop.max_shard_shape))
       if use_soa:
         xm_dt = dtypes.half if x_mid.dtype == dtypes.half else dtypes.float32
-        k_md = K.gfx900_moe_q6_soa(T_pad, c.num_experts_per_tok, c.num_experts_per_tok, num_experts,
-                                   int(wd_t.shape[1]), int(wd_t.shape[2]), rb_d, rb_d, mt_rt, bm=bm_rt, is_down=True, x_dt=xm_dt, out_dt=dtypes.float32)
+        k_md = K.gfx900_moe_q6_soa(T_pad, c.num_experts_per_tok, c.num_experts_per_tok, ne_loc_d,
+                                   int(wd_t.shape[1]), int(wd_t.shape[2]), rb_d, rb_d, mt_rt, bm=bm_rt,
+                                   is_down=True, x_dt=xm_dt, out_dt=dtypes.float32, ndev=nd_ep_d)
+        xm_rows = nd_ep_d * T_pad * c.num_experts_per_tok
         if x_mid.dtype == xm_dt and x_mid.uop.has_buffer_identity(after_ok=True):
-          xm_in = x_mid.reshape(T_pad * c.num_experts_per_tok, int(wd_t.shape[2]))
+          xm_in = x_mid.reshape(xm_rows, int(wd_t.shape[2]))
         else:
-          xm_in = (x_mid.half() if xm_dt == dtypes.half else x_mid.float()).reshape(T_pad * c.num_experts_per_tok, int(wd_t.shape[2])).contiguous()
+          xm_in = (x_mid.half() if xm_dt == dtypes.half else x_mid.float()).reshape(xm_rows, int(wd_t.shape[2])).contiguous()
       elif getenv("GFX900_MOE_V3", 0):
         k_md = K.gfx900_moe_q6_bn128_v3(T_pad, c.num_experts_per_tok, c.num_experts_per_tok, num_experts,
                                         int(wd_t.shape[1]), int(wd_t.shape[2]), rb_d, mt_rt)
@@ -689,9 +705,13 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
           xm_in = x_mid.reshape(T_pad * c.num_experts_per_tok, int(wd_t.shape[2]))
         else:
           xm_in = (x_mid.half() if xm_dt == dtypes.half else x_mid.float()).reshape(T_pad * c.num_experts_per_tok, int(wd_t.shape[2])).contiguous()
-      (x_down,) = ops.run_uop(k_md, (_alloc((1, T_pad, c.num_experts_per_tok, int(wd_t.shape[1])), d=d_i),),
-                              mp_d[1], xm_in, *rt_outs)
-      ep_red = False
+      md_args = (mp_d[1], xm_in, *rt_outs, *((sel.flatten(),) if (use_soa and ep_dn) else ()))
+      (x_down,) = ops.run_uop(k_md, (_alloc((1, T_pad, c.num_experts_per_tok, int(wd_t.shape[1])), ax=ax_ep_d, d=d_i),), *md_args)
+      if ep_dn:
+        x_down = (x_down.reshape(ndev, 1, T_pad, c.num_experts_per_tok, int(wd_t.shape[1])) * probs.unsqueeze(-1)).sum(-2, keepdim=True)
+        ep_red = True
+      else:
+        ep_red = False
     else:
       x_down = _moe(p+"ffn_down_exps.weight", sel, x_mid)
       ep_red = x_down.ndim == 5

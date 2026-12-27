@@ -406,5 +406,200 @@ class TestQwen4TrackA(unittest.TestCase):
         lds_bytes = int(m.group(1)) * 4
         self.assertLessEqual(lds_bytes, 16384, f"LDS > 16 KiB for ({out_f}, {in_f}, T={T}): {lds_bytes}")
 
+  def test_qwen4_ep3_soa_roundtrip_and_numpy_parity(self):
+    from tinygrad.llm.gguf import ggml_data_to_tensor
+    rng = np.random.default_rng(2026)
+    E_real, ndev, N_gu, D = 256, 3, 256, 512
+    E_pad = ((E_real + ndev - 1) // ndev) * ndev
+    E_loc = E_pad // ndev
+    def _mk_q6(E:int, N:int, K:int) -> np.ndarray:
+      n_blks = E * N * (K // 256)
+      raw = np.zeros((n_blks, 210), dtype=np.uint8)
+      raw[:, 0:128] = rng.integers(0, 256, size=(n_blks, 128), dtype=np.uint8)
+      raw[:, 128:192] = rng.integers(0, 256, size=(n_blks, 64), dtype=np.uint8)
+      raw[:, 192:208] = rng.integers(-16, 16, size=(n_blks, 16), dtype=np.int8).view(np.uint8)
+      raw[:, 208:210] = rng.uniform(0.0002, 0.0006, size=(n_blks, 1)).astype(np.float16).view(np.uint8)
+      return raw.reshape(E, N * (K // 256) * 210)
+    def _pad_e(arr:np.ndarray) -> np.ndarray:
+      out = np.zeros((E_pad, arr.shape[1]), dtype=np.uint8); out[:E_real] = arr; return out
+    def _repack(src:np.ndarray, n_be:int, n_exp:int, reverse:bool=False) -> np.ndarray:
+      u16 = np.frombuffer(src.tobytes(), dtype=np.uint16).reshape(n_exp, n_be * 105)
+      if not reverse:
+        b = u16.reshape(n_exp, n_be, 105)
+        dst = np.concatenate([b[:, :, 0:64].reshape(n_exp, -1), b[:, :, 64:96].reshape(n_exp, -1),
+                              b[:, :, 96:104].reshape(n_exp, -1), b[:, :, 104:105].reshape(n_exp, -1)], axis=1)
+      else:
+        b = np.empty((n_exp, n_be, 105), dtype=np.uint16)
+        b[:, :, 0:64] = u16[:, :n_be * 64].reshape(n_exp, n_be, 64)
+        b[:, :, 64:96] = u16[:, n_be * 64:n_be * 96].reshape(n_exp, n_be, 32)
+        b[:, :, 96:104] = u16[:, n_be * 96:n_be * 104].reshape(n_exp, n_be, 8)
+        b[:, :, 104:105] = u16[:, n_be * 104:n_be * 105].reshape(n_exp, n_be, 1)
+        dst = b.reshape(n_exp, n_be * 105)
+      return dst.view(np.uint8).reshape(n_exp, n_be * 210)
+    def _dequant_soa_f16(exp_b:np.ndarray, N:int, K:int) -> np.ndarray:
+      n_sb, n_blks = K // 256, N * (K // 256)
+      u8 = exp_b.reshape(-1)
+      ql = u8[0:n_blks * 128].reshape(N, n_sb, 2, 64)
+      qh = u8[n_blks * 128:n_blks * 192].reshape(N, n_sb, 2, 32)
+      sc = u8[n_blks * 192:n_blks * 208].view(np.int8).reshape(N, n_sb, 2, 8)
+      d = u8[n_blks * 208:n_blks * 210].view(np.float16).reshape(N, n_sb, 1, 1)
+      ql0, ql1 = ql[..., :32], ql[..., 32:]
+      qs = np.stack([((ql0 & 0xF) | ((qh & 3) << 4)).astype(np.int16) - 32,
+                     ((ql1 & 0xF) | (((qh >> 2) & 3) << 4)).astype(np.int16) - 32,
+                     (((ql0 >> 4) & 0xF) | (((qh >> 4) & 3) << 4)).astype(np.int16) - 32,
+                     (((ql1 >> 4) & 0xF) | (((qh >> 6) & 3) << 4)).astype(np.int16) - 32], axis=3).reshape(N, n_sb, 2, 8, 16)
+      return (qs.astype(np.float16) * (d.astype(np.float16) * sc.astype(np.float16))[..., None]).reshape(N, K)
+
+    raw_gp, raw_up, raw_dp = _pad_e(_mk_q6(E_real, N_gu, D)), _pad_e(_mk_q6(E_real, N_gu, D)), _pad_e(_mk_q6(E_real, D, N_gu))
+    # 1) Sharded 3-device repack round-trip bit-equality in chunks of ce=43
+    soa_shards: dict[str, list[np.ndarray]] = {"g": [], "u": [], "d": []}
+    for key, arr, n_be in (("g", raw_gp, N_gu * (D // 256)), ("u", raw_up, N_gu * (D // 256)), ("d", raw_dp, D * (N_gu // 256))):
+      for r in range(ndev):
+        sh = arr[r * E_loc:(r + 1) * E_loc]
+        soa = np.concatenate([_repack(sh[e0:e0 + 43], n_be, 43, False) for e0 in range(0, E_loc, 43)], axis=0)
+        rev = np.concatenate([_repack(soa[e0:e0 + 43], n_be, 43, True) for e0 in range(0, E_loc, 43)], axis=0)
+        np.testing.assert_array_equal(sh, rev)
+        soa_shards[key].append(soa)
+
+    # 2) EP=3 3-rank summed prefill SoA (GU+SwiGLU + Down + non-local zeroing + probs) vs 1-GPU SoA & AoS dense ref
+    wg_ref = ggml_data_to_tensor(Tensor(raw_gp[:E_real].reshape(-1), device="CPU"), E_real * N_gu * D, 14).reshape(E_real, N_gu, D).numpy()
+    wu_ref = ggml_data_to_tensor(Tensor(raw_up[:E_real].reshape(-1), device="CPU"), E_real * N_gu * D, 14).reshape(E_real, N_gu, D).numpy()
+    wd_ref = ggml_data_to_tensor(Tensor(raw_dp[:E_real].reshape(-1), device="CPU"), E_real * D * N_gu, 14).reshape(E_real, D, N_gu).numpy()
+    T_pad, topk = 32, 8
+    h = rng.normal(0.0, 0.5, size=(T_pad, D)).astype(np.float32)
+    h_f16 = h.astype(np.float16)
+    probs = rng.uniform(0.05, 0.25, size=(T_pad, topk)).astype(np.float32)
+    probs /= probs.sum(axis=-1, keepdims=True)
+    sel_cases = [
+      rng.integers(0, E_real, size=(T_pad, topk), dtype=np.int32),
+      np.where(rng.random((T_pad, topk)) < 0.5, rng.integers(0, 86, (T_pad, topk)), rng.integers(172, 256, (T_pad, topk))).astype(np.int32),
+    ]
+    sel_cases[0][0] = [0, 1, 85, 86, 171, 172, 254, 255]
+    sel_cases[0][:24, 0] = 86  # multi-tile expert on rank 1
+
+    def _run_rank(sg, su, sd, sel, e_loc, bm, rank, nd):
+      sel_f = sel.reshape(-1)
+      loc_e = sel_f - rank * e_loc
+      mask = (loc_e >= 0) & (loc_e < e_loc)
+      tok_idx, t_exp, t_off, t_cnt = [], [], [], []
+      for e in range(e_loc):
+        idxs = np.where(mask & (loc_e == e))[0]
+        if len(idxs) == 0: continue
+        off = len(tok_idx); tok_idx.extend(idxs.tolist())
+        for j in range(0, len(idxs), bm):
+          t_exp.append(e); t_off.append(off + j); t_cnt.append(min(bm, len(idxs) - j))
+      x_mid = np.full((T_pad * topk, N_gu), np.nan, dtype=np.float16)
+      x_dn = np.full((T_pad * topk, D), 12345.0, dtype=np.float32)
+      for tl in range(len(t_exp)):
+        wg_e, wu_e = _dequant_soa_f16(sg[t_exp[tl]], N_gu, D), _dequant_soa_f16(su[t_exp[tl]], N_gu, D)
+        for c in range(t_cnt[tl]):
+          ti = tok_idx[t_off[tl] + c]; xr = ti // topk
+          gv, uv = wg_e.astype(np.float32) @ h_f16[xr].astype(np.float32), wu_e.astype(np.float32) @ h_f16[xr].astype(np.float32)
+          x_mid[ti] = ((gv / (1.0 + np.exp(-gv))) * uv).astype(np.float16)
+      if nd > 1 and len(tok_idx) < T_pad * topk:
+        for r in range(T_pad * topk):
+          e = int(sel_f[r]) - rank * e_loc
+          if e < 0 or e >= e_loc: x_dn[r] = 0.0
+      for tl in range(len(t_exp)):
+        wd_e = _dequant_soa_f16(sd[t_exp[tl]], D, N_gu)
+        for c in range(t_cnt[tl]):
+          ti = tok_idx[t_off[tl] + c]
+          x_dn[ti] = wd_e.astype(np.float32) @ x_mid[ti].astype(np.float32)
+      return x_dn.reshape(T_pad, topk, D)
+
+    soa_g_all, soa_u_all, soa_d_all = (np.concatenate(soa_shards[k], axis=0)[:E_real] for k in ("g", "u", "d"))
+    for sel in sel_cases:
+      ref_out = np.zeros((T_pad, D), dtype=np.float32)
+      for t in range(T_pad):
+        for k in range(topk):
+          e = int(sel[t, k]); g, u = wg_ref[e] @ h[t], wu_ref[e] @ h[t]
+          ref_out[t] += probs[t, k] * (wd_ref[e] @ ((g / (1.0 + np.exp(-g))) * u))
+      for bm in (16, 32):
+        dn_1 = _run_rank(soa_g_all, soa_u_all, soa_d_all, sel, E_real, bm, 0, 1)
+        dn_ep = [_run_rank(soa_shards["g"][r], soa_shards["u"][r], soa_shards["d"][r], sel, E_loc, bm, r, ndev) for r in range(ndev)]
+        np.testing.assert_array_equal(sum(dn_ep), dn_1)
+        ep3_out = sum((dn_r * probs[..., None]).sum(axis=1) for dn_r in dn_ep)
+        self.assertLessEqual(float(np.max(np.abs(ep3_out - ref_out))), 1.5e-3)
+
+  def test_qwen4_ep3_soa_prepare_weights_and_elf_audit(self):
+    if Device.DEFAULT != "NULL" or Device["NULL"].renderer.__class__.__name__ != "HIPRenderer":
+      self.skipTest("requires DEV=NULL:HIP:gfx900")
+    import os, re, subprocess
+    from tinygrad.codegen import compile as tcompile
+    from tinygrad.helpers import getenv, round_up
+    from tinygrad.llm.gguf import gguf_pad_entry, gguf_shard
+    from tinygrad.uop.ops import Ops
+
+    E, H_e, D = 256, 512, 2048
+    def _q6(shape): return (Tensor.empty((int(np.prod(shape)) // 256) * 210, dtype=dtypes.uint8, device="CPU").realize(), shape, 14)
+    entries = {
+      "token_embd.weight": (Tensor.empty(64 * D * 4, dtype=dtypes.uint8, device="CPU").realize(), (64, D), 0),
+      "blk.0.ffn_gate_exps.weight": _q6((E, H_e, D)),
+      "blk.0.ffn_up_exps.weight": _q6((E, H_e, D)),
+      "blk.0.ffn_down_exps.weight": _q6((E, D, H_e)),
+    }
+    devs = ("NULL", "NULL:1", "NULL:2")
+    weights = gguf_shard(entries, devs, transform=lambda n, e: (gguf_pad_entry(e, 0, round_up(e[1][0], 3)), 0) if "_exps." in n else (e, None))
+    captured: list[str] = []
+    orig_lower = tcompile.lower_and_compile
+    def spy_lower(lin, verbose=True):
+      res = orig_lower(lin, verbose=verbose)
+      for u in res.toposort(enter_calls=True):
+        if u.op is Ops.PROGRAM: captured.append(getattr(u.src[0].arg, "name", ""))
+      return res
+    with patch("tinygrad.llm.ops.amd_target", return_value=(9, 0, 0)),          patch.object(tcompile, "lower_and_compile", side_effect=spy_lower),          Context(SLOP=2, SCACHE=0):
+      _, moe_packed, soa_prefixes = qwen4_mod.prepare_weights(weights)
+      self.assertIn("blk.0.", soa_prefixes)
+      self.assertIn("gfx900_q6k_repack_soa", captured)
+      self.assertIn("gfx900_copy_chunk_back", captured)
+      for k in ("blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight", "blk.0.ffn_down_exps.weight"):
+        for b in moe_packed[k][1].uop.storage_base.buffer.bufs:
+          self.assertIn(0, getattr(b, "_q6k_soa_offs", set()))
+      # Repeat call must NOT double-repack
+      captured.clear()
+      _, _, soa_prefixes2 = qwen4_mod.prepare_weights(weights)
+      self.assertEqual(soa_prefixes2, soa_prefixes)
+      self.assertEqual(captured, [])
+      # Reverse repack clears per-shard _q6k_soa_offs
+      old_env = os.environ.get("GFX900_Q6K_SOA")
+      try:
+        os.environ["GFX900_Q6K_SOA"] = "0"; getenv.cache_clear()
+        _, _, soa_prefixes3 = qwen4_mod.prepare_weights(weights)
+        self.assertEqual(soa_prefixes3, set())
+        self.assertIn("gfx900_q6k_repack_soa_rev", captured)
+        for k in ("blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight", "blk.0.ffn_down_exps.weight"):
+          for b in moe_packed[k][1].uop.storage_base.buffer.bufs:
+            self.assertNotIn(0, getattr(b, "_q6k_soa_offs", set()))
+      finally:
+        if old_env is None: os.environ.pop("GFX900_Q6K_SOA", None)
+        else: os.environ["GFX900_Q6K_SOA"] = old_env
+        getenv.cache_clear()
+
+    # ELF audit: 0 B scratch spills, 0 flat ops for EP=3 SoA prefill (bm=16, 32) & decode (T=1, 2, 3)
+    from slopkernels.models import kernels as K
+    from tinygrad.codegen import to_program
+    from tinygrad.uop.ops import AxisType, UOp
+    ren = Device["NULL"].renderer
+    rb_ep = 86 * 4096 * 210
+    def _audit(sink):
+      subs = {u: UOp.const(1, u.dtype) for u in sink.toposort() if u.op is Ops.RANGE and u.arg[0] is AxisType.DEVICE}
+      prg = to_program(sink.substitute(subs) if subs else sink, ren)
+      lib = prg.src[-1].arg
+      with tempfile.NamedTemporaryFile(suffix=".elf") as f:
+        f.write(lib); f.flush()
+        out = subprocess.check_output(["/opt/rocm/llvm/bin/llvm-objdump", "-d", "--disassemble-zeroes", f.name], text=True, stderr=subprocess.DEVNULL)
+        notes = subprocess.check_output(["/opt/rocm/llvm/bin/llvm-readelf", "--notes", f.name], text=True, stderr=subprocess.DEVNULL)
+      self.assertEqual(re.findall(r"\bflat_(?:load|store|atomic)\w*", out), [])
+      m = re.search(r"\.private_segment_fixed_size:\s*(\d+)", notes)
+      self.assertIsNotNone(m); self.assertEqual(int(m.group(1)), 0)
+    for cs, bm in ((64, 16), (256, 16), (512, 16), (1024, 32)):
+      k_rt, mt = K.gfx900_moe_route(cs * 8, 86, bm, ndev=3)
+      _audit(k_rt)
+      _audit(K.gfx900_moe_q6_soa(cs, 8, 1, 86, 512, 2048, rb_ep, rb_ep, mt, bm=bm, is_down=False, x_dt=dtypes.half, out_dt=dtypes.half))
+      _audit(K.gfx900_moe_q6_soa(cs, 8, 8, 86, 2048, 512, rb_ep, rb_ep, mt, bm=bm, is_down=True, x_dt=dtypes.half, out_dt=dtypes.float32, ndev=3))
+    for T in (1, 2, 3):
+      _audit(K.gfx900_moe_dual_swiglu(86, 8, 512, 2048, 14, rb_ep, T, ndev=3, soa=True))
+      _audit(K.gfx900_moe_down_fused(86, 8, 2048, 512, rb_ep, 14, T, ndev=3, soa=True))
+
 if __name__ == "__main__":
   unittest.main()
