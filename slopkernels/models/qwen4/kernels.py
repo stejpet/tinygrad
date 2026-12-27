@@ -504,18 +504,40 @@ def _qsa_slot(sel_pools:UOp, tok:UOp, j_cur:UOp, n_tot:UOp, n_comp:UOp, sp_cap:i
 
 @functools.cache
 def qsa_q_norm_k_store(H_i:int, D_i:int, rope_dim:int, T_pad:int, N_kg:int, F_len:int, *, eps:float,
-                       iq_dt:DType, ik_dt:DType, wq_dt:DType) -> UOp:
+                       iq_dt:DType, ik_dt:DType, wq_dt:DType,
+                       paged:bool=False, batched:bool=False, max_pages:int=4096) -> UOp:
   assert D_i % 64 == 0 and rope_dim % 2 == 0, "qsa_q_norm_k_store requires D_i%64==0, rope_dim%2==0"
+  assert (not batched) or paged, "qsa_q_norm_k_store batched mode requires paged=True"
   iq_out, cache_kg = _p(0, (1, T_pad, H_i, D_i), dtypes.half), _p(1, (1, N_kg, D_i), dtypes.half)
   iq_in, ik_in = _p(2, (1, T_pad, H_i * D_i), iq_dt), _p(3, (1, T_pad, D_i), ik_dt)
   w_q, freqs = _p(4, (D_i,), wq_dt), _p(5, (F_len, max(rope_dim, 2)), dtypes.float32)
-  sp, vtok, pairs = _unbind(_v(6, "start_pos")), _vtok(T_pad, 7), D_i // 64
+  pairs = D_i // 64
   tok, hi = UOp.range(T_pad, 0, AxisType.GLOBAL), UOp.range(H_i + 1, 1, AxisType.GLOBAL)
   lane = UOp.range(WARP_SIZE, -1, AxisType.WARP)
-  is_v, is_q, h_q, z0 = tok < vtok, hi < H_i, hi.minimum(H_i - 1), UOp.const(0.0, dtypes.float32)
-  pos_raw = sp + tok
+  is_q, h_q, z0 = hi < H_i, hi.minimum(H_i - 1), UOp.const(0.0, dtypes.float32)
+  if batched:
+    positions = _p(6, (T_pad,), dtypes.int32)
+    block_tables = _p(7, (T_pad, max_pages), dtypes.int32)
+    pos_raw = positions[tok].load().cast(dtypes.weakint)
+    is_v = pos_raw >= 0
+  else:
+    sp, vtok = _unbind(_v(6, "start_pos")), _vtok(T_pad, 7)
+    block_tables = _p(8, (1, max_pages), dtypes.int32) if paged else None
+    pos_raw = sp + tok
+    is_v = tok < vtok
   pos = pos_raw.maximum(0)
-  f_row, kg_slot = pos.minimum(F_len - 1), pos.minimum(N_kg - 1)
+  f_row = pos.minimum(F_len - 1)
+  if paged:
+    assert block_tables is not None
+    lpg = pos // 64
+    bt_row = tok if batched else UOp.const(0, dtypes.weakint)
+    pg = block_tables[bt_row, lpg.minimum(max_pages - 1)].load().cast(dtypes.weakint)
+    pslot_raw = pg * 64 + (pos % 64)
+    kg_slot = pslot_raw.maximum(0).minimum(N_kg - 1)
+    is_k = is_v & is_q.logical_not() & (pos_raw >= 0) & (lpg < max_pages) & (pg >= 0) & (pslot_raw < N_kg)
+  else:
+    kg_slot = pos.minimum(N_kg - 1)
+    is_k = is_v & is_q.logical_not() & (pos_raw >= 0) & (pos_raw < N_kg)
   p_reg, ss = UOp.alloc((pairs, 2), dtypes.float32, addrspace=AddrSpace.REG), _reg((1,), 0.0)
   p1 = UOp.range(pairs, 2)
   _, d_ev1, d_od1 = _qsa_pdims(p1, lane, D_i, rope_dim)
@@ -528,26 +550,55 @@ def qsa_q_norm_k_store(H_i:int, D_i:int, rope_dim:int, T_pad:int, N_kg:int, F_le
   pair2, d_ev2, d_od2 = _qsa_pdims(p2, lane, D_i, rope_dim)
   e_f, o_f = _qsa_rope(p_r[p2, 0].load() * inv * w_q[d_ev2].load().float(), p_r[p2, 1].load() * inv * w_q[d_od2].load().float(),
                        pair2, f_row, freqs, rope_dim)
-  is_k = is_v & is_q.logical_not() & (pos_raw >= 0) & (pos_raw < N_kg)
   st = UOp.group(
     iq_out[0, tok, h_q, d_ev2.valid(is_q)].store(is_v.where(e_f, z0).cast(dtypes.half)),
     iq_out[0, tok, h_q, d_od2.valid(is_q)].store(is_v.where(o_f, z0).cast(dtypes.half)),
     cache_kg[0, kg_slot, d_ev2.valid(is_k)].store(p_r[p2, 0].load().cast(dtypes.half)),
     cache_kg[0, kg_slot, d_od2.valid(is_k)].store(p_r[p2, 1].load().cast(dtypes.half))).end(p2)
-  return st.end(lane, hi, tok).sink(arg=KernelInfo(name="qwen4_qsa_q_norm_k_store", opts_to_apply=()))
+  kname = "qwen4_qsa_q_norm_k_store" + ("_paged_b" if batched else "_paged" if paged else "")
+  return st.end(lane, hi, tok).sink(arg=KernelInfo(name=kname, opts_to_apply=()))
 
 @functools.cache
-def qsa_pool_k(D_i:int, kpool:int, rope_dim:int, T_pad:int, N_p:int, N_kg:int, F_len:int, *, eps:float, wk_dt:DType) -> UOp:
+def qsa_pool_k(D_i:int, kpool:int, rope_dim:int, T_pad:int, N_p:int, N_kg:int, F_len:int, *, eps:float, wk_dt:DType,
+               paged:bool=False, batched:bool=False, max_pages:int=4096) -> UOp:
   assert D_i % 64 == 0 and rope_dim % 2 == 0
+  assert (not batched) or paged, "qsa_pool_k batched mode requires paged=True"
+  if paged: assert 64 % kpool == 0, f"paged qsa_pool_k requires 64 % kpool == 0, got kpool={kpool}"
+  ppp = 64 // kpool if paged else 1
   cache_kp, cache_kg = _p(0, (1, N_p, D_i), dtypes.half), _p(1, (1, N_kg, D_i), dtypes.half)
   w_k, freqs = _p(2, (D_i,), wk_dt), _p(3, (F_len, max(rope_dim, 2)), dtypes.float32)
-  sp, vtok = _unbind(_v(4, "start_pos")).maximum(0), _vtok(T_pad, 5)
-  p0, p1 = sp // kpool, (sp + vtok - 1) // kpool
-  n_p_max, pairs, inv_kp = (T_pad + kpool - 1) // kpool + 1, D_i // 64, UOp.const(1.0 / kpool, dtypes.float32)
-  pi, lane = UOp.range(n_p_max, 0, AxisType.GLOBAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
-  p_raw = p0 + pi
-  ok_p, p = (p_raw <= p1) & (p_raw < N_p), p_raw.minimum(N_p - 1)
-  f_row = (p * kpool).minimum(F_len - 1)
+  pairs, inv_kp = D_i // 64, UOp.const(1.0 / kpool, dtypes.float32)
+  if batched:
+    positions = _p(4, (T_pad,), dtypes.int32)
+    block_tables = _p(5, (T_pad, max_pages), dtypes.int32)
+    pi, lane = UOp.range(T_pad, 0, AxisType.GLOBAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
+    pos_raw = positions[pi].load().cast(dtypes.weakint)
+    pos = pos_raw.maximum(0)
+    p_raw = pos // kpool
+    lpg = pos // 64
+    pg = block_tables[pi, lpg.minimum(max_pages - 1)].load().cast(dtypes.weakint)
+    phys_p_raw = pg * ppp + (p_raw % ppp)
+    ok_p = (pos_raw >= 0) & (lpg < max_pages) & (pg >= 0) & (phys_p_raw < N_p)
+    p = phys_p_raw.maximum(0).minimum(N_p - 1)
+    f_row = (p_raw * kpool).minimum(F_len - 1)
+  else:
+    sp, vtok = _unbind(_v(4, "start_pos")).maximum(0), _vtok(T_pad, 5)
+    block_tables = _p(6, (1, max_pages), dtypes.int32) if paged else None
+    p0, p1 = sp // kpool, (sp + vtok - 1) // kpool
+    n_p_max = (T_pad + kpool - 1) // kpool + 1
+    pi, lane = UOp.range(n_p_max, 0, AxisType.GLOBAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
+    p_raw = p0 + pi
+    if paged:
+      assert block_tables is not None
+      lpg = p_raw // ppp
+      pg = block_tables[0, lpg.minimum(max_pages - 1)].load().cast(dtypes.weakint)
+      phys_p_raw = pg * ppp + (p_raw % ppp)
+      ok_p = (p_raw <= p1) & (lpg < max_pages) & (pg >= 0) & (phys_p_raw < N_p)
+      p = phys_p_raw.maximum(0).minimum(N_p - 1)
+      f_row = (p_raw * kpool).minimum(F_len - 1)
+    else:
+      ok_p, p = (p_raw <= p1) & (p_raw < N_p), p_raw.minimum(N_p - 1)
+      f_row = (p * kpool).minimum(F_len - 1)
   p_reg, ss = UOp.alloc((pairs, 2), dtypes.float32, addrspace=AddrSpace.REG), _reg((1,), 0.0)
   pp1 = UOp.range(pairs, 1)
   _, d_ev1, d_od1 = _qsa_pdims(pp1, lane, D_i, rope_dim)
@@ -563,24 +614,55 @@ def qsa_pool_k(D_i:int, kpool:int, rope_dim:int, T_pad:int, N_p:int, N_kg:int, F
                        pair2, f_row, freqs, rope_dim)
   st = UOp.group(cache_kp[0, p, d_ev2.valid(ok_p)].store(e_f.cast(dtypes.half)),
                  cache_kp[0, p, d_od2.valid(ok_p)].store(o_f.cast(dtypes.half))).end(pp2)
-  return st.end(lane, pi).sink(arg=KernelInfo(name="qwen4_qsa_pool_k", opts_to_apply=()))
+  kname = "qwen4_qsa_pool_k" + ("_paged_b" if batched else "_paged" if paged else "")
+  return st.end(lane, pi).sink(arg=KernelInfo(name=kname, opts_to_apply=()))
 
 @functools.cache
-def qsa_scores(T_pad:int, H_i:int, D_i:int, N_p:int, kpool:int, K_pools:int) -> UOp:
+def qsa_scores(T_pad:int, H_i:int, D_i:int, N_p:int, kpool:int, K_pools:int, *,
+               paged:bool=False, batched:bool=False, max_pages:int=4096, N_p_phys:int=0) -> UOp:
   assert D_i % 64 == 0
-  scores, iq, cache_kp = _p(0, (T_pad, N_p), dtypes.float32), _p(1, (1, T_pad, H_i, D_i), dtypes.half), _p(2, (1, N_p, D_i), dtypes.half)
-  sp, vtok = _unbind(_v(3, "start_pos")).maximum(0), _vtok(T_pad, 4)
-  active_p = ((sp + vtok) // kpool).minimum(N_p)
+  assert (not batched) or paged, "qsa_scores batched mode requires paged=True"
+  if paged: assert 64 % kpool == 0, f"paged qsa_scores requires 64 % kpool == 0, got kpool={kpool}"
+  N_kp = N_p_phys if N_p_phys > 0 else N_p
+  ppp = 64 // kpool if paged else 1
+  scores, iq, cache_kp = _p(0, (T_pad, N_p), dtypes.float32), _p(1, (1, T_pad, H_i, D_i), dtypes.half), _p(2, (1, N_kp, D_i), dtypes.half)
+  if batched:
+    max_sp = _unbind(_v(3, "start_pos")).maximum(0)
+    positions = _p(4, (T_pad,), dtypes.int32)
+    block_tables = _p(5, (T_pad, max_pages), dtypes.int32)
+    active_p = ((max_sp + 1) // kpool).minimum(N_p)
+  else:
+    sp, vtok = _unbind(_v(3, "start_pos")).maximum(0), _vtok(T_pad, 4)
+    block_tables = _p(5, (1, max_pages), dtypes.int32) if paged else None
+    active_p = ((sp + vtok) // kpool).minimum(N_p)
   need = active_p > K_pools
   tok = UOp.range(T_pad, 0, AxisType.GLOBAL)
   pb = UOp.range(need.where((active_p + 3) // 4, UOp.const(1, dtypes.weakint)), 1, AxisType.GLOBAL)
   wave, lane = UOp.range(4, 2, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
-  r_go = UOp.range((need & (tok < vtok)).cast(dtypes.weakint), 3)
   p = pb * 4 + wave
-  ok_p, ps, epl = p < active_p, p.minimum(N_p - 1), D_i // 32
+  ps, epl = p.minimum(N_p - 1), D_i // 32
+  if batched:
+    pos_raw = positions[tok].load().cast(dtypes.weakint)
+    pos_tok = pos_raw.maximum(0)
+    tok_active_p = ((pos_tok + 1) // kpool).minimum(N_p)
+    r_go = UOp.range((need & (pos_raw >= 0) & (tok_active_p > K_pools)).cast(dtypes.weakint), 3)
+    ok_p = p < tok_active_p
+    q_end_pos = pos_tok + 1
+  else:
+    r_go = UOp.range((need & (tok < vtok)).cast(dtypes.weakint), 3)
+    ok_p = p < active_p
+    q_end_pos = sp + tok + 1
+  if paged:
+    assert block_tables is not None
+    lpg = ps // ppp
+    bt_row = tok if batched else UOp.const(0, dtypes.weakint)
+    pg = block_tables.after(r_go)[bt_row, lpg.minimum(max_pages - 1)].load().cast(dtypes.weakint)
+    kp_idx = (pg * ppp + (ps % ppp)).maximum(0).minimum(N_kp - 1)
+  else:
+    kp_idx = ps
   e2 = epl // 2
   kv, ke = UOp.alloc((e2,), dtypes.uint32, addrspace=AddrSpace.REG), UOp.range(e2, 5)
-  k_ld = kv[ke].store(_amd_load(cache_kp.after(r_go)[0, ps, lane * epl + ke * 2], 2).bitcast(dtypes.uint32)[0]).end(ke)
+  k_ld = kv[ke].store(_amd_load(cache_kp.after(r_go)[0, kp_idx, lane * epl + ke * 2], 2).bitcast(dtypes.uint32)[0]).end(ke)
   kr = kv.after(k_ld)
   acc, hi = _reg((1,), 0.0, k_ld), UOp.range(H_i, 4)
   dot_r, qe = _reg((1,), 0.0, hi), UOp.range(e2, 6)
@@ -589,9 +671,10 @@ def qsa_scores(T_pad:int, H_i:int, D_i:int, N_p:int, kpool:int, K_pools:int) -> 
   dot_h = warp_reduce(dot_r.after(dot_d)[0].load(), full_wave=True, dpp=True)
   h_done = acc[0].store(acc.after(hi)[0].load() + _fast_fmax(dot_h, UOp.const(0.0, dtypes.float32))).end(hi)
   sc = acc.after(h_done)[0].load() * UOp.const(D_i ** -0.5, dtypes.float32)
-  val = (((p + 1) * kpool) <= (sp + tok + 1)).where(sc, UOp.const(-math.inf, dtypes.float32))
+  val = (((p + 1) * kpool) <= q_end_pos).where(sc, UOp.const(-math.inf, dtypes.float32))
+  kname = "qwen4_qsa_scores" + ("_paged_b" if batched else "_paged" if paged else "")
   return scores[tok, ps.valid(ok_p & lane.eq(0))].store(val).end(r_go, lane, wave, pb, tok).sink(
-    arg=KernelInfo(name="qwen4_qsa_scores", opts_to_apply=()))
+    arg=KernelInfo(name=kname, opts_to_apply=()))
 
 @functools.cache
 def qsa_scores_wmma(T_pad:int, H_i:int, D_i:int, N_p:int, kpool:int, K_pools:int) -> UOp:
@@ -648,16 +731,23 @@ def qsa_scores_wmma(T_pad:int, H_i:int, D_i:int, N_p:int, kpool:int, K_pools:int
   return UOp.group(*sts).end(e_o, r_go, lane, wave_tot, nb, mb).sink(arg=KernelInfo(name="qwen4_qsa_scores_wmma", opts_to_apply=()))
 
 @functools.cache
-def qsa_indexer_topk(T_pad:int, N_p:int, kpool:int, K_pools:int) -> UOp:
+def qsa_indexer_topk(T_pad:int, N_p:int, kpool:int, K_pools:int, *, batched:bool=False) -> UOp:
   assert 1 <= K_pools < 65536, f"qsa_indexer_topk requires 1 <= K_pools < 65536, got {K_pools}"
   # 3-pass 11-bit ILP-4 radix top-K (wave32 RDNA3/4) for fast 64k QSA pool selection.
   out_idx, scores = _p(0, (1, T_pad, K_pools), dtypes.int32), _p(1, (T_pad, N_p), dtypes.float32)
-  sp_t, vt_t = _unbind(_v(2, "start_pos")).maximum(0), _vtok(T_pad, 3)
-  active_p = ((sp_t + vt_t) // kpool).minimum(N_p)
-  n_cols = (active_p > K_pools).where(active_p, 0)
   row, wave, lane = UOp.range(T_pad, 0, AxisType.GLOBAL), UOp.range(16, 1, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
   tid = wave * 32 + lane
-  vc, k_u = (row < vt_t).where(n_cols, 0).cast(dtypes.weakint).minimum(N_p).maximum(0), UOp.const(K_pools, dtypes.uint32)
+  if batched:
+    positions = _p(2, (T_pad,), dtypes.int32)
+    pos_r = positions[row].load().cast(dtypes.weakint)
+    active_p = ((pos_r.maximum(0) + 1) // kpool).minimum(N_p)
+    vc = ((pos_r >= 0) & (active_p > K_pools)).where(active_p, 0).cast(dtypes.weakint).minimum(N_p).maximum(0)
+  else:
+    sp_t, vt_t = _unbind(_v(2, "start_pos")).maximum(0), _vtok(T_pad, 3)
+    active_p = ((sp_t + vt_t) // kpool).minimum(N_p)
+    n_cols = (active_p > K_pools).where(active_p, 0)
+    vc = (row < vt_t).where(n_cols, 0).cast(dtypes.weakint).minimum(N_p).maximum(0)
+  k_u = UOp.const(K_pools, dtypes.uint32)
   need_sort, n_steps, n_steps1 = vc > K_pools, (vc + 2047) // 2048, (vc + 511) // 512
   hist, wsum, meta = (UOp.alloc(sh, dtypes.uint32, addrspace=AddrSpace.LOCAL) for sh in ((2048,), (16,), (2,)))
   sink_r, st = (UOp.alloc((n,), dtypes.uint32, addrspace=AddrSpace.REG) for n in (4, 3))
@@ -1522,6 +1612,7 @@ def gfx900_qsa_flash_sparse_prefill(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:in
             if (_pi < 0 || _pi >= {N_p}) {{ _ok = 0; }}
             else {{ _slot = _pi * {kpool} + (_j % {kpool}); }}
           }} else {{ _slot = _n_comp * {kpool} + (_j - {sp_cap}); }} }}
+        {spf_xlate}
         if (_slot < 0 || _slot >= {N_kv}) _ok = 0;
         if (_vc == 0) _vld[_vr] = _ok;
         if (_ok) {{
@@ -1632,17 +1723,26 @@ def _g9_ld_f32(ptr:str, idx:str, dt:DType) -> str:
 
 @functools.cache
 def gfx900_qk_norm_rope_kv_q8(H:int, H_kv:int, D_h:int, R_d:int, T_pad:int, N_phys:int, F_len:int, *,
-                              eps:float, qg_dt:DType, k_dt:DType, v_dt:DType, wq_dt:DType, wk_dt:DType) -> UOp:
+                              eps:float, qg_dt:DType, k_dt:DType, v_dt:DType, wq_dt:DType, wk_dt:DType,
+                              paged:bool=False, batched:bool=False, max_pages:int=4096) -> UOp:
   # Vega 10 Wave64 Q/K RMSNorm + partial RoPE + split-tensor Q8_0 KV cache write (int8[256] + half[8] per vector).
   assert D_h == 256 and R_d in (0, 64, 128), f"invalid gfx900_qk_norm_rope_kv_q8 D_h={D_h} R_d={R_d}"
   assert all(dt in (dtypes.float32, dtypes.half, dtypes.bfloat16) for dt in (qg_dt, k_dt, v_dt, wq_dt, wk_dt))
+  assert (not batched) or paged, "gfx900_qk_norm_rope_kv_q8 batched mode requires paged=True"
   q_f16 = _p(0, (1, H, T_pad, D_h), dtypes.half)
   cache_kv = _p(1, (2, 1, H_kv, N_phys, D_h), dtypes.int8)
   cache_kv_s = _p(2, (2, 1, H_kv, N_phys, D_h // 32), dtypes.half)
   qg_in = _p(3, (1, T_pad, H * 2 * D_h), qg_dt)
   k_in, v_in = _p(4, (1, T_pad, H_kv * D_h), k_dt), _p(5, (1, T_pad, H_kv * D_h), v_dt)
   w_q, w_k, freqs = _p(6, (D_h,), wq_dt), _p(7, (D_h,), wk_dt), _p(8, (F_len, max(R_d, 2)), dtypes.float32)
-  sp_v, vt_v = _v(9, "start_pos"), _vtok(T_pad, 10)
+  if batched:
+    positions = _p(9, (T_pad,), dtypes.int32)
+    block_tables = _p(10, (T_pad, max_pages), dtypes.int32)
+    sp_v = vt_v = None
+  else:
+    positions = None
+    sp_v, vt_v = _v(9, "start_pos"), _vtok(T_pad, 10)
+    block_tables = _p(11, (1, max_pages), dtypes.int32) if paged else None
   bid, tid = UOp.range(T_pad * (H + H_kv), 0, AxisType.GLOBAL), UOp.range(64, 1, AxisType.LOCAL)
   pt = lambda dt: "const float*" if dt == dtypes.float32 else "const unsigned short*"
   ld_qg = _g9_ld_f32("_qg", f"((long long)_tok * {H * 2} + _ha * 2) * 256 + _d", qg_dt)
@@ -1668,7 +1768,36 @@ def gfx900_qk_norm_rope_kv_q8(H:int, H_kv:int, D_h:int, R_d:int, T_pad:int, N_ph
     rope_c = ""
   w64_ss = _g9_w64_sum("_ss", "_l")
   w32_mx = _g9_w32_max("_mx")
-  src = f"""({{ (void)(@13@);
+  if batched:
+    pos_decl = f"""const int* _positions = (const int*)(@9@);
+    const int* _bt = (const int*)(@10@);
+    int _bid = (int)(@11@), _l = (int)(@12@);
+    int _ha = _bid % {H + H_kv}, _tok = _bid / {H + H_kv};
+    int _pos_raw = _positions[_tok];
+    int _is_v = (_pos_raw >= 0), _is_q = _ha < {H};"""
+    void_i = 13
+    slot_calc = f"""int _lpg = _pos_raw >> 6;
+      int _kv_slot = (_is_v && _lpg < {max_pages}) ? ((_bt[(long long)_tok * {max_pages} + _lpg] << 6) | (_pos_raw & 63)) : -1;"""
+    nat_tail = (positions[0], block_tables[0,0], bid, tid, UOp.const(0.0, dtypes.half))
+  elif paged:
+    pos_decl = f"""const int* _bt = (const int*)(@9@);
+    int _bid = (int)(@10@), _l = (int)(@11@), _sp = (int)(@12@), _vtok = (int)(@13@);
+    int _ha = _bid % {H + H_kv}, _tok = _bid / {H + H_kv};
+    int _is_v = _tok < _vtok, _is_q = _ha < {H};
+    int _pos_raw = _sp + _tok;"""
+    void_i = 14
+    slot_calc = f"""int _lpg = _pos_raw >> 6;
+      int _kv_slot = (_is_v && _pos_raw >= 0 && _lpg < {max_pages}) ? ((_bt[_lpg] << 6) | (_pos_raw & 63)) : -1;"""
+    nat_tail = (block_tables[0,0], bid, tid, sp_v, vt_v, UOp.const(0.0, dtypes.half))
+  else:
+    pos_decl = f"""int _bid = (int)(@9@), _l = (int)(@10@), _sp = (int)(@11@), _vtok = (int)(@12@);
+    int _ha = _bid % {H + H_kv}, _tok = _bid / {H + H_kv};
+    int _is_v = _tok < _vtok, _is_q = _ha < {H};
+    int _pos_raw = _sp + _tok;"""
+    void_i = 13
+    slot_calc = "int _kv_slot = _pos_raw;"
+    nat_tail = (bid, tid, sp_v, vt_v, UOp.const(0.0, dtypes.half))
+  src = f"""({{ (void)(@{void_i}@);
     unsigned short* _qf = (unsigned short*)(@0@);
     signed char* _kv = (signed char*)(@1@);
     unsigned short* _kvs = (unsigned short*)(@2@);
@@ -1678,12 +1807,9 @@ def gfx900_qk_norm_rope_kv_q8(H:int, H_kv:int, D_h:int, R_d:int, T_pad:int, N_ph
     {pt(wq_dt)} _wq = ({pt(wq_dt)})(@6@);
     {pt(wk_dt)} _wk = ({pt(wk_dt)})(@7@);
     const float* _freqs = (const float*)(@8@);
-    int _bid = (int)(@9@), _l = (int)(@10@), _sp = (int)(@11@), _vtok = (int)(@12@);
-    int _ha = _bid % {H + H_kv}, _tok = _bid / {H + H_kv};
+    {pos_decl}
     int _hw = _l >> 5, _l32 = _l & 31;
-    int _is_v = _tok < _vtok, _is_q = _ha < {H};
     int _kh = _is_q ? 0 : (_ha - {H});
-    int _pos_raw = _sp + _tok;
     int _pos = _pos_raw < 0 ? 0 : (_pos_raw >= {F_len} ? {F_len - 1} : _pos_raw);
     float _v[4];
     if (_is_v) {{
@@ -1707,51 +1833,56 @@ def gfx900_qk_norm_rope_kv_q8(H:int, H_kv:int, D_h:int, R_d:int, T_pad:int, N_ph
       _Pragma("unroll") for (int _k = 0; _k < 4; ++_k) {{
         int _d = (_hw * 4 + _k) * 32 + _l32;
         _qp[_d] = __builtin_bit_cast(unsigned short, (_Float16)(_is_v ? _v[_k] : 0.0f)); }}
-    }} else if (_is_v && _pos_raw >= 0 && _pos_raw < {N_phys}) {{
-      long long _k_off = (long long)_kh * {N_phys} + _pos_raw;
-      long long _v_off = (long long)({H_kv} + _kh) * {N_phys} + _pos_raw;
-      signed char* _ck = _kv + _k_off * 256;
-      unsigned short* _cks = _kvs + _k_off * 8;
-      _Pragma("unroll") for (int _k = 0; _k < 4; ++_k) {{
-        int _b = _hw * 4 + _k;
-        float _val = _v[_k];
-        float _mx = _val < 0.0f ? -_val : _val;
-        {w32_mx}
-        _Float16 _sh = (_Float16)(_mx * (1.0f / 127.0f));
-        float _sf = (float)_sh;
-        float _invs = _sf > 0.0f ? (1.0f / _sf) : 0.0f;
-        float _qs = _val * _invs;
-        if (_qs > 127.0f) _qs = 127.0f;
-        if (_qs < -127.0f) _qs = -127.0f;
-        _ck[_b * 32 + _l32] = (signed char)(int)__builtin_rintf(_qs);
-        if (_l32 == 0) _cks[_b] = __builtin_bit_cast(unsigned short, _sh); }}
-      signed char* _cv = _kv + _v_off * 256;
-      unsigned short* _cvs = _kvs + _v_off * 8;
-      long long _vi_base = ((long long)_tok * {H_kv} + _kh) * 256;
-      _Pragma("unroll") for (int _k = 0; _k < 4; ++_k) {{
-        int _b = _hw * 4 + _k;
-        float _val = {ld_v};
-        float _mx = _val < 0.0f ? -_val : _val;
-        {w32_mx}
-        _Float16 _sh = (_Float16)(_mx * (1.0f / 127.0f));
-        float _sf = (float)_sh;
-        float _invs = _sf > 0.0f ? (1.0f / _sf) : 0.0f;
-        float _qs = _val * _invs;
-        if (_qs > 127.0f) _qs = 127.0f;
-        if (_qs < -127.0f) _qs = -127.0f;
-        _cv[_b * 32 + _l32] = (signed char)(int)__builtin_rintf(_qs);
-        if (_l32 == 0) _cvs[_b] = __builtin_bit_cast(unsigned short, _sh); }}
+    }} else {{
+      {slot_calc}
+      if (_is_v && _kv_slot >= 0 && _kv_slot < {N_phys}) {{
+        long long _k_off = (long long)_kh * {N_phys} + _kv_slot;
+        long long _v_off = (long long)({H_kv} + _kh) * {N_phys} + _kv_slot;
+        signed char* _ck = _kv + _k_off * 256;
+        unsigned short* _cks = _kvs + _k_off * 8;
+        _Pragma("unroll") for (int _k = 0; _k < 4; ++_k) {{
+          int _b = _hw * 4 + _k;
+          float _val = _v[_k];
+          float _mx = _val < 0.0f ? -_val : _val;
+          {w32_mx}
+          _Float16 _sh = (_Float16)(_mx * (1.0f / 127.0f));
+          float _sf = (float)_sh;
+          float _invs = _sf > 0.0f ? (1.0f / _sf) : 0.0f;
+          float _qs = _val * _invs;
+          if (_qs > 127.0f) _qs = 127.0f;
+          if (_qs < -127.0f) _qs = -127.0f;
+          _ck[_b * 32 + _l32] = (signed char)(int)__builtin_rintf(_qs);
+          if (_l32 == 0) _cks[_b] = __builtin_bit_cast(unsigned short, _sh); }}
+        signed char* _cv = _kv + _v_off * 256;
+        unsigned short* _cvs = _kvs + _v_off * 8;
+        long long _vi_base = ((long long)_tok * {H_kv} + _kh) * 256;
+        _Pragma("unroll") for (int _k = 0; _k < 4; ++_k) {{
+          int _b = _hw * 4 + _k;
+          float _val = {ld_v};
+          float _mx = _val < 0.0f ? -_val : _val;
+          {w32_mx}
+          _Float16 _sh = (_Float16)(_mx * (1.0f / 127.0f));
+          float _sf = (float)_sh;
+          float _invs = _sf > 0.0f ? (1.0f / _sf) : 0.0f;
+          float _qs = _val * _invs;
+          if (_qs > 127.0f) _qs = 127.0f;
+          if (_qs < -127.0f) _qs = -127.0f;
+          _cv[_b * 32 + _l32] = (signed char)(int)__builtin_rintf(_qs);
+          if (_l32 == 0) _cvs[_b] = __builtin_bit_cast(unsigned short, _sh); }}
+      }}
     }}
     0; }})"""
   tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+  kname = "gfx900_qk_norm_rope_kv_q8" + ("_paged_b" if batched else "_paged" if paged else "")
   return tok_r[0].store(_g9_nat(src, q_f16[0,0,0,0], cache_kv[0,0,0,0,0], cache_kv_s[0,0,0,0,0],
                                 qg_in[0,0,0], k_in[0,0,0], v_in[0,0,0], w_q[0], w_k[0], freqs[0,0],
-                                bid, tid, sp_v, vt_v, UOp.const(0.0, dtypes.half))).end(tid, bid).sink(
-    arg=_nat_ki("gfx900_qk_norm_rope_kv_q8", (0, 1, 2)))
+                                *nat_tail)).end(tid, bid).sink(
+    arg=_nat_ki(kname, (0, 1, 2)))
 
 @functools.cache
 def gfx900_qsa_flash_prefill_q8(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:int, kpool:int, K_pools:int, N_p:int,
-                                dense_only:bool=False, skip_sparse:bool=False) -> UOp:
+                                dense_only:bool=False, skip_sparse:bool=False,
+                                paged:bool=False, max_pages:int=4096) -> UOp:
   # Vega 10 Wave64 FlashAttention prefill reading split-tensor Q8_0 KV (int8[256] + half[8]):
   # - Dense causal (n_comp <= K_pools or dense_only): BM=64, BN=64 v_pk_fma_f16 tiled FA dequanting int8->half2 into LDS
   # - Sparse QSA (n_comp > K_pools): 64-lane Wave64 sparse QSA over sel_pools with exact Wave64 ds_bpermute_b32
@@ -1764,24 +1895,32 @@ def gfx900_qsa_flash_prefill_q8(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:int, k
   if dense_only:
     sel_pools = None
     sp_v, vt_v = _v(4, "start_pos"), _vtok(T_pad, 5)
+    block_tables = _p(6, (1, max_pages), dtypes.int32) if paged else None
   else:
     sel_pools = _p(4, (1, T_pad, K_pools), dtypes.int32)
     sp_v, vt_v = _v(5, "start_pos"), _vtok(T_pad, 6)
+    block_tables = _p(7, (1, max_pages), dtypes.int32) if paged else None
   n_tb = (T_pad + 63) // 64
   bid, tid = UOp.range(n_tb * H, 0, AxisType.GLOBAL), UOp.range(256, 1, AxisType.LOCAL)
   scale_l2 = math.log2(math.e) * (D_h ** -0.5)
   kv_q_u32, kv_i8_u32, kv_s_u16 = D_h // 2, D_h // 4, D_h // 32
   sp_cap = K_pools * kpool
   w64_dot = _g9_w64_sum("_dot", "_l")
+  idx_off = 1 if paged else 0
   if dense_only:
     sel_decl = ""
-    bid_i, tid_i, sp_i, vt_i, out_i, h_i = 4, 5, 6, 7, 3, 8
+    bt_decl = "const int* _bt = (const int*)(@3@);" if paged else ""
+    out_i = 3 + idx_off
+    bid_i, tid_i, sp_i, vt_i, h_i = 4 + idx_off, 5 + idx_off, 6 + idx_off, 7 + idx_off, 8 + idx_off
     dense_cond = "1"
     sparse_else = ""
   else:
     sel_decl = "const int* _sel = (const int*)(@3@);"
-    bid_i, tid_i, sp_i, vt_i, out_i, h_i = 5, 6, 7, 8, 4, 9
+    bt_decl = "const int* _bt = (const int*)(@4@);" if paged else ""
+    out_i = 4 + idx_off
+    bid_i, tid_i, sp_i, vt_i, h_i = 5 + idx_off, 6 + idx_off, 7 + idx_off, 8 + idx_off, 9 + idx_off
     dense_cond = f"(_max_comp <= {K_pools})"
+    sp_xlate = (f"if (_slot < 0 || (_slot >> 6) >= {max_pages}) continue; _slot = (_bt[_slot >> 6] << 6) | (_slot & 63);") if paged else ""
     sparse_else = "" if skip_sparse else f"""else {{
       // Sparse QSA fallback for long context: 4 Wave64s handle 16 tokens each, 64 lanes = 4 elems/lane (1 uint32 int8 + 1 half scale / 8 lanes)
       int _w = _tid >> 6, _l = _tid & 63, _b = _l >> 3;
@@ -1805,6 +1944,7 @@ def gfx900_qsa_flash_prefill_q8(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:int, k
               if (_pi < 0 || _pi >= {N_p}) continue;
               _slot = _pi * {kpool} + (_j % {kpool}); }}
             else {{ _slot = _n_comp * {kpool} + (_j - {sp_cap}); }} }}
+          {sp_xlate}
           if (_slot < 0 || _slot >= {N_kv}) continue;
           unsigned int _km = _kbase[(long long)_slot * {kv_i8_u32} + _l] ^ 0x80808080u;
           unsigned int _vm = _vbase[(long long)_slot * {kv_i8_u32} + _l] ^ 0x80808080u;
@@ -1841,6 +1981,7 @@ def gfx900_qsa_flash_prefill_q8(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:int, k
     const unsigned int* _kv = (const unsigned int*)(@1@);
     const unsigned short* _kvs = (const unsigned short*)(@2@);
     {sel_decl}
+    {bt_decl}
     float* _out = (float*)(@{out_i}@);
     int _bid = (int)(@{bid_i}@), _tid = (int)(@{tid_i}@), _sp = (int)(@{sp_i}@), _vtok = (int)(@{vt_i}@);
     if (_sp < 0) _sp = 0;
@@ -1858,7 +1999,7 @@ def gfx900_qsa_flash_prefill_q8(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:int, k
     if ({dense_cond}) {{
       int _ty = _tid >> 4, _tx = _tid & 15;
       int _max_kv = _tok_base < _vtok ? (_sp + _max_tok + 1) : 0;
-      if (_max_kv > {N_kv}) _max_kv = {N_kv};
+      if (_max_kv > {max_pages * 64 if paged else N_kv}) _max_kv = {max_pages * 64 if paged else N_kv};
       __attribute__((shared)) unsigned int _lds[4400];
       unsigned int* _ql = _lds; unsigned int* _kl = _lds + 1152;
       unsigned int* _pl = _lds; unsigned int* _vl = _lds + 2176;
@@ -1868,17 +2009,19 @@ def gfx900_qsa_flash_prefill_q8(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:int, k
       const unsigned int* _qbase = _q + ((long long)_h * {T_pad} + _tok_base) * {kv_q_u32};
       int _lr = _tid >> 2, _lc4 = _tid & 3, _vr = _tid >> 4, _vc = _tid & 15;
       for (int _jb = 0; _jb < _max_kv; _jb += 64) {{
+        int _pbase = {"(_bt[_jb >> 6] << 6)" if paged else "_jb"};
         float _s[4][4];
         _Pragma("unroll") for (int _r = 0; _r < 4; ++_r) _Pragma("unroll") for (int _c = 0; _c < 4; ++_c) _s[_r][_c] = 0.0f;
-        int _k_ok = (_jb + _lr) < _max_kv, _q_ok = (_tok_base + _lr) < _vtok;
+        int _k_slot = _pbase + _lr;
+        int _k_ok = ((_jb + _lr) < _max_kv) && (_k_slot >= 0) && (_k_slot < {N_kv}), _q_ok = (_tok_base + _lr) < _vtok;
         _Pragma("unroll 1") for (int _kb = 0; _kb < 8; ++_kb) {{
           int _koff = _kb * 16 + _lc4 * 4;
           _u4 _qv = _q_ok ? *(const _u4*)(_qbase + (long long)_lr * {kv_q_u32} + _koff) : (_u4){{0u,0u,0u,0u}};
           int _lo = _lr * 18 + _lc4 * 4;
           _ql[_lo+0]=_qv.x; _ql[_lo+1]=_qv.y; _ql[_lo+2]=_qv.z; _ql[_lo+3]=_qv.w;
           if (_k_ok) {{
-            _u2 _ki = *(const _u2*)(_kbase + (long long)(_jb + _lr) * {kv_i8_u32} + _kb * 8 + _lc4 * 2);
-            _Float16 _ksh = __builtin_bit_cast(_Float16, _ksbase[(long long)(_jb + _lr) * {kv_s_u16} + _kb]);
+            _u2 _ki = *(const _u2*)(_kbase + (long long)_k_slot * {kv_i8_u32} + _kb * 8 + _lc4 * 2);
+            _Float16 _ksh = __builtin_bit_cast(_Float16, _ksbase[(long long)_k_slot * {kv_s_u16} + _kb]);
             _h2 _ks2 = {{_ksh, _ksh}};
             unsigned int _m0 = _ki.x ^ 0x80808080u, _m1 = _ki.y ^ 0x80808080u;
             _kl[_lo+0] = __builtin_bit_cast(unsigned int, (__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _m0, 0x05010500u)) + _neg1152) * _ks2);
@@ -1931,10 +2074,11 @@ def gfx900_qsa_flash_prefill_q8(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:int, k
         _Pragma("unroll") for (int _r = 0; _r < 4; ++_r) _Pragma("unroll") for (int _d = 0; _d < 8; ++_d) _oh[_r][_d] = __builtin_bit_cast(_h2, 0u);
         _Pragma("unroll 1") for (int _vs = 0; _vs < 4; ++_vs) {{
           int _j_ld = _jb + _vs * 16 + _vr;
+          int _v_slot = _pbase + _vs * 16 + _vr;
           int _vo = _vr * 130 + _vc * 8;
-          if (_j_ld < _max_kv) {{
-            _u4 _vi = *(const _u4*)(_vbase + (long long)_j_ld * {kv_i8_u32} + _vc * 4);
-            _Float16 _vsh = __builtin_bit_cast(_Float16, _vsbase[(long long)_j_ld * {kv_s_u16} + (_vc >> 1)]);
+          if (_j_ld < _max_kv && _v_slot >= 0 && _v_slot < {N_kv}) {{
+            _u4 _vi = *(const _u4*)(_vbase + (long long)_v_slot * {kv_i8_u32} + _vc * 4);
+            _Float16 _vsh = __builtin_bit_cast(_Float16, _vsbase[(long long)_v_slot * {kv_s_u16} + (_vc >> 1)]);
             _h2 _vs2 = {{_vsh, _vsh}};
             unsigned int _w0 = _vi.x ^ 0x80808080u, _w1 = _vi.y ^ 0x80808080u, _w2 = _vi.z ^ 0x80808080u, _w3 = _vi.w ^ 0x80808080u;
             _vl[_vo+0] = __builtin_bit_cast(unsigned int, (__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _w0, 0x05010500u)) + _neg1152) * _vs2);
@@ -1974,12 +2118,15 @@ def gfx900_qsa_flash_prefill_q8(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:int, k
   tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
   nat_args = (q[0,0,0,0], cache_kv[0,0,0,0,0], cache_kv_s[0,0,0,0,0],
               *(() if dense_only else (sel_pools[0,0,0],)),
+              *(() if not paged else (block_tables[0,0],)),
               out[0,0,0,0], bid, tid, sp_v, vt_v, UOp.const(0.0, dtypes.half))
+  kname = "gfx900_qsa_flash_prefill_q8" + ("_paged" if paged else "")
   return tok_r[0].store(_g9_nat(src, *nat_args)).end(tid, bid).sink(
-    arg=_nat_ki("gfx900_qsa_flash_prefill_q8", (0,)))
+    arg=_nat_ki(kname, (0,)))
 
 @functools.cache
-def gfx900_qsa_flash_sparse_prefill_q8(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:int, kpool:int, K_pools:int, N_p:int) -> UOp:
+def gfx900_qsa_flash_sparse_prefill_q8(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:int, kpool:int, K_pools:int, N_p:int,
+                                       paged:bool=False, max_pages:int=4096) -> UOp:
   # Vega 10 Wave64 fast sparse QSA prefill (>2K context, split-tensor Q8_0 KV):
   # 1 WG = 1 (h_kv, tok) -> H_kv*T_pad WGs; 4 waves/WG share 16-tok dequanted K/V LDS tile across all G Q heads (8x KV reuse!),
   # V int8+scale prefetched in parallel with K, v_pk_fma_f16 Q@K^T & P@V, <=61 VGPRs, 12.7 KiB LDS (4 WGs/CU = 16 waves/CU), 0 spills.
@@ -1991,19 +2138,25 @@ def gfx900_qsa_flash_sparse_prefill_q8(H_kv:int, G:int, D_h:int, T_pad:int, N_kv
   cache_kv_s = _p(3, (2, 1, H_kv, N_kv, D_h // 32), dtypes.half)
   sel_pools = _p(4, (1, T_pad, K_pools), dtypes.int32)
   sp_v, vt_v = _v(5, "start_pos"), _vtok(T_pad, 6)
+  block_tables = _p(7, (1, max_pages), dtypes.int32) if paged else None
   bid, tid = UOp.range(H_kv * T_pad, 0, AxisType.GLOBAL), UOp.range(256, 1, AxisType.LOCAL)
   scale_l2 = math.log2(math.e) * (D_h ** -0.5)
   sp_cap = K_pools * kpool
   G_w = (G + 3) // 4
-  src = f"""({{ (void)(@9@);
+  io = 1 if paged else 0
+  bt_decl = "const int* _bt = (const int*)(@4@);" if paged else ""
+  spf_xlate = (f"if (_ok) {{ int _lpg = _slot >> 6; if (_slot < 0 || _lpg >= {max_pages}) {{ _ok = 0; }} "
+               f"else {{ _slot = (_bt[_lpg] << 6) | (_slot & 63); }} }}") if paged else ""
+  src = f"""({{ (void)(@{9 + io}@);
     typedef decltype(__builtin_amdgcn_cvt_pkrtz(0.0f, 0.0f)) _h2;
     typedef unsigned int _u4 __attribute__((ext_vector_type(4)));
     const unsigned int* _q = (const unsigned int*)(@0@);
     const unsigned int* _kv = (const unsigned int*)(@1@);
     const unsigned short* _kvs = (const unsigned short*)(@2@);
     const int* _sel = (const int*)(@3@);
-    float* _out = (float*)(@4@);
-    int _bid = (int)(@5@), _tid = (int)(@6@), _sp = (int)(@7@), _vtok = (int)(@8@);
+    {bt_decl}
+    float* _out = (float*)(@{4 + io}@);
+    int _bid = (int)(@{5 + io}@), _tid = (int)(@{6 + io}@), _sp = (int)(@{7 + io}@), _vtok = (int)(@{8 + io}@);
     if (_sp < 0) _sp = 0;
     if (_vtok > {T_pad}) _vtok = {T_pad};
     int _tok = _bid % {T_pad}, _h_kv = _bid / {T_pad};
@@ -2138,16 +2291,21 @@ def gfx900_qsa_flash_sparse_prefill_q8(H_kv:int, G:int, D_h:int, T_pad:int, N_kv
     }}
     0; }})"""
   tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
-  return tok_r[0].store(_g9_nat(src, q[0,0,0,0], cache_kv[0,0,0,0,0], cache_kv_s[0,0,0,0,0], sel_pools[0,0,0],
-                                out[0,0,0,0], bid, tid, sp_v, vt_v, UOp.const(0.0, dtypes.half))).end(tid, bid).sink(
-    arg=_nat_ki("gfx900_qsa_flash_sparse_prefill_q8", (0,)))
+  nat_args = (q[0,0,0,0], cache_kv[0,0,0,0,0], cache_kv_s[0,0,0,0,0], sel_pools[0,0,0],
+              *(() if not paged else (block_tables[0,0],)),
+              out[0,0,0,0], bid, tid, sp_v, vt_v, UOp.const(0.0, dtypes.half))
+  kname = "gfx900_qsa_flash_sparse_prefill_q8" + ("_paged" if paged else "")
+  return tok_r[0].store(_g9_nat(src, *nat_args)).end(tid, bid).sink(
+    arg=_nat_ki(kname, (0,)))
 
 @functools.cache
 def gfx900_qsa_flash_decode_q8(H_kv:int, G:int, D_h:int, N_kv:int, kpool:int, K_pools:int, N_p:int, C:int,
-                               dense_only:bool=False, T_pad:int=1) -> UOp:
+                               dense_only:bool=False, T_pad:int=1,
+                               paged:bool=False, batched:bool=False, max_pages:int=4096) -> UOp:
   # Vega 10 Wave64 split-KV decode (T_pad in 1..4) reading split-tensor Q8_0 KV (int8[256] + half[8]).
   # 1 Wave64/WG (zero LDS, zero s_barrier), G_sub=4 Q heads/wave sharing each loaded K/V vector; feeds qsa_flash_combine!
   assert D_h == 256 and 1 <= G <= 16 and 1 <= C <= 64 and 1 <= T_pad <= 4
+  assert (not batched) or paged, "gfx900_qsa_flash_decode_q8 batched mode requires paged=True"
   H = H_kv * G
   g_split = G // 4 if (G > 4 and G % 4 == 0) else (2 if (G > 4 and G % 2 == 0) else 1)
   G_sub = G // g_split
@@ -2156,28 +2314,62 @@ def gfx900_qsa_flash_decode_q8(H_kv:int, G:int, D_h:int, N_kv:int, kpool:int, K_
   q = _p(2, (1, H, T_pad, D_h), dtypes.half)
   cache_kv = _p(3, (2, 1, H_kv, N_kv, D_h), dtypes.int8)
   cache_kv_s = _p(4, (2, 1, H_kv, N_kv, D_h // 32), dtypes.half)
+  next_p = 5
   if dense_only:
     sel_pools = None
-    sp_v = _v(5, "start_pos")
   else:
-    sel_pools = _p(5, (1, T_pad, K_pools), dtypes.int32)
-    sp_v = _v(6, "start_pos")
+    sel_pools = _p(next_p, (1, T_pad, K_pools), dtypes.int32); next_p += 1
+  if batched:
+    sp_v = None
+    positions = _p(next_p, (T_pad,), dtypes.int32); next_p += 1
+    block_tables = _p(next_p, (T_pad, max_pages), dtypes.int32); next_p += 1
+  else:
+    positions = None
+    sp_v = _v(next_p, "start_pos"); next_p += 1
+    block_tables = _p(next_p, (1, max_pages), dtypes.int32) if paged else None
   bid, tid = UOp.range(T_pad * H_kv * C * g_split, 0, AxisType.GLOBAL), UOp.range(64, 1, AxisType.LOCAL)
   scale_l2 = math.log2(math.e) * (D_h ** -0.5)
   kv_q_u32, kv_i8_u32, kv_s_u16 = D_h // 2, D_h // 4, D_h // 32
   sp_cap = K_pools * kpool
   w64_dot = _g9_w64_sum("_dot", "_l")
+  extra_decls: list[str] = []
+  nat_extra: list[UOp] = []
+  ai = 5
+  if not dense_only:
+    assert sel_pools is not None
+    extra_decls.append(f"const int* _sel = (const int*)(@{ai}@);"); nat_extra.append(sel_pools[0,0,0]); ai += 1
+  if batched:
+    assert positions is not None and block_tables is not None
+    extra_decls.append(f"const int* _positions = (const int*)(@{ai}@);"); nat_extra.append(positions[0]); ai += 1
+    extra_decls.append(f"const int* _bt = (const int*)(@{ai}@);"); nat_extra.append(block_tables[0,0]); ai += 1
+    bid_i, tid_i, h_i = ai, ai + 1, ai + 2
+    nat_tail = (bid, tid, UOp.const(0.0, dtypes.half))
+    pos_init = f"""int _bid = (int)(@{bid_i}@), _l = (int)(@{tid_i}@);
+    int _gs = _bid % {g_split}, _c = (_bid / {g_split}) % {C}, _rem = _bid / {g_split * C};
+    int _h_kv = _rem % {H_kv}, _tok = _rem / {H_kv};
+    int _pos = _positions[_tok];
+    const int* _bt_row = _bt + (long long)_tok * {max_pages};"""
+  else:
+    if paged:
+      assert block_tables is not None
+      extra_decls.append(f"const int* _bt = (const int*)(@{ai}@);"); nat_extra.append(block_tables[0,0]); ai += 1
+    bid_i, tid_i, sp_i, h_i = ai, ai + 1, ai + 2, ai + 3
+    nat_tail = (bid, tid, sp_v, UOp.const(0.0, dtypes.half))
+    bt_row_c = "const int* _bt_row = _bt;" if paged else ""
+    pos_init = f"""int _bid = (int)(@{bid_i}@), _l = (int)(@{tid_i}@), _sp = (int)(@{sp_i}@);
+    if (_sp < 0) _sp = 0;
+    int _gs = _bid % {g_split}, _c = (_bid / {g_split}) % {C}, _rem = _bid / {g_split * C};
+    int _h_kv = _rem % {H_kv}, _tok = _rem / {H_kv};
+    int _pos = _sp + _tok;
+    {bt_row_c}"""
+  sel_decl = "\n    ".join(extra_decls)
   if dense_only:
-    sel_decl = ""
-    bid_i, tid_i, sp_i, h_i = 5, 6, 7, 8
-    tot_c = "int _n_tot = _pos + 1;"
+    tot_c = "int _n_tot = (_pos >= 0) ? (_pos + 1) : 0;"
     slot_c = "int _slot = _j;"
   else:
-    sel_decl = "const int* _sel = (const int*)(@5@);"
-    bid_i, tid_i, sp_i, h_i = 6, 7, 8, 9
-    tot_c = f"""int _n_comp = (_pos + 1) / {kpool};
+    tot_c = f"""int _n_comp = (_pos >= 0) ? ((_pos + 1) / {kpool}) : 0;
       int _use_sp = _n_comp > {K_pools};
-      int _n_tot = _use_sp ? ({sp_cap} + (_pos + 1 - _n_comp * {kpool})) : (_pos + 1);"""
+      int _n_tot = (_pos < 0) ? 0 : (_use_sp ? ({sp_cap} + (_pos + 1 - _n_comp * {kpool})) : (_pos + 1));"""
     slot_c = f"""int _slot = _j;
       if (_use_sp) {{
         if (_j < {sp_cap}) {{
@@ -2185,6 +2377,11 @@ def gfx900_qsa_flash_decode_q8(H_kv:int, G:int, D_h:int, N_kv:int, kpool:int, K_
           if (_pi < 0 || _pi >= {N_p}) continue;
           _slot = _pi * {kpool} + (_j % {kpool}); }}
         else {{ _slot = _n_comp * {kpool} + (_j - {sp_cap}); }} }}"""
+  if paged:
+    slot_c += f"""
+      int _lpg = _slot >> 6;
+      if (_slot < 0 || _lpg >= {max_pages}) continue;
+      _slot = (_bt_row[_lpg] << 6) | (_slot & 63);"""
   src = f"""({{ (void)(@{h_i}@);
     typedef decltype(__builtin_amdgcn_cvt_pkrtz(0.0f, 0.0f)) _h2;
     typedef unsigned int _u2 __attribute__((ext_vector_type(2)));
@@ -2194,11 +2391,7 @@ def gfx900_qsa_flash_decode_q8(H_kv:int, G:int, D_h:int, N_kv:int, kpool:int, K_
     const unsigned int* _kv = (const unsigned int*)(@3@);
     const unsigned short* _kvs = (const unsigned short*)(@4@);
     {sel_decl}
-    int _bid = (int)(@{bid_i}@), _l = (int)(@{tid_i}@), _sp = (int)(@{sp_i}@);
-    if (_sp < 0) _sp = 0;
-    int _gs = _bid % {g_split}, _c = (_bid / {g_split}) % {C}, _rem = _bid / {g_split * C};
-    int _h_kv = _rem % {H_kv}, _tok = _rem / {H_kv};
-    int _pos = _sp + _tok;
+    {pos_init}
     int _h_base = _h_kv * {G} + _gs * {G_sub};
     int _b = _l >> 3;
     const unsigned int* _kbase = _kv + (long long)_h_kv * {N_kv} * {kv_i8_u32};
@@ -2259,9 +2452,9 @@ def gfx900_qsa_flash_decode_q8(H_kv:int, G:int, D_h:int, N_kv:int, kpool:int, K_
     0; }})"""
   tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
   nat_args = (part[0,0,0,0], stats[0,0,0,0], q[0,0,0,0], cache_kv[0,0,0,0,0], cache_kv_s[0,0,0,0,0],
-              *(() if dense_only else (sel_pools[0,0,0],)),
-              bid, tid, sp_v, UOp.const(0.0, dtypes.half))
-  kname = "gfx900_qsa_flash_decode_q8" if T_pad == 1 else f"gfx900_qsa_flash_decode_q8_t{T_pad}"
+              *nat_extra, *nat_tail)
+  kname = ("gfx900_qsa_flash_decode_q8" if T_pad == 1 else f"gfx900_qsa_flash_decode_q8_t{T_pad}") + (
+    "_paged_b" if batched else "_paged" if paged else "")
   return tok_r[0].store(_g9_nat(src, *nat_args)).end(tid, bid).sink(
     arg=_nat_ki(kname, (0, 1)))
 
