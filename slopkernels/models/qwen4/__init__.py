@@ -72,6 +72,73 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
 
   packed = packed_weights(weights)
   moe_packed = {k: fp for k, w in weights.items() if w.ndim == 3 and (fp := find_packed(w, int(w.shape[-1]))) is not None}
+  # Load-time on-GPU 4-plane SoA repack for gfx900 Q6_K MoE weights (0 B permanent VRAM via bounded reusable scratch).
+  want_q6k_soa = (tgt == (9, 0, 0) and not sharded and bool(getenv("GFX900_Q6K_SOA", 1))
+                  and bool(getenv("GFX900_MOE_SWIGLU", 1)) and bool(getenv("GFX900_FAST_DEC", 1))
+                  and bool(getenv("GFX900_FAST_PREFILL", 1)) and bool(getenv("GFX900_MOE_GU_FUSE", 1))
+                  and not bool(getenv("GFX900_MOE_V3", 0)) and not bool(getenv("GFX900_MOE_DUAL_PREFILL", 0)))
+  soa_prefixes: set[str] = set()
+  if tgt == (9, 0, 0) and not sharded:
+    repack_jobs: dict[str, list[tuple[Tensor, int, int, int, bool]]] = {}
+    all_blks = list(range(c.n_blk)) + ([mtp_blk] if has_mtp else [])
+    for bi in all_blks:
+      p_i = f"blk.{bi}."
+      ks_i = (p_i + "ffn_gate_exps.weight", p_i + "ffn_up_exps.weight", p_i + "ffn_down_exps.weight")
+      if not all(k in moe_packed and k in weights for k in ks_i): continue
+      mps_i = [moe_packed[k] for k in ks_i]
+      ws_i = [weights[k] for k in ks_i]
+      if not (all(mp[0] == 14 for mp in mps_i) and all(w.uop.axis is None for w in ws_i)): continue
+      wg_i, wu_i, wd_i = ws_i
+      if not (int(wg_i.shape[2]) == 2048 and int(wg_i.shape[1]) == 512 and int(wu_i.shape[2]) == 2048 and int(wu_i.shape[1]) == 512
+              and int(wd_i.shape[1]) == 2048 and int(wd_i.shape[2]) == 512): continue
+      all_ok = True
+      layer_jobs: list[tuple[Tensor, int, int, int, bool]] = []
+      for mp_x, w_x in zip(mps_i, ws_i):
+        raw_x = mp_x[1]
+        off_x = raw_x.uop.contiguous_view_offset()
+        base_u = raw_x.uop.storage_base
+        if off_x is None or base_u.op is not Ops.BUFFER or off_x % 2 != 0:
+          all_ok = False; break
+        buf_x = base_u.buffer
+        soa_offs: set[int] = getattr(buf_x, "_q6k_soa_offs", set())
+        is_repacked = off_x in soa_offs
+        n_be = int(w_x.shape[1]) * (int(w_x.shape[2]) // 256)
+        if want_q6k_soa and not is_repacked:
+          layer_jobs.append((Tensor(base_u), off_x, n_be, int(w_x.shape[0]), False))
+        elif (not want_q6k_soa) and is_repacked:
+          layer_jobs.append((Tensor(base_u), off_x, n_be, int(w_x.shape[0]), True))
+      if all_ok:
+        if want_q6k_soa: soa_prefixes.add(p_i)
+        for job in layer_jobs:
+          repack_jobs.setdefault(job[0].device, []).append(job)
+    for d_rp, jobs in repack_jobs.items():
+      max_ce_b = 0
+      job_meta = []
+      for base_t, off_b, n_be, n_exp, rev in jobs:
+        ce = next(x for x in (64, 32, 16, 8, 4, 2, 1) if n_exp % x == 0 and (x * n_be * 210) % 16 == 0)
+        cb = ce * n_be * 210
+        max_ce_b = max(max_ce_b, cb)
+        job_meta.append((base_t, off_b, n_be, n_exp, rev, ce, cb))
+      scratch_rp = Tensor.empty(max_ce_b, dtype=dtypes.uint8, device=d_rp).realize()
+      for base_t, off_b, n_be, n_exp, rev, ce, cb in job_meta:
+        rb_base = int(base_t.numel())
+        exp_b = n_be * 210
+        k_rp = K.gfx900_q6k_repack_soa(rb_base, n_be, ce, reverse=rev)
+        k_cp = K.gfx900_copy_chunk_back(rb_base, cb)
+        scr_v = scratch_rp if cb == max_ce_b else scratch_rp[:cb].contiguous().realize()
+        for e0 in range(0, n_exp, ce):
+          off_u16 = (off_b + e0 * exp_b) // 2
+          (s_out,) = ops.run_uop(k_rp, (scr_v,), base_t, off_u16)
+          (b_out,) = ops.run_uop(k_cp, (base_t,), s_out, off_u16)
+          b_out.realize()
+        buf_x = base_t.uop.buffer
+        soa_offs = getattr(buf_x, "_q6k_soa_offs", None)
+        if soa_offs is None:
+          soa_offs = set()
+          setattr(buf_x, "_q6k_soa_offs", soa_offs)
+        if rev: soa_offs.discard(off_b)
+        else: soa_offs.add(off_b)
+      del scratch_rp
   for k, w in weights.items():
     if (k not in packed and w.ndim <= 2 and w.uop.axis is None and w.uop.op is Ops.CAST
         and w.uop.src[0].dtype in (dtypes.bfloat16, dtypes.float32) and w.uop.src[0].contiguous_view() is not None):
@@ -409,18 +476,21 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     he, rt_outs = h.unsqueeze(2), None
     mp_g, mp_u = moe_packed.get(p+"ffn_gate_exps.weight"), moe_packed.get(p+"ffn_up_exps.weight")
     wg_t, wu_t = weights[p+"ffn_gate_exps.weight"], weights[p+"ffn_up_exps.weight"]
+    use_soa = p in soa_prefixes
     moe_dual_pf = bool(getenv("GFX900_MOE_DUAL_PREFILL", 0))
     if (T_pad in (1, 2, 3) and tgt == (9, 0, 0) and getenv("GFX900_MOE_SWIGLU", 1)
         and mp_g is not None and mp_u is not None and mp_g[0] == mp_u[0] and mp_g[0] in (14, 8) and D == 2048
         and wg_t.uop.axis is None and wu_t.uop.axis is None and D <= 2048):
       h_exp_loc = int(wg_t.shape[1])
       rb_m = int(prod(int(d0) for d0 in mp_g[1].uop.max_shard_shape))
-      k_md = K.gfx900_moe_dual_swiglu(num_experts, c.num_experts_per_tok, h_exp_loc, D, mp_g[0], rb_m, T_pad)
+      k_md = K.gfx900_moe_dual_swiglu(num_experts, c.num_experts_per_tok, h_exp_loc, D, mp_g[0], rb_m, T_pad, soa=use_soa)
       (x_mid,) = ops.run_uop(k_md, (_alloc((1, T_pad, c.num_experts_per_tok, h_exp_loc), d=d_i),), mp_g[1], mp_u[1], sel, h)
-    elif (T_pad >= 512 and tgt == (9, 0, 0) and getenv("GFX900_FAST_PREFILL", 1) and mp_g is not None and mp_u is not None
-          and mp_g[0] == 14 and mp_u[0] == 14 and wg_t.uop.axis is None and wu_t.uop.axis is None
+    elif ((use_soa or T_pad >= 512) and T_pad >= 4 and tgt == (9, 0, 0) and getenv("GFX900_FAST_PREFILL", 1)
+          and mp_g is not None and mp_u is not None and mp_g[0] == 14 and mp_u[0] == 14
+          and wg_t.uop.axis is None and wu_t.uop.axis is None
           and int(wg_t.shape[2]) % 256 == 0 and int(wg_t.shape[1]) % (32 if moe_dual_pf else 128) == 0):
-      k_rt, mt_rt = K.gfx900_moe_route(T_pad * c.num_experts_per_tok, num_experts, 32)
+      bm_rt = (16 if T_pad <= 512 else 32) if use_soa else 32
+      k_rt, mt_rt = K.gfx900_moe_route(T_pad * c.num_experts_per_tok, num_experts, bm_rt)
       rt_outs = ops.run_uop(k_rt, (_alloc((T_pad * c.num_experts_per_tok,), dtypes.int32, d=d_i),
                                    _alloc((mt_rt,), dtypes.int32, d=d_i), _alloc((mt_rt,), dtypes.int32, d=d_i),
                                    _alloc((mt_rt,), dtypes.int32, d=d_i), _alloc((2,), dtypes.int32, d=d_i)), sel.flatten())
@@ -437,7 +507,15 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         else:
           r = (t.half() if want_dt == dtypes.half else t.float()).reshape(rows, cols).contiguous()
         return r.bitcast(dtypes.uint16) if (as_u16 and want_dt == dtypes.half) else r
-      if moe_dual_pf:
+      if use_soa:
+        h_in_dt = dtypes.half if h.dtype == dtypes.half else dtypes.float32
+        h_m = _moe_x_in(h, T_pad, D, h_in_dt)
+        x_mid_dt = dtypes.half
+        k_mgu = K.gfx900_moe_q6_soa(T_pad, c.num_experts_per_tok, 1, num_experts, int(wg_t.shape[1]), int(wg_t.shape[2]),
+                                    rb_g, rb_u, mt_rt, bm=bm_rt, is_down=False, x_dt=h_in_dt, out_dt=x_mid_dt)
+        (x_mid,) = ops.run_uop(k_mgu, (_alloc((1, T_pad, c.num_experts_per_tok, int(wg_t.shape[1])), x_mid_dt, d=d_i),),
+                               mp_g[1], mp_u[1], h_m, *rt_outs)
+      elif moe_dual_pf:
         hf_m = _moe_x_in(h, T_pad, D, dtypes.float32)
         k_mdu = K.gfx900_moe_q6_dual_swiglu(T_pad, c.num_experts_per_tok, num_experts, int(wg_t.shape[1]), int(wg_t.shape[2]), rb_g, rb_u, mt_rt)
         (x_mid,) = ops.run_uop(k_mdu, (_alloc((1, T_pad, c.num_experts_per_tok, int(wg_t.shape[1])), d=d_i),), mp_g[1], mp_u[1], hf_m, *rt_outs)
@@ -486,13 +564,21 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     if (T_pad in (1, 2, 3) and tgt == (9, 0, 0) and getenv("GFX900_FAST_DEC", 1) and mp_d is not None and mp_d[0] in (14, 8)
         and wd_t.uop.axis is None and int(wd_t.shape[2]) == 512 and int(wd_t.shape[1]) % 8 == 0):
       rb_d = int(prod(int(d0) for d0 in mp_d[1].uop.max_shard_shape))
-      k_mdf = K.gfx900_moe_down_fused(num_experts, c.num_experts_per_tok, int(wd_t.shape[1]), int(wd_t.shape[2]), rb_d, mp_d[0], T_pad)
+      k_mdf = K.gfx900_moe_down_fused(num_experts, c.num_experts_per_tok, int(wd_t.shape[1]), int(wd_t.shape[2]), rb_d, mp_d[0], T_pad, soa=use_soa)
       (x_down,) = ops.run_uop(k_mdf, (_alloc((1, T_pad, 1, int(wd_t.shape[1])), d=d_i),), mp_d[1], sel, probs, x_mid)
       ep_red = True
-    elif (T_pad >= 512 and tgt == (9, 0, 0) and getenv("GFX900_FAST_PREFILL", 1) and mp_d is not None and mp_d[0] == 14
+    elif ((use_soa or T_pad >= 512) and T_pad >= 4 and tgt == (9, 0, 0) and getenv("GFX900_FAST_PREFILL", 1) and mp_d is not None and mp_d[0] == 14
           and wd_t.uop.axis is None and int(wd_t.shape[1]) % 128 == 0 and int(wd_t.shape[2]) % 256 == 0 and rt_outs is not None):
       rb_d = int(prod(int(d0) for d0 in mp_d[1].uop.max_shard_shape))
-      if getenv("GFX900_MOE_V3", 0):
+      if use_soa:
+        xm_dt = dtypes.half if x_mid.dtype == dtypes.half else dtypes.float32
+        k_md = K.gfx900_moe_q6_soa(T_pad, c.num_experts_per_tok, c.num_experts_per_tok, num_experts,
+                                   int(wd_t.shape[1]), int(wd_t.shape[2]), rb_d, rb_d, mt_rt, bm=bm_rt, is_down=True, x_dt=xm_dt, out_dt=dtypes.float32)
+        if x_mid.dtype == xm_dt and x_mid.uop.has_buffer_identity(after_ok=True):
+          xm_in = x_mid.reshape(T_pad * c.num_experts_per_tok, int(wd_t.shape[2]))
+        else:
+          xm_in = (x_mid.half() if xm_dt == dtypes.half else x_mid.float()).reshape(T_pad * c.num_experts_per_tok, int(wd_t.shape[2])).contiguous()
+      elif getenv("GFX900_MOE_V3", 0):
         k_md = K.gfx900_moe_q6_bn128_v3(T_pad, c.num_experts_per_tok, c.num_experts_per_tok, num_experts,
                                         int(wd_t.shape[1]), int(wd_t.shape[2]), rb_d, mt_rt)
         if x_mid.dtype == dtypes.uint16 and x_mid.uop.has_buffer_identity(after_ok=True):
@@ -587,7 +673,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
                                    qkvg, cw_s, start_pos, T)
           if (tgt == (9, 0, 0) and getenv("GFX900_GDN_CHUNKED", 1) and T_pad >= 32 and T_pad % 16 == 0
               and c.head_k_dim == 128 and c.head_v_dim % 32 == 0):
-            k_gdc = QK.gfx900_gdn_chunked(c.n_k_heads, c.n_v_heads, c.head_k_dim, c.head_v_dim, T_pad)
+            k_gdc = (QK.gfx900_gdn_chunked_fp16 if getenv("GFX900_GDN_FP16", 1) else QK.gfx900_gdn_chunked)(c.n_k_heads, c.n_v_heads, c.head_k_dim, c.head_v_dim, T_pad)
             core, _ = ops.run_uop(k_gdc, (_alloc((1, c.n_v_heads, T_pad, c.head_v_dim), d=d_i), bank.rec_states[i]),
                                   q, k, v, beta, alpha, start_pos, T)
           else:

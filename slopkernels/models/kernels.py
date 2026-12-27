@@ -921,7 +921,7 @@ def gfx900_dual_quant_gemv(out_features:int, in_features:int, qt0:int, raw_bytes
   return tok_r[0].store(_g9_nat(src, *cargs)).end(tid, bid).sink(arg=KernelInfo(name=kname, opts_to_apply=()))
 
 @functools.cache
-def gfx900_moe_dual_swiglu(num_experts:int, topk:int, out_features:int, in_features:int, qt:int, raw_bytes:int, T_pad:int=1) -> UOp:
+def gfx900_moe_dual_swiglu(num_experts:int, topk:int, out_features:int, in_features:int, qt:int, raw_bytes:int, T_pad:int=1, *, soa:bool=False) -> UOp:
   # Vega 10 VDR=4 Q6_K / Q8_0 fused MoE gate + up + SwiGLU (supports T_pad in (1, 2, 3)!)
   from slopkernels.src.amd_gguf import Q6_K, Q8_0
   assert qt in (Q6_K, Q8_0) and in_features == 2048 and out_features % 4 == 0 and 1 <= T_pad <= 3
@@ -952,13 +952,26 @@ def gfx900_moe_dual_swiglu(num_experts:int, topk:int, out_features:int, in_featu
   if qt == Q6_K:
     sc_bi = "_h2 _sc = __builtin_bit_cast(_h2, 0x28002800u), _bi = __builtin_bit_cast(_h2, 0xd020d020u);"
     pre = "int _sb = _l >> 3, _l8 = _l & 7; int _nh = _l8 >> 2, _l4 = _l8 & 3; int _xbase = _sb * 128 + _nh * 64 + _l4 * 4;"
-    pass_body = f"""
+    n_sb_d = in_features // 256
+    n_be_d = out_features * n_sb_d
+    if soa:
+      q6_load = f"""
+        const unsigned short* _eb = ((_p == 0) ? _rg : _ru) + (long long)__builtin_amdgcn_readfirstlane(_exp) * {exp_u16};
+        int _blk = _row * {n_sb_d} + _sb;
+        float _d = (float)__builtin_bit_cast(_Float16, _eb[{n_be_d * 104} + _blk]) * 32.0f;
+        _u2 _sc2 = *(const _u2a*)(_eb + {n_be_d * 96} + _blk * 8 + _nh * 4);
+        _u2 _wl0 = *(const _u2a*)(_eb + _blk * 64 + _nh * 32 + _l4 * 4);
+        _u2 _wl1 = *(const _u2a*)(_eb + _blk * 64 + _nh * 32 + 16 + _l4 * 4);
+        _u2 _wh  = *(const _u2a*)(_eb + {n_be_d * 64} + _blk * 32 + _nh * 16 + _l4 * 4);"""
+    else:
+      q6_load = """
         const unsigned short* _rp = ((_p == 0) ? _rg : _ru) + _roff + _sb * 105;
         float _d = (float)__builtin_bit_cast(_Float16, _rp[104]) * 32.0f;
         _u2 _sc2 = *(const _u2*)(_rp + 96 + _nh * 4);
         _u2 _wl0 = *(const _u2*)(_rp + _nh * 32 + _l4 * 4);
         _u2 _wl1 = *(const _u2*)(_rp + _nh * 32 + 16 + _l4 * 4);
-        _u2 _wh  = *(const _u2*)(_rp + 64 + _nh * 16 + _l4 * 4);
+        _u2 _wh  = *(const _u2*)(_rp + 64 + _nh * 16 + _l4 * 4);"""
+    pass_body = f"""{q6_load}
         int _sh = (_l4 >> 1) * 8;
         float _ss[4] = {{ (float)(signed char)(_sc2.x >> _sh) * _d, (float)(signed char)(_sc2.x >> (_sh + 16)) * _d,
                           (float)(signed char)(_sc2.y >> _sh) * _d, (float)(signed char)(_sc2.y >> (_sh + 16)) * _d }};
@@ -993,6 +1006,7 @@ def gfx900_moe_dual_swiglu(num_experts:int, topk:int, out_features:int, in_featu
           _tot = __builtin_fmaf((float)_ha[0] + (float)_ha[1], _d, _tot); }}"""
   src = f"""({{ typedef decltype(__builtin_amdgcn_cvt_pkrtz(0.0f, 0.0f)) _h2;
     typedef unsigned int _u2 __attribute__((ext_vector_type(2), aligned(2)));
+    typedef unsigned int _u2a __attribute__((ext_vector_type(2), aligned(8)));
     typedef unsigned int _u4 __attribute__((ext_vector_type(4), aligned(2)));
     typedef float _f4 __attribute__((ext_vector_type(4)));
     const unsigned short* _rg = (const unsigned short*)(@0@); const unsigned short* _ru = (const unsigned short*)(@1@);
@@ -1020,12 +1034,12 @@ def gfx900_moe_dual_swiglu(num_experts:int, topk:int, out_features:int, in_featu
         _res[_p] = _tot + __builtin_bit_cast(float, _hi); }}
       if (_l == 0) _out[_tes * {out_features} + _row] = (_res[0] / (1.0f + __builtin_amdgcn_exp2f(-_res[0] * 1.4426950408889634f))) * _res[1]; }} 0; }})"""
   tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
-  kname = "gfx900_moe_dual_swiglu" if (qt == Q6_K and T_pad == 1) else f"gfx900_moe_dual_swiglu_q{qt}_t{T_pad}"
+  kname = ("gfx900_moe_dual_swiglu" if (qt == Q6_K and T_pad == 1) else f"gfx900_moe_dual_swiglu_q{qt}_t{T_pad}") + ("_soa" if soa else "")
   return tok_r[0].store(_g9_nat(src, raw_g[0], raw_u[0], sel[0, 0, 0], x[0, 0, 0], out[0, 0, 0, 0], bid, tid)).end(tid, bid).sink(
     arg=KernelInfo(name=kname, opts_to_apply=()))
 
 @functools.cache
-def gfx900_moe_down_fused(num_experts:int, topk:int, out_features:int, in_features:int, raw_bytes:int, qt:int=14, T_pad:int=1) -> UOp:
+def gfx900_moe_down_fused(num_experts:int, topk:int, out_features:int, in_features:int, raw_bytes:int, qt:int=14, T_pad:int=1, *, soa:bool=False) -> UOp:
   # Fused Q6_K / Q8_0 MoE down + probs weighted sum -> (1, T_pad, 1, out_features): LDS caches all T_pad * topk x_mid vectors once/WG!
   from slopkernels.src.amd_gguf import Q6_K, Q8_0
   assert qt in (Q6_K, Q8_0) and in_features == 512 and out_features % 8 == 0 and 1 <= T_pad <= 3
@@ -1045,13 +1059,26 @@ def gfx900_moe_down_fused(num_experts:int, topk:int, out_features:int, in_featur
   if qt == Q6_K:
     sc_bi = "_h2 _sc = __builtin_bit_cast(_h2, 0x28002800u), _bi = __builtin_bit_cast(_h2, 0xd020d020u);"
     pre = "int _sb = _sub >> 4, _l16 = _sub & 15; int _nh = _l16 >> 3, _l4 = _l16 & 7; int _sh = (_l4 >> 2) * 8; int _xoff_e = _sb * 128 + _nh * 64 + _l4 * 2;"
-    exp_body = f"""
+    n_sb_df = in_features // 256
+    n_be_df = out_features * n_sb_df
+    if soa:
+      df_load = f"""
+        const unsigned short* _eb = _raw + (long long)_exp * {exp_u16};
+        int _blk = _row * {n_sb_df} + _sb;
+        float _d = (float)__builtin_bit_cast(_Float16, _eb[{n_be_df * 104} + _blk]) * 32.0f * _pw;
+        _u2 _sc2 = *(const _u2a*)(_eb + {n_be_df * 96} + _blk * 8 + _nh * 4);
+        unsigned int _wl0 = *(const unsigned int*)(_eb + _blk * 64 + _nh * 32 + _l4 * 2);
+        unsigned int _wl1 = *(const unsigned int*)(_eb + _blk * 64 + _nh * 32 + 16 + _l4 * 2);
+        unsigned int _wh  = *(const unsigned int*)(_eb + {n_be_df * 64} + _blk * 32 + _nh * 16 + _l4 * 2);"""
+    else:
+      df_load = f"""
         const unsigned short* _rp = _raw + (long long)_exp * {exp_u16} + _row_off + _sb * 105;
         float _d = (float)__builtin_bit_cast(_Float16, _rp[104]) * 32.0f * _pw;
         _u2 _sc2 = *(const _u2*)(_rp + 96 + _nh * 4);
         unsigned int _wl0 = *(const _u1*)(_rp + _nh * 32 + _l4 * 2);
         unsigned int _wl1 = *(const _u1*)(_rp + _nh * 32 + 16 + _l4 * 2);
-        unsigned int _wh  = *(const _u1*)(_rp + 64 + _nh * 16 + _l4 * 2);
+        unsigned int _wh  = *(const _u1*)(_rp + 64 + _nh * 16 + _l4 * 2);"""
+    exp_body = f"""{df_load}
         unsigned int _qs[4] = {{
           (_wl0 & 0x0f0f0f0fu) | ((_wh & 0x03030303u) << 4),
           (_wl1 & 0x0f0f0f0fu) | (((_wh >> 2) & 0x03030303u) << 4),
@@ -1086,6 +1113,7 @@ def gfx900_moe_down_fused(num_experts:int, topk:int, out_features:int, in_featur
   src = f"""({{ typedef decltype(__builtin_amdgcn_cvt_pkrtz(0.0f, 0.0f)) _h2;
     typedef unsigned int _u1 __attribute__((aligned(2)));
     typedef unsigned int _u2 __attribute__((ext_vector_type(2), aligned(2)));
+    typedef unsigned int _u2a __attribute__((ext_vector_type(2), aligned(8)));
     typedef unsigned int _u4 __attribute__((ext_vector_type(4), aligned(2)));
     typedef float _f4 __attribute__((ext_vector_type(4)));
     const unsigned short* _raw = (const unsigned short*)(@0@);
@@ -1118,7 +1146,7 @@ def gfx900_moe_down_fused(num_experts:int, topk:int, out_features:int, in_featur
       _acc += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _acc), 0x041f));
       if (_sub == 0) _out[_t * {out_features} + _row] = _acc; }} 0; }})"""
   tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
-  kname = "gfx900_moe_down_fused" if (qt == Q6_K and T_pad == 1) else f"gfx900_moe_down_fused_q{qt}_t{T_pad}"
+  kname = ("gfx900_moe_down_fused" if (qt == Q6_K and T_pad == 1) else f"gfx900_moe_down_fused_q{qt}_t{T_pad}") + ("_soa" if soa else "")
   return tok_r[0].store(_g9_nat(src, raw[0], sel[0, 0, 0], probs[0, 0, 0], x[0, 0, 0, 0], out[0, 0, 0, 0], bid, tid)).end(tid, bid).sink(
     arg=KernelInfo(name=kname, opts_to_apply=()))
 
@@ -1513,6 +1541,429 @@ def gfx900_moe_q6_gu_swiglu(M_tok:int, topk:int, E:int, N:int, K:int, rb_g:int, 
   return tok_r[0].store(_g9_nat(src, raw_g[0], raw_u[0], x[0, 0], tok_idx[0], tile_exp[0], tile_off[0], tile_cnt[0], total_tiles[0],
                                 out[0, 0, 0, 0], bid, tid, *dt_tags)).end(tid, bid).sink(
     arg=KernelInfo(name="gfx900_moe_q6_gu_swiglu", opts_to_apply=()))
+
+@functools.cache
+def gfx900_q6k_repack_soa(rb_total:int, n_blks_exp:int, chunk_e:int, *, reverse:bool=False) -> UOp:
+  # Per-expert 4-plane SoA repack for 3D Q6_K MoE tensors [E, N, K] (same total bytes = E * n_blks_exp * 210):
+  #   Plane 0 (ql):     offset 0,                n_blks_exp * 128 B (64 u16/blk, 128B-aligned)
+  #   Plane 1 (qh):     offset n_blks_exp * 128, n_blks_exp *  64 B (32 u16/blk,  64B-aligned)
+  #   Plane 2 (scales): offset n_blks_exp * 192, n_blks_exp *  16 B ( 8 u16/blk,  16B-aligned)
+  #   Plane 3 (d):      offset n_blks_exp * 208, n_blks_exp *   2 B ( 1 u16/blk,   2B-aligned)
+  # Repacks `chunk_e` experts starting at uint16 offset `off_u16` (= byte_off // 2) from `src` -> `dst` (bounded reusable scratch).
+  exp_b = n_blks_exp * 210
+  exp_u16 = n_blks_exp * 105
+  dst = _p(0, (chunk_e * exp_b,), dtypes.uint8)
+  src_t = _p(1, (rb_total,), dtypes.uint8)
+  off_u16_v = _v(2, "repack_off_u16")
+  total_blks = chunk_e * n_blks_exp
+  n_wg = min(total_blks, 16384)
+  max_iters = (total_blks + n_wg - 1) // n_wg
+  bid, tid = UOp.range(n_wg, 0, AxisType.GLOBAL), UOp.range(128, 1, AxisType.LOCAL)
+  if not reverse:
+    body = f"""
+      unsigned short _val = _src[(long long)_e * {exp_u16} + (long long)_b * 105 + _tid];
+      unsigned short* _de = _dst + (long long)_e * {exp_u16};
+      if (_tid < 64) _de[(long long)_b * 64 + _tid] = _val;
+      else if (_tid < 96) _de[(long long){n_blks_exp} * 64 + (long long)_b * 32 + (_tid - 64)] = _val;
+      else if (_tid < 104) _de[(long long){n_blks_exp} * 96 + (long long)_b * 8 + (_tid - 96)] = _val;
+      else _de[(long long){n_blks_exp} * 104 + _b] = _val;"""
+  else:
+    body = f"""
+      const unsigned short* _se = _src + (long long)_e * {exp_u16};
+      unsigned short _val;
+      if (_tid < 64) _val = _se[(long long)_b * 64 + _tid];
+      else if (_tid < 96) _val = _se[(long long){n_blks_exp} * 64 + (long long)_b * 32 + (_tid - 64)];
+      else if (_tid < 104) _val = _se[(long long){n_blks_exp} * 96 + (long long)_b * 8 + (_tid - 96)];
+      else _val = _se[(long long){n_blks_exp} * 104 + _b];
+      _dst[(long long)_e * {exp_u16} + (long long)_b * 105 + _tid] = _val;"""
+  c_src = f"""({{
+    unsigned short* __restrict__ _dst = (unsigned short*)(@0@);
+    const unsigned short* __restrict__ _src = (const unsigned short*)(@1@) + (long long)(unsigned int)(int)(@2@);
+    int _bid = (int)(@3@), _tid = (int)(@4@);
+    if (_tid < 105) {{
+      for (int _it = 0; _it < {max_iters}; ++_it) {{
+        int _w = _bid + _it * {n_wg};
+        if (_w >= {total_blks}) break;
+        int _e = _w / {n_blks_exp}, _b = _w % {n_blks_exp};
+        {body} }} }}
+    0; }})"""
+  tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+  return tok_r[0].store(_g9_nat(c_src, dst[0], src_t[0], off_u16_v, bid, tid)).end(tid, bid).sink(
+    arg=KernelInfo(name="gfx900_q6k_repack_soa_rev" if reverse else "gfx900_q6k_repack_soa", opts_to_apply=()))
+
+@functools.cache
+def gfx900_copy_chunk_back(rb_total:int, chunk_b:int) -> UOp:
+  # Fast vectorized 16B copy of `chunk_b` bytes from scratch -> dst at uint16 offset `off_u16` (= byte_off // 2).
+  assert chunk_b % 16 == 0
+  dst = _p(0, (rb_total,), dtypes.uint8)
+  src_t = _p(1, (chunk_b,), dtypes.uint8)
+  off_u16_v = _v(2, "copy_off_u16")
+  n_u4 = chunk_b // 16
+  n_wg = min((n_u4 + 255) // 256, 4096)
+  max_iters = (n_u4 + n_wg * 256 - 1) // (n_wg * 256)
+  bid, tid = UOp.range(n_wg, 0, AxisType.GLOBAL), UOp.range(256, 1, AxisType.LOCAL)
+  c_src = f"""({{
+    typedef unsigned int _u4 __attribute__((ext_vector_type(4), aligned(2)));
+    typedef unsigned int _u4a __attribute__((ext_vector_type(4), aligned(16)));
+    unsigned char* __restrict__ _dst = (unsigned char*)(@0@) + ((long long)(unsigned int)(int)(@2@) << 1);
+    const _u4a* __restrict__ _src = (const _u4a*)(@1@);
+    int _bid = (int)(@3@), _tid = (int)(@4@);
+    for (int _it = 0; _it < {max_iters}; ++_it) {{
+      int _i = (_bid + _it * {n_wg}) * 256 + _tid;
+      if (_i >= {n_u4}) break;
+      *(_u4*)(_dst + (long long)_i * 16) = _src[_i]; }}
+    0; }})"""
+  tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+  return tok_r[0].store(_g9_nat(c_src, dst[0], src_t[0], off_u16_v, bid, tid)).end(tid, bid).sink(
+    arg=KernelInfo(name="gfx900_copy_chunk_back", opts_to_apply=()))
+
+@functools.cache
+def gfx900_moe_q6_soa(M_tok:int, topk:int, x_slots:int, E:int, N:int, K:int, rb_0:int, rb_1:int, mt:int, *,
+                      bm:int=16, is_down:bool=False, x_dt:DType=dtypes.half, out_dt:DType=dtypes.half) -> UOp:
+  # Vega 10 Prefill v5 4-Plane SoA Interleaved Dual-X Shared-Y Q6_K MoE Kernel:
+  # - Unified for BOTH Fused Gate+Up+SwiGLU (is_down=False, BN=64, Dual-X={up,gate}) AND Down (is_down=True, BN=128, Dual-X={slab0,slab1})!
+  # - SGPR 64-bit saddr global loads + pinned _tid prevent LLVM VGPR hoisting:
+  #   bm=16: <=84 VGPRs (3 WGs/CU = +50% occupancy!), 18,752 B LDS, 0 B spills, dynamic nc_act=1..4.
+  #   bm=32: <=120 VGPRs (2 WGs/CU), 20,864 B LDS, 0 B spills, dynamic nc_act=1..8.
+  # - 100% coalesced 4-plane SoA global loads (ql/qh/sc/d) + 1-cycle DPP broadcast for d/sc/qh + exact Q6_K FP16 dequant + ds_read_b128!
+  assert bm in (16, 32) and K % 256 == 0 and x_slots in (1, topk) and x_dt in (dtypes.half, dtypes.float32) and out_dt in (dtypes.half, dtypes.float32)
+  BN = 128 if is_down else 64
+  assert N % BN == 0
+  tok_tot, x_rows, x_share = M_tok * topk, M_tok * x_slots, topk // x_slots
+  n_nt, n_sb = N // BN, K // 256
+  n_blks_exp = N * n_sb
+  exp_b = n_blks_exp * 210
+  nc_max = bm // 4
+  max_work = mt * n_nt
+  n_wg = min(max_work, 256)
+  max_iters = (max_work + n_wg - 1) // n_wg
+  bid, tid = UOp.range(n_wg, 0, AxisType.GLOBAL), UOp.range(256, 1, AxisType.LOCAL)
+  out = _p(0, (1, M_tok, topk, N), out_dt)
+  if is_down:
+    raw0 = _p(1, (rb_0,), dtypes.uint8)
+    x = _p(2, (x_rows, K), x_dt)
+    tok_idx, tile_exp = _p(3, (tok_tot,), dtypes.int32), _p(4, (mt,), dtypes.int32)
+    tile_off, tile_cnt, total_tiles = _p(5, (mt,), dtypes.int32), _p(6, (mt,), dtypes.int32), _p(7, (2,), dtypes.int32)
+    p_off = 0
+  else:
+    raw0, raw1 = _p(1, (rb_0,), dtypes.uint8), _p(2, (rb_1,), dtypes.uint8)
+    x = _p(3, (x_rows, K), x_dt)
+    tok_idx, tile_exp = _p(4, (tok_tot,), dtypes.int32), _p(5, (mt,), dtypes.int32)
+    tile_off, tile_cnt, total_tiles = _p(6, (mt,), dtypes.int32), _p(7, (mt,), dtypes.int32), _p(8, (2,), dtypes.int32)
+    p_off = 1
+
+  if x_dt == dtypes.half:
+    x_ptr_decl = f"const unsigned int* __restrict__ _x = (const unsigned int*)(@{1 + p_off}@);"
+    def _load_y_sub(sub_k_expr:str) -> str:
+      l1 = f"""
+        {{ int _tv = _tid; asm volatile("" : "+v"(_tv));
+          int _t = _tv & 15, _r0 = _tv >> 4;
+          int _xr0 = _il[_r0] / {x_share};
+          _u2 _y0 = (_r0 < _cnt) ? *(const _u2a*)(_x + (long long)_xr0 * {K // 2} + ({sub_k_expr}) * 32 + _t * 2) : (_u2){{0u, 0u}};
+          _ty.h2[_r0 * 16 + _t] = _y0;"""
+      if bm == 32:
+        l1 += f"""
+          if (_cnt > 16) {{
+            int _r1 = _r0 + 16;
+            int _xr1 = _il[_r1] / {x_share};
+            _u2 _y1 = (_r1 < _cnt) ? *(const _u2a*)(_x + (long long)_xr1 * {K // 2} + ({sub_k_expr}) * 32 + _t * 2) : (_u2){{0u, 0u}};
+            _ty.h2[_r1 * 16 + _t] = _y1; }}"""
+      return l1 + " }"
+  else:
+    x_ptr_decl = f"const float* __restrict__ _x = (const float*)(@{1 + p_off}@);"
+    def _load_y_sub(sub_k_expr:str) -> str:
+      l1 = f"""
+        {{ int _tv = _tid; asm volatile("" : "+v"(_tv));
+          int _t = _tv & 15, _r0 = _tv >> 4;
+          int _xr0 = _il[_r0] / {x_share};
+          _u2 _y0 = {{0u, 0u}};
+          if (_r0 < _cnt) {{
+            _f4 _xf = *(const _f4*)(_x + (long long)_xr0 * {K} + ({sub_k_expr}) * 64 + _t * 4);
+            _y0 = (_u2){{ __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_xf.x, _xf.y)),
+                          __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_xf.z, _xf.w)) }}; }}
+          _ty.h2[_r0 * 16 + _t] = _y0;"""
+      if bm == 32:
+        l1 += f"""
+          if (_cnt > 16) {{
+            int _r1 = _r0 + 16;
+            int _xr1 = _il[_r1] / {x_share};
+            _u2 _y1 = {{0u, 0u}};
+            if (_r1 < _cnt) {{
+              _f4 _xf1 = *(const _f4*)(_x + (long long)_xr1 * {K} + ({sub_k_expr}) * 64 + _t * 4);
+              _y1 = (_u2){{ __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_xf1.x, _xf1.y)),
+                            __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_xf1.z, _xf1.w)) }}; }}
+            _ty.h2[_r1 * 16 + _t] = _y1; }}"""
+      return l1 + " }"
+
+  def _unpack_x(sub_c:int, dpp_sc:int, dpp_qh:int) -> str:
+    qh_expr0 = f"__builtin_amdgcn_update_dpp(_qh0[_idx], _qh0[_idx], {dpp_qh}, 0xf, 0xf, false)" if dpp_qh else "_qh0[_idx]"
+    qh_expr1 = f"__builtin_amdgcn_update_dpp(_qh1[_idx], _qh1[_idx], {dpp_qh}, 0xf, 0xf, false)" if dpp_qh else "_qh1[_idx]"
+    if sub_c == 0:
+      q0_expr = "(_ql0[_idx] & 0x0F0F0F0Fu) | (((unsigned int)_qhd0 << _sh0) & 0x30303030u)"
+      q1_expr = "(_ql1[_idx] & 0x0F0F0F0Fu) | (((unsigned int)_qhd1 << _sh0) & 0x30303030u)"
+    else:
+      q0_expr = "((_ql0[_idx] >> 4) & 0x0F0F0F0Fu) | (((unsigned int)_qhd0 >> _sh1) & 0x30303030u)"
+      q1_expr = "((_ql1[_idx] >> 4) & 0x0F0F0F0Fu) | (((unsigned int)_qhd1 >> _sh1) & 0x30303030u)"
+    return f"""
+        {{ int _tv = _tid; asm volatile("" : "+v"(_tv));
+          unsigned int _t = (unsigned int)(_tv & 15), _r0 = (unsigned int)(_tv >> 4);
+          unsigned int _sh1 = (_t & 8u) >> 2, _sh0 = 4u - _sh1;
+          unsigned int _scb = _t >> 2;
+          unsigned int _sps = _scb | ((_scb + 4u) << 8);
+          unsigned int _dst_b = _t * 65u + _r0;
+          _h2 _m1152 = __builtin_bit_cast(_h2, 0xe480e480u);
+          _h2 _sc6 = __builtin_bit_cast(_h2, 0x28002800u), _bi6 = __builtin_bit_cast(_h2, 0xd020d020u);
+          _Pragma("unroll") for (int _b = 0; _b < 4; _b += 2) {{
+            _h2 _d0 = (_b == 0) ? _d0_01 : _d0_23;
+            _h2 _d1 = (_b == 0) ? _d1_01 : _d1_23;
+            unsigned int _sa0 = (unsigned int)__builtin_amdgcn_mov_dpp((int)_sc0[_b+0], {dpp_sc}, 0xf, 0xf, true);
+            unsigned int _sa1 = (unsigned int)__builtin_amdgcn_mov_dpp((int)_sc0[_b+1], {dpp_sc}, 0xf, 0xf, true);
+            unsigned int _p0 = __builtin_amdgcn_perm(_sa1, _sa0, _sps) ^ 0x00008080u;
+            _h2 _sc0p = _d0 * (__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _p0, 0x05010500u)) + _m1152);
+            unsigned int _sb0 = (unsigned int)__builtin_amdgcn_mov_dpp((int)_sc1[_b+0], {dpp_sc}, 0xf, 0xf, true);
+            unsigned int _sb1 = (unsigned int)__builtin_amdgcn_mov_dpp((int)_sc1[_b+1], {dpp_sc}, 0xf, 0xf, true);
+            unsigned int _p1 = __builtin_amdgcn_perm(_sb1, _sb0, _sps) ^ 0x00008080u;
+            _h2 _sc1p = _d1 * (__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _p1, 0x05010500u)) + _m1152);
+            unsigned int _sc0u = __builtin_bit_cast(unsigned int, _sc0p);
+            unsigned int _sc1u = __builtin_bit_cast(unsigned int, _sc1p);
+            _Pragma("unroll") for (int _k = 0; _k < 2; ++_k) {{
+              int _idx = _b + _k;
+              unsigned int _s0h = (_k == 0) ? ((_sc0u & 0xFFFFu) | ((_sc0u & 0xFFFFu) << 16)) : ((_sc0u >> 16) | (_sc0u & 0xFFFF0000u));
+              unsigned int _s1h = (_k == 0) ? ((_sc1u & 0xFFFFu) | ((_sc1u & 0xFFFFu) << 16)) : ((_sc1u >> 16) | (_sc1u & 0xFFFF0000u));
+              _h2 _s0 = __builtin_bit_cast(_h2, _s0h), _s1 = __builtin_bit_cast(_h2, _s1h);
+              int _qhd0 = {qh_expr0};
+              unsigned int _q0 = {q0_expr};
+              _h2 _h0a = __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _q0, 0x05010500u)), _sc6, _bi6) * _s0;
+              _h2 _h0b = __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _q0, 0x05030502u)), _sc6, _bi6) * _s0;
+              int _qhd1 = {qh_expr1};
+              unsigned int _q1 = {q1_expr};
+              _h2 _h1a = __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _q1, 0x05010500u)), _sc6, _bi6) * _s1;
+              _h2 _h1b = __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _q1, 0x05030502u)), _sc6, _bi6) * _s1;
+              _tx[_dst_b + (unsigned int)(_idx * 16)] = (_u4){{
+                __builtin_bit_cast(unsigned int, _h0a), __builtin_bit_cast(unsigned int, _h0b),
+                __builtin_bit_cast(unsigned int, _h1a), __builtin_bit_cast(unsigned int, _h1b) }}; }} }} }}"""
+
+  def _fma_step() -> str:
+    def _fma_nc(nc:int) -> str:
+      inner = ""
+      for c in range(nc):
+        inner += f"""
+            {{ _u4 _yv = _ty.v4[({c} * 4 + _w) * 8 + _k4];
+              unsigned int _yx = _yv.x, _yy = _yv.y, _yz = _yv.z, _yw = _yv.w;
+              _a0[{c}] = __builtin_elementwise_fma(_u0, __builtin_bit_cast(_h2, _yx), _a0[{c}]); _a1[{c}] = __builtin_elementwise_fma(_g0, __builtin_bit_cast(_h2, _yx), _a1[{c}]);
+              _a0[{c}] = __builtin_elementwise_fma(_u1, __builtin_bit_cast(_h2, _yy), _a0[{c}]); _a1[{c}] = __builtin_elementwise_fma(_g1, __builtin_bit_cast(_h2, _yy), _a1[{c}]);
+              _a0[{c}] = __builtin_elementwise_fma(_u2, __builtin_bit_cast(_h2, _yz), _a0[{c}]); _a1[{c}] = __builtin_elementwise_fma(_g2, __builtin_bit_cast(_h2, _yz), _a1[{c}]);
+              _a0[{c}] = __builtin_elementwise_fma(_u3, __builtin_bit_cast(_h2, _yw), _a0[{c}]); _a1[{c}] = __builtin_elementwise_fma(_g3, __builtin_bit_cast(_h2, _yw), _a1[{c}]); }}"""
+      return f"""
+        _Pragma("unroll 1") for (int _k4 = 0; _k4 < 8; ++_k4) {{
+          _u4 _x01 = _tx[(2 * _k4 + 0) * 65 + _l];
+          _u4 _x23 = _tx[(2 * _k4 + 1) * 65 + _l];
+          unsigned int _x0x = _x01.x, _x0y = _x01.y, _x0z = _x01.z, _x0w = _x01.w;
+          unsigned int _x2x = _x23.x, _x2y = _x23.y, _x2z = _x23.z, _x2w = _x23.w;
+          _h2 _u0 = __builtin_bit_cast(_h2, _x0x), _u1 = __builtin_bit_cast(_h2, _x0y);
+          _h2 _g0 = __builtin_bit_cast(_h2, _x0z), _g1 = __builtin_bit_cast(_h2, _x0w);
+          _h2 _u2 = __builtin_bit_cast(_h2, _x2x), _u3 = __builtin_bit_cast(_h2, _x2y);
+          _h2 _g2 = __builtin_bit_cast(_h2, _x2z), _g3 = __builtin_bit_cast(_h2, _x2w);
+          {inner} }}"""
+    if bm == 16:
+      return f"""
+        __builtin_amdgcn_s_barrier();
+        {{ int _tv = _tid; asm volatile("" : "+v"(_tv));
+          int _l = _tv & 63, _w = _tv >> 6;
+          if (_cnt > 8) {{ {_fma_nc(4)} }} else if (_cnt > 4) {{ {_fma_nc(2)} }} else {{ {_fma_nc(1)} }} }}
+        __builtin_amdgcn_s_barrier();"""
+    else:
+      return f"""
+        __builtin_amdgcn_s_barrier();
+        {{ int _tv = _tid; asm volatile("" : "+v"(_tv));
+          int _l = _tv & 63, _w = _tv >> 6;
+          if (_cnt > 16) {{
+            _Pragma("unroll 1") for (int _k4 = 0; _k4 < 8; ++_k4) {{
+              _u4 _x01 = _tx[(2 * _k4 + 0) * 65 + _l];
+              _u4 _x23 = _tx[(2 * _k4 + 1) * 65 + _l];
+              unsigned int _x0x = _x01.x, _x0y = _x01.y, _x0z = _x01.z, _x0w = _x01.w;
+              unsigned int _x2x = _x23.x, _x2y = _x23.y, _x2z = _x23.z, _x2w = _x23.w;
+              _h2 _u0 = __builtin_bit_cast(_h2, _x0x), _u1 = __builtin_bit_cast(_h2, _x0y);
+              _h2 _g0 = __builtin_bit_cast(_h2, _x0z), _g1 = __builtin_bit_cast(_h2, _x0w);
+              _h2 _u2 = __builtin_bit_cast(_h2, _x2x), _u3 = __builtin_bit_cast(_h2, _x2y);
+              _h2 _g2 = __builtin_bit_cast(_h2, _x2z), _g3 = __builtin_bit_cast(_h2, _x2w);
+              _Pragma("unroll") for (int _c = 0; _c < 8; ++_c) {{
+                if (_c < _nc) {{
+                  _u4 _yv = _ty.v4[(_c * 4 + _w) * 8 + _k4];
+                  unsigned int _yx = _yv.x, _yy = _yv.y, _yz = _yv.z, _yw = _yv.w;
+                  _a0[_c] = __builtin_elementwise_fma(_u0, __builtin_bit_cast(_h2, _yx), _a0[_c]);
+                  _a1[_c] = __builtin_elementwise_fma(_g0, __builtin_bit_cast(_h2, _yx), _a1[_c]);
+                  _a0[_c] = __builtin_elementwise_fma(_u1, __builtin_bit_cast(_h2, _yy), _a0[_c]);
+                  _a1[_c] = __builtin_elementwise_fma(_g1, __builtin_bit_cast(_h2, _yy), _a1[_c]);
+                  _a0[_c] = __builtin_elementwise_fma(_u2, __builtin_bit_cast(_h2, _yz), _a0[_c]);
+                  _a1[_c] = __builtin_elementwise_fma(_g2, __builtin_bit_cast(_h2, _yz), _a1[_c]);
+                  _a0[_c] = __builtin_elementwise_fma(_u3, __builtin_bit_cast(_h2, _yw), _a0[_c]);
+                  _a1[_c] = __builtin_elementwise_fma(_g3, __builtin_bit_cast(_h2, _yw), _a1[_c]); }} }} }}
+          }} else if (_cnt > 8) {{ {_fma_nc(4)} }} else {{ {_fma_nc(2)} }} }}
+        __builtin_amdgcn_s_barrier();"""
+
+  def _flush_acc() -> str:
+    return f"""
+        _Pragma("unroll") for (int _c = 0; _c < {nc_max}; ++_c) {{
+          unsigned int _hu0 = __builtin_bit_cast(unsigned int, _a0[_c]);
+          unsigned int _hu1 = __builtin_bit_cast(unsigned int, _a1[_c]);
+          asm("v_mad_mix_f32 %0, %1, 1.0, %0 op_sel_hi:[1,0,0]" : "+v"(_s0[_c]) : "v"(_hu0));
+          asm("v_mad_mix_f32 %0, %1, 1.0, %0 op_sel:[1,0,0] op_sel_hi:[1,0,0]" : "+v"(_s0[_c]) : "v"(_hu0));
+          asm("v_mad_mix_f32 %0, %1, 1.0, %0 op_sel_hi:[1,0,0]" : "+v"(_s1[_c]) : "v"(_hu1));
+          asm("v_mad_mix_f32 %0, %1, 1.0, %0 op_sel:[1,0,0] op_sel_hi:[1,0,0]" : "+v"(_s1[_c]) : "v"(_hu1));
+          _a0[_c] = __builtin_bit_cast(_h2, 0u); _a1[_c] = __builtin_bit_cast(_h2, 0u); }}"""
+
+  if is_down:
+    raw_decls = "const unsigned char* __restrict__ _r0 = (const unsigned char*)(@0@);"
+    base_init = f"""
+      unsigned long long _e0p = (unsigned long long)(_r0 + (long long)_exp * {exp_b});
+      unsigned long long _e0_s = ((unsigned long long)(unsigned int)__builtin_amdgcn_readfirstlane((int)(_e0p >> 32)) << 32) | (unsigned int)__builtin_amdgcn_readfirstlane((int)(_e0p & 0xFFFFFFFFull));
+      unsigned long long _e1_s = _e0_s;
+      unsigned int _off0 = (unsigned int)((_nt * 128) * {n_sb});
+      unsigned int _off1 = (unsigned int)((_nt * 128 + 64) * {n_sb});"""
+    out_decl = f"float* __restrict__ _out = (float*)(@{7 + p_off}@);"
+    epilogue = f"""
+      {{ int _tv = _tid; asm volatile("" : "+v"(_tv));
+        int _l = _tv & 63, _w = _tv >> 6;
+        int _n0 = _nt * 128 + _l, _n1 = _n0 + 64;
+        _Pragma("unroll") for (int _c = 0; _c < {nc_max}; ++_c) {{
+          int _col = _c * 4 + _w;
+          if (_col < _cnt) {{
+            int _ti = _il[_col];
+            _out[(long long)_ti * {N} + _n0] = _s0[_c];
+            _out[(long long)_ti * {N} + _n1] = _s1[_c]; }} }} }}"""
+  else:
+    raw_decls = "const unsigned char* __restrict__ _rg = (const unsigned char*)(@0@); const unsigned char* __restrict__ _ru = (const unsigned char*)(@1@);"
+    base_init = f"""
+      unsigned long long _e0p = (unsigned long long)(_ru + (long long)_exp * {exp_b});
+      unsigned long long _e1p = (unsigned long long)(_rg + (long long)_exp * {exp_b});
+      unsigned long long _e0_s = ((unsigned long long)(unsigned int)__builtin_amdgcn_readfirstlane((int)(_e0p >> 32)) << 32) | (unsigned int)__builtin_amdgcn_readfirstlane((int)(_e0p & 0xFFFFFFFFull));
+      unsigned long long _e1_s = ((unsigned long long)(unsigned int)__builtin_amdgcn_readfirstlane((int)(_e1p >> 32)) << 32) | (unsigned int)__builtin_amdgcn_readfirstlane((int)(_e1p & 0xFFFFFFFFull));
+      unsigned int _off0 = (unsigned int)((_nt * 64) * {n_sb});
+      unsigned int _off1 = _off0;"""
+    if out_dt == dtypes.half:
+      out_decl = f"_Float16* __restrict__ _out = (_Float16*)(@{7 + p_off}@);"
+      store_val = "_out[(long long)_ti * " + str(N) + " + _n0] = (_Float16)_rv;"
+    else:
+      out_decl = f"float* __restrict__ _out = (float*)(@{7 + p_off}@);"
+      store_val = "_out[(long long)_ti * " + str(N) + " + _n0] = _rv;"
+    epilogue = f"""
+      {{ int _tv = _tid; asm volatile("" : "+v"(_tv));
+        int _l = _tv & 63, _w = _tv >> 6;
+        int _n0 = _nt * 64 + _l;
+        _Pragma("unroll") for (int _c = 0; _c < {nc_max}; ++_c) {{
+          int _col = _c * 4 + _w;
+          if (_col < _cnt) {{
+            int _ti = _il[_col];
+            float _gv = _s1[_c];
+            float _rv = _gv / (1.0f + __builtin_amdgcn_exp2f(-_gv * 1.4426950408889634f)) * _s0[_c];
+            {store_val} }} }} }}"""
+
+  c_src = f"""({{ typedef decltype(__builtin_amdgcn_cvt_pkrtz(0.0f, 0.0f)) _h2;
+    typedef unsigned int _u4 __attribute__((ext_vector_type(4)));
+    typedef unsigned int _u2 __attribute__((ext_vector_type(2)));
+    typedef unsigned int _u2a __attribute__((ext_vector_type(2), aligned(8)));
+    typedef float _f4 __attribute__((ext_vector_type(4)));
+    {raw_decls} {x_ptr_decl}
+    const int* __restrict__ _tidx = (const int*)(@{2 + p_off}@); const int* __restrict__ _texp = (const int*)(@{3 + p_off}@);
+    const int* __restrict__ _toff = (const int*)(@{4 + p_off}@); const int* __restrict__ _tcnt = (const int*)(@{5 + p_off}@);
+    const int* __restrict__ _ttot = (const int*)(@{6 + p_off}@); {out_decl}
+    int _bid = (int)(@{8 + p_off}@), _tid = (int)(@{9 + p_off}@);
+    int _dyn_work = __builtin_amdgcn_readfirstlane(_ttot[0]) * {n_nt};
+    __attribute__((shared)) _u4 _tx[16 * 65];
+    __attribute__((shared)) union {{ _u2 h2[{bm * 16}]; _u4 v4[{bm * 8}]; }} _ty;
+    __attribute__((shared)) int _il[{bm}];
+    for (int _it = 0; _it < {max_iters}; ++_it) {{
+      int _work = __builtin_amdgcn_readfirstlane(_bid + _it * {n_wg}); if (_work >= _dyn_work) break;
+      int _tl = _work / {n_nt}, _nt = _work % {n_nt};
+      int _exp = __builtin_amdgcn_readfirstlane(_texp[_tl]);
+      int _off = __builtin_amdgcn_readfirstlane(_toff[_tl]);
+      int _cnt = __builtin_amdgcn_readfirstlane(_tcnt[_tl]);
+      int _nc  = (_cnt + 3) >> 2;
+      if (_tid < {bm}) _il[_tid] = (_tid < _cnt) ? _tidx[_off + _tid] : 0;
+      __builtin_amdgcn_s_barrier();
+      {base_init}
+      float _s0[{nc_max}], _s1[{nc_max}];
+      _Pragma("unroll") for (int _c = 0; _c < {nc_max}; ++_c) {{ _s0[_c] = 0.0f; _s1[_c] = 0.0f; }}
+      _Pragma("unroll 1") for (int _ki = 0; _ki < {n_sb}; ++_ki) {{
+        unsigned int _kb = (unsigned int)((_ki + _bid) % {n_sb});
+        unsigned long long _s0_ql = _e0_s + (((unsigned long long)_off0 + _kb) << 7);
+        unsigned long long _s0_qh = _e0_s + {n_blks_exp * 128}ull + (((unsigned long long)_off0 + _kb) << 6);
+        unsigned long long _s0_sc = _e0_s + {n_blks_exp * 192}ull + (((unsigned long long)_off0 + _kb) << 4);
+        unsigned long long _s0_d  = _e0_s + {n_blks_exp * 208}ull + (((unsigned long long)_off0 + _kb) << 1);
+        unsigned long long _s1_ql = _e1_s + (((unsigned long long)_off1 + _kb) << 7);
+        unsigned long long _s1_qh = _e1_s + {n_blks_exp * 128}ull + (((unsigned long long)_off1 + _kb) << 6);
+        unsigned long long _s1_sc = _e1_s + {n_blks_exp * 192}ull + (((unsigned long long)_off1 + _kb) << 4);
+        unsigned long long _s1_d  = _e1_s + {n_blks_exp * 208}ull + (((unsigned long long)_off1 + _kb) << 1);
+        unsigned int _d0q, _d1q, _sc0[4], _sc1[4], _ql0[4], _ql1[4];
+        int _qh0[4], _qh1[4];
+        {{ int _tv = _tid; asm volatile("" : "+v"(_tv));
+          unsigned int _t = (unsigned int)(_tv & 15), _r0 = (unsigned int)(_tv >> 4);
+          unsigned int _vd = ((_r0 + ((_t & 3u) << 4)) * {n_sb}u) << 1;
+          unsigned int _rb = _r0 * {n_sb}u;
+          unsigned int _vql = (_rb << 7) + (_t << 2);
+          unsigned int _vqh = (_rb << 6) + (_t << 2);
+          unsigned int _vsc = (_rb << 4) + ((_t & 3u) << 2);
+          asm volatile("global_load_ushort %0, %1, %2" : "=v"(_d0q) : "v"(_vd), "s"(_s0_d) : "memory");
+          asm volatile("global_load_ushort %0, %1, %2" : "=v"(_d1q) : "v"(_vd), "s"(_s1_d) : "memory");
+          _Pragma("unroll") for (int _ir = 0; _ir < 4; ++_ir) {{
+            unsigned long long _asc = (unsigned long long)_ir * {16 * n_sb * 16}ull;
+            unsigned long long _aqh = (unsigned long long)_ir * {16 * n_sb * 64}ull;
+            unsigned long long _aql = (unsigned long long)_ir * {16 * n_sb * 128}ull;
+            asm volatile("global_load_dword %0, %1, %2" : "=v"(_sc0[_ir]) : "v"(_vsc), "s"(_s0_sc + _asc) : "memory");
+            asm volatile("global_load_dword %0, %1, %2" : "=v"(_qh0[_ir]) : "v"(_vqh), "s"(_s0_qh + _aqh) : "memory");
+            asm volatile("global_load_dword %0, %1, %2" : "=v"(_ql0[_ir]) : "v"(_vql), "s"(_s0_ql + _aql) : "memory");
+            asm volatile("global_load_dword %0, %1, %2" : "=v"(_sc1[_ir]) : "v"(_vsc), "s"(_s1_sc + _asc) : "memory");
+            asm volatile("global_load_dword %0, %1, %2" : "=v"(_qh1[_ir]) : "v"(_vqh), "s"(_s1_qh + _aqh) : "memory");
+            asm volatile("global_load_dword %0, %1, %2" : "=v"(_ql1[_ir]) : "v"(_vql), "s"(_s1_ql + _aql) : "memory"); }} }}
+        __builtin_amdgcn_sched_barrier(0);
+        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        __builtin_amdgcn_sched_barrier(0);
+        _h2 _s32 = __builtin_bit_cast(_h2, 0x50005000u);
+        _h2 _d0_01 = __builtin_bit_cast(_h2, ((unsigned int)__builtin_amdgcn_mov_dpp((int)_d0q, 0x00, 0xf, 0xf, true) & 0xFFFFu) | (((unsigned int)__builtin_amdgcn_mov_dpp((int)_d0q, 0x55, 0xf, 0xf, true) & 0xFFFFu) << 16)) * _s32;
+        _h2 _d0_23 = __builtin_bit_cast(_h2, ((unsigned int)__builtin_amdgcn_mov_dpp((int)_d0q, 0xAA, 0xf, 0xf, true) & 0xFFFFu) | (((unsigned int)__builtin_amdgcn_mov_dpp((int)_d0q, 0xFF, 0xf, 0xf, true) & 0xFFFFu) << 16)) * _s32;
+        _h2 _d1_01 = __builtin_bit_cast(_h2, ((unsigned int)__builtin_amdgcn_mov_dpp((int)_d1q, 0x00, 0xf, 0xf, true) & 0xFFFFu) | (((unsigned int)__builtin_amdgcn_mov_dpp((int)_d1q, 0x55, 0xf, 0xf, true) & 0xFFFFu) << 16)) * _s32;
+        _h2 _d1_23 = __builtin_bit_cast(_h2, ((unsigned int)__builtin_amdgcn_mov_dpp((int)_d1q, 0xAA, 0xf, 0xf, true) & 0xFFFFu) | (((unsigned int)__builtin_amdgcn_mov_dpp((int)_d1q, 0xFF, 0xf, 0xf, true) & 0xFFFFu) << 16)) * _s32;
+        _h2 _a0[{nc_max}], _a1[{nc_max}];
+        _Pragma("unroll") for (int _c = 0; _c < {nc_max}; ++_c) {{ _a0[_c] = __builtin_bit_cast(_h2, 0u); _a1[_c] = __builtin_bit_cast(_h2, 0u); }}
+        {_unpack_x(0, 0x00, 0x118)}
+        {_load_y_sub("_kb * 4 + 0")}
+        {_fma_step()}
+        {_unpack_x(1, 0x55, 0x118)}
+        {_load_y_sub("_kb * 4 + 1")}
+        {_fma_step()}
+        {_flush_acc()}
+        {{ int _tv = _tid; asm volatile("" : "+v"(_tv));
+          unsigned int _t = (unsigned int)(_tv & 15), _r0 = (unsigned int)(_tv >> 4);
+          unsigned int _vql = ((_r0 * {n_sb}u) << 7) + (_t << 2);
+          _Pragma("unroll") for (int _ir = 0; _ir < 4; ++_ir) {{
+            unsigned long long _aql = (unsigned long long)_ir * {16 * n_sb * 128}ull;
+            asm volatile("global_load_dword %0, %1, %2" : "=v"(_ql0[_ir]) : "v"(_vql), "s"(_s0_ql + 64ull + _aql) : "memory");
+            asm volatile("global_load_dword %0, %1, %2" : "=v"(_ql1[_ir]) : "v"(_vql), "s"(_s1_ql + 64ull + _aql) : "memory"); }} }}
+        __builtin_amdgcn_sched_barrier(0);
+        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        __builtin_amdgcn_sched_barrier(0);
+        _Pragma("unroll") for (int _ir = 0; _ir < 4; ++_ir) {{
+          _qh0[_ir] = __builtin_amdgcn_update_dpp(_qh0[_ir], _qh0[_ir], 0x108, 0xf, 0xf, false);
+          _qh1[_ir] = __builtin_amdgcn_update_dpp(_qh1[_ir], _qh1[_ir], 0x108, 0xf, 0xf, false); }}
+        {_unpack_x(0, 0xAA, 0)}
+        {_load_y_sub("_kb * 4 + 2")}
+        {_fma_step()}
+        {_unpack_x(1, 0xFF, 0)}
+        {_load_y_sub("_kb * 4 + 3")}
+        {_fma_step()}
+        {_flush_acc()} }}
+      {epilogue}
+      __builtin_amdgcn_s_barrier(); }}
+    0; }})"""
+  tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+  dt_tags = (UOp.const(0.0, dtypes.half),) if (x_dt == dtypes.half or out_dt == dtypes.half) else ()
+  kname = f"gfx900_moe_q6_soa_{'down' if is_down else 'gu'}_bm{bm}"
+  if is_down:
+    args = (raw0[0], x[0, 0], tok_idx[0], tile_exp[0], tile_off[0], tile_cnt[0], total_tiles[0], out[0, 0, 0, 0], bid, tid, *dt_tags)
+  else:
+    args = (raw0[0], raw1[0], x[0, 0], tok_idx[0], tile_exp[0], tile_off[0], tile_cnt[0], total_tiles[0], out[0, 0, 0, 0], bid, tid, *dt_tags)
+  return tok_r[0].store(_g9_nat(c_src, *args)).end(tid, bid).sink(arg=KernelInfo(name=kname, opts_to_apply=()))
 
 @functools.cache
 def gfx900_moe_q6_bn128_v3(M_tok:int, topk:int, x_slots:int, E:int, N:int, K:int, rb:int, mt:int) -> UOp:

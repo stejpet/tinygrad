@@ -112,7 +112,15 @@ def linear_quant(packed:Tensor, x:Tensor, ggml_type:int, *, in_features:int, out
     else:
       x_f16 = x_in.half().reshape(out_shape[0], in_f).contiguous() if x_axis is None else x_in.half().contiguous()
     vt = (valid_tokens if valid_tokens is not None else x.shape[1]) if (out_shape[0] == tokens and x.ndim == 3 and x_shape[0] == 1) else out_shape[0]
-    if getenv("GFX900_GEMM_V3", 1):
+    if getenv("GFX900_GEMM_128", 1) and ggml_type == 8 and out_shape[0] >= 128 and local_out >= 128:
+      n_tiles = ((out_shape[0] + 127) // 128) * ((local_out + 127) // 128)
+      n_kunits = in_f // 32
+      ks = (8 if (n_tiles <= 12 and n_kunits >= 32 and n_kunits % 8 == 0) else
+            4 if (n_tiles <= 24 and n_kunits >= 16 and n_kunits % 4 == 0) else
+            2 if (n_tiles <= 48 and n_kunits >= 8 and n_kunits % 2 == 0) else 1)
+      out = _run_kernel("gfx900_gemm_f16_v4", out_shape, dev, packed, x_f16, vt,
+                        axis=out_axis, tokens=out_shape[0], out_features=local_out, in_features=in_f, raw_bytes=raw_bytes, ks=ks)
+    elif getenv("GFX900_GEMM_V3", 1):
       n_tiles = ((out_shape[0] + 63) // 64) * ((local_out + 63) // 64)
       n_kunits = in_f // (32 if ggml_type == 8 else 128)
       ks = 4 if (n_tiles <= 40 and n_kunits >= 16 and n_kunits % 4 == 0) else (2 if (n_tiles <= 64 and n_kunits >= 8 and n_kunits % 2 == 0) else 1)
