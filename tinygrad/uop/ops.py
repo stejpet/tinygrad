@@ -1347,6 +1347,7 @@ class KernelInfo:
   beam: int = 0
   optimized: bool = False       # the AST has been through the optimizer, skip re-optimization
   kernel: bool = True           # launched by the runtime, not called from another kernel
+  outs: tuple[int, ...]|None = None  # explicit written buffer slots for opaque kernels
   @property
   def function_name(self): return to_function_name(self.name)
 
@@ -1377,7 +1378,10 @@ class ProgramInfo:
       # a callee is opaque, its buffer args count as written
       if u.op is Ops.CALL: outs += [s.buf_uop.arg.slot for s in u.src[1:] if s.addrspace not in (None, AddrSpace.ALU) and s.buf_uop.op is Ops.PARAM]
       if u.op is Ops.SPECIAL: (local_size if u.arg[0] == 'l' else global_size)[int(u.arg[-1])] = cast(sint, u.src[0].ssimplify())
-    if not outs and not ins: outs = ins = _globals # if neither is inferred, default to all buffers
+    if sink.op is Ops.SINK and isinstance(sink.arg, KernelInfo) and sink.arg.outs is not None:
+      outs = list(sink.arg.outs)
+      ins = [s for s in _globals if s not in outs]
+    elif not outs and not ins: outs = ins = _globals # if neither is inferred, default to all buffers
     return ProgramInfo(tuple(global_size), tuple(local_size),
                        tuple(sorted(_params, key=lambda p: p.arg.slot)), tuple(sorted(dedup(_globals))), tuple(sorted(dedup(outs))),
                        tuple(sorted(dedup(ins))), target)
