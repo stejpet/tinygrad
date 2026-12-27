@@ -1,5 +1,5 @@
 from __future__ import annotations
-import os, sys, argparse, ast, functools, json, pathlib, time, re
+import os, sys, argparse, ast, functools, json, pathlib, time, tomllib, re
 from typing import Any, Callable, TYPE_CHECKING
 from tinygrad import nn, Device, Tensor
 from tinygrad.engine.jit import jit_load, jit_save
@@ -243,20 +243,92 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
 
 from tinygrad.llm.serve import LLMServer
 
-def main():
+def load_config_file(path:str|pathlib.Path) -> dict[str, Any]:
+  """Loads a TOML or JSON CLI configuration file using only stdlib parsers."""
+  p = pathlib.Path(path)
+  raw = p.read_bytes()
+  data = json.loads(raw.decode("utf-8")) if p.suffix.lower() == ".json" else tomllib.loads(raw.decode("utf-8"))
+  if not isinstance(data, dict): raise ValueError(f"config file {p} must contain a top-level table/object")
+  return data
+
+def apply_config_env(cfg:dict[str, Any], argv:list[str]|None=None, *, reexec:bool=True) -> bool:
+  """Applies optional `[env]` entries via `os.environ.setdefault` (shell env always wins) and re-execs once if any new env vars were added."""
+  env = cfg.get("env")
+  if env is None: return False
+  if not isinstance(env, dict): raise ValueError("config [env] section must be a table/object")
+  changed = False
+  for k, v in env.items():
+    if not isinstance(k, str): raise ValueError(f"config [env] key must be str, got {type(k).__name__}")
+    val = ("1" if v else "0") if isinstance(v, bool) else str(v)
+    if k not in os.environ:
+      os.environ[k] = val
+      changed = True
+  if changed and reexec and os.environ.get("_TINYGRAD_LLM_CONFIG_REEXEC") != "1":
+    os.environ["_TINYGRAD_LLM_CONFIG_REEXEC"] = "1"
+    av = list(sys.argv if argv is None else argv)
+    cmd = ([sys.executable, "-m", "tinygrad.llm", *av[1:]]
+           if av and av[0].endswith(("__main__.py", "cli.py")) else [sys.executable, *av])
+    os.execv(sys.executable, cmd)
+  return changed
+
+def _parse_pipeline_val(v:Any) -> int|tuple[int, ...]:
+  if isinstance(v, (list, tuple)): return tuple(int(x) for x in v)
+  if isinstance(v, str): return tuple(int(x) for x in v.split(",")) if "," in v else int(v)
+  if isinstance(v, int) and not isinstance(v, bool): return int(v)
+  raise ValueError(f"invalid pipeline config value: {v!r}")
+
+def _parse_benchmark_val(v:Any) -> tuple[int, ...]|None:
+  if isinstance(v, bool): return (0, 20) if v else None
+  if isinstance(v, (list, tuple)):
+    if len(v) != 2: raise ValueError(f"benchmark list must have 2 elements [prefill, decode], got {v!r}")
+    return (int(v[0]), int(v[1]))
+  if isinstance(v, int): return (0, int(v))
+  if isinstance(v, str): return tuple(int(x) for x in (v if "," in v else f"0,{v}").split(",", 1))
+  raise ValueError(f"invalid benchmark config value: {v!r}")
+
+def _coerce_config_defaults(cfg:dict[str, Any], valid_dests:set[str]) -> tuple[dict[str, Any], list[str]|None]:
+  defaults: dict[str, Any] = {}
+  cfg_lora: list[str]|None = None
+  for raw_k, v in cfg.items():
+    if raw_k in ("env", "config"): continue
+    k = raw_k.replace("-", "_")
+    if k not in valid_dests: raise ValueError(f"unknown config option: {raw_k!r}")
+    if k == "lora":
+      if isinstance(v, str): cfg_lora = [v]
+      elif isinstance(v, list): cfg_lora = [str(x) for x in v]
+      else: raise ValueError(f"lora config value must be string or list of strings, got {type(v).__name__}")
+    elif k == "pipeline": defaults[k] = _parse_pipeline_val(v)
+    elif k == "serve":
+      if isinstance(v, bool): defaults[k] = 8000 if v else None
+      else: defaults[k] = int(v)
+    elif k == "benchmark": defaults[k] = _parse_benchmark_val(v)
+    elif k == "jit": defaults[k] = pathlib.Path(v) if v is not None else None
+    elif k == "chat_template_kwargs": defaults[k] = json.dumps(v) if isinstance(v, dict) else str(v)
+    elif k in ("warmup", "no_chat_template"): defaults[k] = bool(v)
+    elif k in ("max_context", "shard", "draft_tokens", "mtp", "top_k", "predict", "parallel", "image_min_tokens", "image_max_tokens"):
+      defaults[k] = int(v) if v is not None else None
+    elif k in ("temp", "top_p", "min_p"): defaults[k] = float(v)
+    elif k == "kv_quant":
+      if v is not None and v not in ("f16", "q8_0"): raise ValueError(f"invalid kv_quant config value: {v!r}")
+      defaults[k] = v
+    else: defaults[k] = str(v) if v is not None else None
+  return defaults, cfg_lora
+
+def build_arg_parser() -> argparse.ArgumentParser:
   parser = argparse.ArgumentParser()
+  parser.add_argument("--config", "-c", default=None, metavar="FILE", help="Load CLI options and optional [env] from a TOML or JSON config file")
   parser.add_argument("--model", "-m", default=list(models.keys())[0],
                       help=f"Model choice ({', '.join(models.keys())}) or local GGUF file/HF checkpoint directory")
   parser.add_argument("--max_context", type=int, default=4096, help="Max Context Length")
   parser.add_argument("--serve", nargs='?', type=int, const=8000, metavar="PORT", help="Run OpenAI compatible API (optional port, default 8000)")
   parser.add_argument("--warmup", action="store_true", help="warmup the JIT")
-  parser.add_argument("--benchmark", nargs='?', type=lambda s: tuple(int(x) for x in (s if "," in s else f"0,{s}").split(",", 1)), const=(0, 20),
+  parser.add_argument("--benchmark", nargs='?', type=_parse_benchmark_val, const=(0, 20),
                       metavar="[PREFILL,]DECODE", help="Benchmark tok/s (PREFILL prompt tokens then DECODE new tokens, default 0,20)")
   parser.add_argument("--no_chat_template", action="store_true", help="Don't use the model's chat template, always use the fallback template")
   parser.add_argument("--export", metavar="FILE", help="Save the compiled model to FILE and exit, it links to the weights in --model")
   parser.add_argument("--jit", type=pathlib.Path, metavar="FILE", help="Load a model saved with --export, with the same --model")
   parser.add_argument("--shard", type=int, default=1, help="Tensor parallel device count")
-  parser.add_argument("--pipeline", type=lambda s: tuple(int(x) for x in s.split(",")) if "," in s else int(s), default=1,
+  parser.add_argument("--pipeline", type=_parse_pipeline_val, default=1,
                       help="Pipeline/layer parallel device count (e.g. 3) or comma-separated layer counts (e.g. 12,14,14)")
   parser.add_argument("--draft", help="Draft model GGUF for speculative decoding")
   parser.add_argument("--draft_tokens", type=int, default=3, help="Tokens drafted per speculative step")
@@ -282,7 +354,28 @@ def main():
                       help="Minimum merged image tokens per image (default 1024)")
   parser.add_argument("--image-max-tokens", dest="image_max_tokens", type=int, default=1120,
                       help="Maximum merged image tokens per image (default 1120)")
-  args = parser.parse_args()
+  return parser
+
+def parse_args(argv:list[str]|None=None, *, reexec:bool=True) -> argparse.Namespace:
+  pre = argparse.ArgumentParser(add_help=False)
+  pre.add_argument("--config", "-c", default=None)
+  pre_args, _ = pre.parse_known_args(argv)
+  parser = build_arg_parser()
+  cfg_lora: list[str]|None = None
+  if pre_args.config is not None:
+    cfg = load_config_file(pre_args.config)
+    full_argv = [sys.argv[0], *argv] if argv is not None else sys.argv
+    apply_config_env(cfg, argv=full_argv, reexec=reexec)
+    valid_dests = {a.dest for a in parser._actions if a.dest != "help"}
+    defaults, cfg_lora = _coerce_config_defaults(cfg, valid_dests)
+    parser.set_defaults(**defaults)
+  args = parser.parse_args(argv)
+  if args.lora is None and cfg_lora is not None: args.lora = cfg_lora
+  return args
+
+def main():
+  parser = build_arg_parser()
+  args = parse_args()
   if args.parallel < 1: parser.error("--parallel/-np must be at least 1")
   chat_template_kwargs: dict[str, Any] = {}
   if args.chat_template_kwargs:
