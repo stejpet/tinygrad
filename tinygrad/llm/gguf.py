@@ -506,6 +506,28 @@ def gguf_pad_interleave_gdn(entry:tuple[Tensor, tuple[int, ...], int], kind:str,
     return (_bytes_tensor(out), (shape[0], n * h_v_loc * d_v), typ)
   raise ValueError(f"unknown GDN pad kind: {kind}")
 
+def gguf_pad_interleave_qsa(entry:tuple[Tensor, tuple[int, ...], int], kind:str, n:int,
+                            n_heads:int, n_kv_heads:int, head_dim:int) -> tuple[Tensor, tuple[int, ...], int]:
+  """Pads and per-shard Q-head-interleaves a QSA weight entry for `n`-way Q-head TP with replicated KV (`n_kv_heads`)."""
+  data, shape, typ = entry
+  blk_e, blk_b = _gguf_blk_info(typ)
+  assert n_heads % n_kv_heads == 0, f"n_heads={n_heads} must be a multiple of n_kv_heads={n_kv_heads}"
+  g = n_heads // n_kv_heads
+  g_pad = round_up(g, n)
+  g_loc = g_pad // n
+  raw = _raw_mv(data)
+  if kind == "attn_q":
+    assert shape[0] == 2 * n_heads * head_dim and shape[-1] % blk_e == 0
+    rb = (shape[-1] // blk_e) * blk_b
+    out = _cat_shards_flat([_pad_head_group_mv(raw, 1, n_kv_heads, g, 2 * head_dim * rb, n)], 1, n)
+    return (_bytes_tensor(out), (n * n_kv_heads * g_loc * 2 * head_dim, *shape[1:]), typ)
+  if kind == "attn_output":
+    assert shape[1] == n_heads * head_dim and head_dim % blk_e == 0, f"attn_output head_dim={head_dim} not divisible by quant block {blk_e}"
+    unit_b = (head_dim // blk_e) * blk_b
+    out = _cat_shards_flat([_pad_head_group_mv(raw, shape[0], n_kv_heads, g, unit_b, n)], shape[0], n)
+    return (_bytes_tensor(out), (shape[0], n * n_kv_heads * g_loc * head_dim), typ)
+  raise ValueError(f"unknown QSA pad kind: {kind}")
+
 def gguf_shard(entries:dict[str, tuple[Tensor, tuple[int, ...], int]], devices:tuple[str, ...],
                shard_map:dict[str, int]|None=None, repeats:dict[str, int]|None=None,
                transform:Callable[[str, tuple[Tensor, tuple[int, ...], int]], tuple[tuple[Tensor, tuple[int, ...], int], int|None]]|None=None) -> dict[str, Tensor]:

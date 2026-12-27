@@ -166,12 +166,21 @@ def parse_lora(path:pathlib.Path|str|Tensor) -> tuple[dict, dict[str, tuple[Tens
   if isinstance(path, (str, pathlib.Path)) and pathlib.Path(path).is_dir(): return parse_peft_lora(path)
   return parse_gguf_lora(path)
 
+def _pad_interleave_lora(t:Tensor, n_dev:int, n_groups:int, g_heads:int, head_elems:int) -> Tensor:
+  r_tot = int(t.shape[0])
+  g_pad = round_up(g_heads, n_dev)
+  g_loc = g_pad // n_dev
+  t4 = t.reshape(r_tot, n_groups, g_heads, head_elems)
+  if g_pad > g_heads: t4 = t4.pad((None, None, (0, g_pad - g_heads), None))
+  return t4.reshape(r_tot, n_groups, n_dev, g_loc, head_elems).permute(0, 2, 1, 3, 4).reshape(r_tot, n_dev * n_groups * g_loc * head_elems).contiguous()
+
 def load_loras(loras:list[tuple[pathlib.Path|str|Tensor, float]], *,
                device_map:dict[str, str]|None=None,
                devices:tuple[str, ...]|None=None,
                shard_map:dict[str, int]|None=None,
                repeats:dict[str, int]|None=None,
-               target_shapes:dict[str, tuple[int, ...]]|None=None) -> dict[str, LoraTensors]:
+               target_shapes:dict[str, tuple[int, ...]]|None=None,
+               head_interleave:dict[str, tuple[int, int, int]]|None=None) -> dict[str, LoraTensors]:
   """
   Loads and stacks 1+ LoRA adapters into rank-concatenated `(A_cat, B_t_cat, s_cat)` tuples placed to match base weights:
     - Standard 2D linear `W: (N, K)`: `A_cat: (r_tot, K) F16`, `B_t_cat: (r_tot, N) F16`, `s_cat: (r_tot,) F32`
@@ -243,7 +252,9 @@ def load_loras(loras:list[tuple[pathlib.Path|str|Tensor, float]], *,
       elif axis is None:
         a_cat, b_t_cat, s_cat = a_cat.shard(devices).contiguous(), b_t_cat.shard(devices).contiguous(), s_cat.shard(devices).contiguous()
       elif axis == 0:
-        if repeats and (rep := repeats.get(key)):
+        if head_interleave and (hi := head_interleave.get(key)):
+          b_t_cat = _pad_interleave_lora(b_t_cat, n_dev, *hi)
+        elif repeats and (rep := repeats.get(key)):
           r_tot, n_cur = int(b_t_cat.shape[0]), int(b_t_cat.shape[1])
           if n_dev % rep or n_cur % (n_dev // rep):
             raise ValueError(f"{key}: can't repeat LoRA B_t {b_t_cat.shape} {rep} times over {n_dev} devices")
@@ -255,6 +266,8 @@ def load_loras(loras:list[tuple[pathlib.Path|str|Tensor, float]], *,
         b_t_cat = b_t_cat.shard(devices, 1).contiguous()
         s_cat = s_cat.shard(devices).contiguous()
       elif axis == 1:
+        if head_interleave and (hi := head_interleave.get(key)):
+          a_cat = _pad_interleave_lora(a_cat, n_dev, *hi)
         k_cur = int(a_cat.shape[1])
         k_tgt = max(t_shape[1] if t_shape is not None else k_cur, round_up(k_cur, n_dev))
         if k_cur < k_tgt: a_cat = a_cat.pad((None, (0, k_tgt - k_cur))).contiguous()
@@ -289,7 +302,23 @@ def apply_lora(x:Tensor, out:Tensor, lora:LoraTensors, *, reduce:bool=True) -> T
   x_in = x
   if int(x_in.shape[-1]) < int(A_cat.shape[1]):
     x_in = x_in.pad((None,) * (x_in.ndim - 1) + ((0, int(A_cat.shape[1]) - int(x_in.shape[-1])),))
-  if n_tok >= 16:
+  local_split = (not reduce and A_cat.uop.axis == 1 and x_in.uop.axis == x_in.ndim - 1
+                 and isinstance(A_cat.device, tuple) and out.uop.axis == 0
+                 and out.ndim == x_in.ndim + 1 and int(out.shape[0]) == len(A_cat.device))
+  if local_split:
+    ndev, r_tot = len(A_cat.device), int(A_cat.shape[0])
+    k_loc = int(A_cat.shape[1]) // ndev
+    x_sh = x_in.reshape(*x_in.shape[:-1], ndev, k_loc).permute(x_in.ndim - 1, *range(x_in.ndim - 1), x_in.ndim)
+    a_sh = A_cat.reshape(r_tot, ndev, k_loc).permute(1, 2, 0).reshape(ndev, *([1] * (x_in.ndim - 2)), k_loc, r_tot)
+    if n_tok >= 16:
+      xh = x_sh if x_sh.dtype == dtypes.half else x_sh.half()
+      h = xh.matmul(a_sh, dtype=dtypes.float32)
+      delta = (h * s_cat).half().matmul(B_t_cat, dtype=dtypes.float32)
+    else:
+      xf = x_sh if x_sh.dtype == dtypes.float32 else x_sh.float()
+      h = xf.matmul(a_sh.float(), dtype=dtypes.float32)
+      delta = (h * s_cat).matmul(B_t_cat.float(), dtype=dtypes.float32)
+  elif n_tok >= 16:
     xh = x_in if x_in.dtype == dtypes.half else x_in.half()
     h = xh.matmul(A_cat.T, dtype=dtypes.float32)
     if A_cat.uop.axis == 1 and reduce and h.uop.axis is not None: h = h.sum(h.uop.axis)

@@ -184,12 +184,14 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   amd_pipe = not sharded and len(unique_devs) > 1 and all(isinstance(d, str) and d.split(":")[0] in ("AMD", "NULL") for d in unique_devs)
   attn_i = next((i for i in range(c.n_blk) if not c.ssm_layers[i]), None)
   ssm_i = next((i for i in range(c.n_blk) if c.ssm_layers[i]), None)
-  attn_sh = sharded and attn_i is not None and weights[f"blk.{attn_i}.attn_q.weight"].uop.axis is not None
+  attn_q_sh = sharded and attn_i is not None and weights[f"blk.{attn_i}.attn_q.weight"].uop.axis is not None
+  attn_kv_sh = sharded and attn_i is not None and weights[f"blk.{attn_i}.attn_k.weight"].uop.axis is not None
   gdn_sh = sharded and ssm_i is not None and weights[f"blk.{ssm_i}.attn_qkv_gate.weight"].uop.axis is not None
   shexp_sh = sharded and weights["blk.0.ffn_gate_shexp.weight"].uop.axis is not None
   # may exceed c.n_kv_heads when from_gguf repeats K/V weights for shard > n_kv_heads
   n_kv = int(weights[f"blk.{attn_i}.attn_k.weight"].shape[0]) // c.head_dim if attn_i is not None else c.n_kv_heads
-  h_loc, kv_loc = c.n_heads // (ndev if attn_sh else 1), n_kv // (ndev if attn_sh else 1)
+  h_loc = int(weights[f"blk.{attn_i}.attn_q.weight"].uop.shard_shape[0]) // (2 * c.head_dim) if attn_q_sh else c.n_heads
+  kv_loc = n_kv // (ndev if attn_kv_sh else 1)
   n_v_gdn = int(weights[f"blk.{ssm_i}.ssm_a"].uop.max_shard_shape[0]) if gdn_sh else c.n_v_heads
   n_k_gdn = n_v_gdn // (c.n_v_heads // c.n_k_heads) if gdn_sh else c.n_k_heads
   qd_loc, vd_loc = n_k_gdn * c.head_k_dim, n_v_gdn * c.head_v_dim
@@ -271,7 +273,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       w_nx_map[i] = w_nx
 
   gdn_nd = ndev if gdn_sh else 1
-  use_kv_q8 = bool(KV_Q8.value) and tgt == (9, 0, 0) and c.head_dim == 256 and c.rope_dim in (0, 64, 128) and not attn_sh
+  use_kv_q8 = bool(KV_Q8.value) and tgt == (9, 0, 0) and c.head_dim == 256 and c.rope_dim in (0, 64, 128) and not attn_kv_sh
   PAGE_SIZE = 64
   paged_kv_env = int(PAGED_KV.value)
   use_paged_kv = ((n_slots > 1) if paged_kv_env < 0 else bool(paged_kv_env)) and use_kv_q8 and (PAGE_SIZE % kp_i == 0)
@@ -328,7 +330,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       b_kvs, b_kv_scales, b_kgs, b_kps = dict(shared_kvs), dict(shared_kv_scales), dict(shared_kgs), dict(shared_kps)
     else:
       b_kvs = {i: Tensor.zeros(2, 1, n_kv, max_phys, c.head_dim, dtype=dtypes.int8 if use_kv_q8 else dtypes.half,
-                               device=layer_devs[i], axis=2 if attn_sh else None)
+                               device=layer_devs[i], axis=2 if attn_kv_sh else None)
                for i in range(c.n_blk) if not c.ssm_layers[i]}
       b_kv_scales = ({i: Tensor.zeros(2, 1, n_kv, max_phys, c.head_dim // 32, dtype=dtypes.half, device=layer_devs[i])
                       for i in range(c.n_blk) if not c.ssm_layers[i]} if use_kv_q8 else {})
@@ -371,7 +373,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   mtp_extra_caches: list[Tensor] = []
   if has_mtp:
     kvs[mtp_blk] = Tensor.zeros(2, 1, n_kv, max_phys, c.head_dim, dtype=dtypes.int8 if use_kv_q8 else dtypes.half,
-                                device=out_dev, axis=2 if attn_sh else None)
+                                device=out_dev, axis=2 if attn_kv_sh else None)
     if use_kv_q8: kv_scales[mtp_blk] = Tensor.zeros(2, 1, n_kv, max_phys, c.head_dim // 32, dtype=dtypes.half, device=out_dev)
     if use_idx:
       kgs[mtp_blk] = Tensor.zeros(1, N_kg, c.indexer_head_dim, dtype=dtypes.half, device=out_dev)
@@ -539,10 +541,20 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     x, xn = _embed_from_x0(x0, T, T_pad)
     return x, xn, x0, T, T_pad
 
+  def _attn_out(p:str, ag:Tensor, T:int|UOp, T_pad:int, d_i:str|tuple[str, ...]) -> Tensor:
+    if attn_q_sh:
+      sub_loc = _lin(p+"attn_output.weight", ag, T, reduce=False)
+      if p2p_ar_va is not None and T_pad in (1, 2, 3, 4) and sub_loc.dtype == dtypes.float32:
+        (sub,) = ops.run_uop(K.gfx900_p2p_ar_f32(D, ndev, T_pad), (_alloc((1, T_pad, D), d=d_i),), sub_loc, p2p_ar_va)
+      else:
+        sub = sub_loc.half().sum(0) if (tgt == (9, 0, 0) or gdn_sh) else sub_loc.sum(0)
+      return sub
+    return _lin(p+"attn_output.weight", ag, T)
+
   def _attn_core(i:int, p:str, qg:Tensor, k:Tensor, v:Tensor, iq_in:Tensor|None, ik_in:Tensor|None,
                  d_i:str|tuple[str, ...], frq_t:Tensor, T:int|UOp, T_pad:int, start_pos:int|UOp, bank:_SlotBank,
                  kv_state:tuple[Tensor, Tensor|None, Tensor|None, Tensor|None]|None=None) -> tuple[Tensor, tuple[Tensor, Tensor|None, Tensor|None, Tensor|None]]:
-    ax_a1 = 1 if attn_sh else None
+    ax_a1 = 1 if attn_q_sh else None
     kv_in, kvs_in, kg_in, kp_in = (bank.kvs[i], bank.kv_scales.get(i), bank.kgs.get(i), bank.kps.get(i)) if kv_state is None else kv_state
     w_q, w_k = weights[p+"attn_q_norm.weight"], weights[p+"attn_k_norm.weight"]
     assigned_kv_s: Tensor|None = None
@@ -563,7 +575,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
                                          qg_dt=qg.dtype, k_dt=k.dtype, v_dt=v.dtype, wq_dt=w_q.dtype, wk_dt=w_k.dtype,
                                          paged=is_paged, max_pages=max_pages)
       q_f16, assigned_kv, assigned_kv_s = ops.run_uop(
-        k_qk, (_alloc((1, h_loc, T_pad, c.head_dim), dtypes.half, d=d_i), kv_in, kvs_in),
+        k_qk, (_alloc((1, h_loc, T_pad, c.head_dim), dtypes.half, ax=ax_a1, d=d_i), kv_in, kvs_in),
         qg, k, v, w_q, w_k, frq_t, start_pos, T, *bt_arg)
       if use_idx:
         assert iq_in is not None and ik_in is not None and kg_in is not None and kp_in is not None
@@ -584,15 +596,15 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
           part, stats = ops.run_uop(
             QK.gfx900_qsa_flash_decode_q8(kv_loc, G_qsa, c.head_dim, eff_phys, kp_i, K_pools, N_pools, C_qsa,
                                           T_pad=T_pad, paged=is_paged, max_pages=max_pages),
-            (_alloc((1, h_loc, T_pad * C_qsa, c.head_dim), dtypes.half, d=d_i),
-             _alloc((1, h_loc, T_pad * C_qsa, 2), d=d_i)), q_f16, assigned_kv, assigned_kv_s, sel_p, start_pos, *bt_arg)
+            (_alloc((1, h_loc, T_pad * C_qsa, c.head_dim), dtypes.half, ax=ax_a1, d=d_i),
+             _alloc((1, h_loc, T_pad * C_qsa, 2), ax=ax_a1, d=d_i)), q_f16, assigned_kv, assigned_kv_s, sel_p, start_pos, *bt_arg)
           (attn,) = ops.run_uop(QK.qsa_flash_combine(h_loc, c.head_dim, C_qsa, T_pad),
-                                (_alloc((1, h_loc, T_pad, c.head_dim), d=d_i),), part, stats)
+                                (_alloc((1, h_loc, T_pad, c.head_dim), ax=ax_a1, d=d_i),), part, stats)
         else:
           use_fast_sp = bool(getenv("GFX900_FAST_PREFILL", 1)) and 1 <= G_qsa <= 16
           k_sp = QK.gfx900_qsa_flash_prefill_q8(kv_loc, G_qsa, c.head_dim, T_pad, eff_phys, kp_i, K_pools, N_pools,
                                                 skip_sparse=use_fast_sp, paged=is_paged, max_pages=max_pages)
-          (attn,) = ops.run_uop(k_sp, (_alloc((1, h_loc, T_pad, c.head_dim), d=d_i),),
+          (attn,) = ops.run_uop(k_sp, (_alloc((1, h_loc, T_pad, c.head_dim), ax=ax_a1, d=d_i),),
                                 q_f16, assigned_kv, assigned_kv_s, sel_p, start_pos, T, *bt_arg)
           if use_fast_sp:
             k_sp2 = QK.gfx900_qsa_flash_sparse_prefill_q8(kv_loc, G_qsa, c.head_dim, T_pad, eff_phys, kp_i, K_pools, N_pools,
@@ -602,14 +614,15 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         part, stats = ops.run_uop(
           QK.gfx900_qsa_flash_decode_q8(kv_loc, G_qsa, c.head_dim, eff_phys, kp_i, K_pools, N_pools, C_qsa,
                                         dense_only=True, T_pad=T_pad, paged=is_paged, max_pages=max_pages),
-          (_alloc((1, h_loc, T_pad * C_qsa, c.head_dim), dtypes.half, d=d_i), _alloc((1, h_loc, T_pad * C_qsa, 2), d=d_i)),
+          (_alloc((1, h_loc, T_pad * C_qsa, c.head_dim), dtypes.half, ax=ax_a1, d=d_i),
+           _alloc((1, h_loc, T_pad * C_qsa, 2), ax=ax_a1, d=d_i)),
           q_f16, assigned_kv, assigned_kv_s, start_pos, *bt_arg)
         (attn,) = ops.run_uop(QK.qsa_flash_combine(h_loc, c.head_dim, C_qsa, T_pad),
-                              (_alloc((1, h_loc, T_pad, c.head_dim), d=d_i),), part, stats)
+                              (_alloc((1, h_loc, T_pad, c.head_dim), ax=ax_a1, d=d_i),), part, stats)
       else:
         k_sp = QK.gfx900_qsa_flash_prefill_q8(kv_loc, G_qsa, c.head_dim, T_pad, eff_phys, kp_i, K_pools, N_pools,
                                               dense_only=True, paged=is_paged, max_pages=max_pages)
-        (attn,) = ops.run_uop(k_sp, (_alloc((1, h_loc, T_pad, c.head_dim), d=d_i),),
+        (attn,) = ops.run_uop(k_sp, (_alloc((1, h_loc, T_pad, c.head_dim), ax=ax_a1, d=d_i),),
                               q_f16, assigned_kv, assigned_kv_s, start_pos, T, *bt_arg)
     else:
       k_qk = QK.qk_norm_rope_kv(h_loc, kv_loc, c.head_dim, c.rope_dim, T_pad, max_phys, f_len, eps=c.norm_eps,
@@ -638,11 +651,11 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
                                 (_alloc((1, h_loc, T_pad, c.head_dim), ax=ax_a1, d=d_i),), part, stats)
         else:
           if (tgt == (9, 0, 0) and getenv("GFX900_FAST_PREFILL", 1) and T_pad >= 64 and T_pad % 64 == 0 and c.head_dim == 256
-              and not attn_sh):
+              and not attn_kv_sh):
             use_fast_sp = 1 <= G_qsa <= 16
             q_u16, kv_u16 = q_f16.bitcast(dtypes.uint16), assigned_kv.bitcast(dtypes.uint16)
             k_sp = QK.gfx900_qsa_flash_prefill(kv_loc, G_qsa, c.head_dim, T_pad, max_phys, kp_i, K_pools, N_pools, skip_sparse=use_fast_sp)
-            (attn,) = ops.run_uop(k_sp, (_alloc((1, h_loc, T_pad, c.head_dim), d=d_i),), q_u16, kv_u16, sel_p, start_pos, T)
+            (attn,) = ops.run_uop(k_sp, (_alloc((1, h_loc, T_pad, c.head_dim), ax=ax_a1, d=d_i),), q_u16, kv_u16, sel_p, start_pos, T)
             if use_fast_sp:
               k_sp2 = QK.gfx900_qsa_flash_sparse_prefill(kv_loc, G_qsa, c.head_dim, T_pad, max_phys, kp_i, K_pools, N_pools)
               (attn,) = ops.run_uop(k_sp2, (attn,), q_u16, kv_u16, sel_p, start_pos, T)
@@ -657,7 +670,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
 
   def _attn_sub(i:int, p:str, h:Tensor, d_i:str|tuple[str, ...], frq_t:Tensor, T:int|UOp, T_pad:int, h_dt:DType, start_pos:int|UOp,
                 bank:_SlotBank=bank0, kv_state:tuple[Tensor, Tensor|None, Tensor|None, Tensor|None]|None=None) -> tuple[Tensor, tuple[Tensor, Tensor|None, Tensor|None, Tensor|None]]:
-    ax_a2 = 2 if attn_sh else None
+    ax_a2 = 2 if attn_q_sh else None
     qg = _lin(p+"attn_q.weight", h, T)
     if T_pad in (1, 2, 3, 4) and (kv := _dual_dec(p+"attn_k.weight", p+"attn_v.weight", h, kv_loc * c.head_dim, False, T_pad)) is not None: k, v = kv
     else: k, v = _lin(p+"attn_k.weight", h, T), _lin(p+"attn_v.weight", h, T)
@@ -666,11 +679,11 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     attn, kv_out = _attn_core(i, p, qg, k, v, iq_in, ik_in, d_i, frq_t, T, T_pad, start_pos, bank, kv_state=kv_state)
     k_ag = K.attn_gate(h_loc, c.head_dim, T_pad, attn_dt=attn.dtype, gate_dt=qg.dtype, out_dt=h_dt, interleaved_qg=True)
     (ag,) = ops.run_uop(k_ag, (_alloc((1, T_pad, h_loc * c.head_dim), h_dt, ax=ax_a2, d=d_i),), attn, qg, T)
-    return _lin(p+"attn_output.weight", ag, T), kv_out
+    return _attn_out(p, ag, T, T_pad, d_i), kv_out
 
   def _attn_sub_batch(i:int, p:str, h:Tensor, d_i:str|tuple[str, ...], frq_t:Tensor, B:int,
                       slot_ids:tuple[int, ...], sps:Sequence[int|UOp]) -> Tensor:
-    ax_a2 = 2 if attn_sh else None
+    ax_a2 = 2 if attn_q_sh else None
     qg = _lin(p+"attn_q.weight", h, B)
     if (kv := _dual_dec(p+"attn_k.weight", p+"attn_v.weight", h, kv_loc * c.head_dim, False, B)) is not None: k, v = kv
     else: k, v = _lin(p+"attn_k.weight", h, B), _lin(p+"attn_v.weight", h, B)
@@ -686,11 +699,11 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     attn = Tensor.cat(*attn_parts, dim=2).contiguous()
     k_ag = K.attn_gate(h_loc, c.head_dim, B, attn_dt=attn.dtype, gate_dt=qg.dtype, out_dt=dtypes.float32, interleaved_qg=True)
     (ag,) = ops.run_uop(k_ag, (_alloc((1, B, h_loc * c.head_dim), dtypes.float32, ax=ax_a2, d=d_i),), attn, qg, B)
-    return _lin(p+"attn_output.weight", ag, B)
+    return _attn_out(p, ag, B, B, d_i)
 
   def _attn_sub_paged_batch(i:int, p:str, h:Tensor, d_i:str|tuple[str, ...], frq_t:Tensor, B:int,
                             pos_i:Tensor, bt_i:Tensor, max_pos:int|UOp) -> Tensor:
-    ax_a2 = 2 if attn_sh else None
+    ax_a1, ax_a2 = (1, 2) if attn_q_sh else (None, None)
     qg = _lin(p+"attn_q.weight", h, B)
     if (kv := _dual_dec(p+"attn_k.weight", p+"attn_v.weight", h, kv_loc * c.head_dim, False, B)) is not None: k, v = kv
     else: k, v = _lin(p+"attn_k.weight", h, B), _lin(p+"attn_v.weight", h, B)
@@ -704,7 +717,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
                                        qg_dt=qg.dtype, k_dt=k.dtype, v_dt=v.dtype, wq_dt=w_q.dtype, wk_dt=w_k.dtype,
                                        paged=True, batched=True, max_pages=max_pages)
     q_f16, assigned_kv, assigned_kv_s = ops.run_uop(
-      k_qk, (_alloc((1, h_loc, B, c.head_dim), dtypes.half, d=d_i), shared_kvs[i], shared_kv_scales[i]),
+      k_qk, (_alloc((1, h_loc, B, c.head_dim), dtypes.half, ax=ax_a1, d=d_i), shared_kvs[i], shared_kv_scales[i]),
       qg, k, v, w_q, w_k, frq_t, pos_i, bt_i)
     if use_idx:
       assert iq_in is not None and ik_in is not None
@@ -725,19 +738,19 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       part, stats = ops.run_uop(
         QK.gfx900_qsa_flash_decode_q8(kv_loc, G_qsa, c.head_dim, pool_phys, kp_i, K_pools, N_pools, C_qsa,
                                       T_pad=B, paged=True, batched=True, max_pages=max_pages),
-        (_alloc((1, h_loc, B * C_qsa, c.head_dim), dtypes.half, d=d_i),
-         _alloc((1, h_loc, B * C_qsa, 2), d=d_i)), q_f16, assigned_kv, assigned_kv_s, sel_p, pos_i, bt_i)
+        (_alloc((1, h_loc, B * C_qsa, c.head_dim), dtypes.half, ax=ax_a1, d=d_i),
+         _alloc((1, h_loc, B * C_qsa, 2), ax=ax_a1, d=d_i)), q_f16, assigned_kv, assigned_kv_s, sel_p, pos_i, bt_i)
     else:
       part, stats = ops.run_uop(
         QK.gfx900_qsa_flash_decode_q8(kv_loc, G_qsa, c.head_dim, pool_phys, kp_i, K_pools, N_pools, C_qsa,
                                       dense_only=True, T_pad=B, paged=True, batched=True, max_pages=max_pages),
-        (_alloc((1, h_loc, B * C_qsa, c.head_dim), dtypes.half, d=d_i),
-         _alloc((1, h_loc, B * C_qsa, 2), d=d_i)), q_f16, assigned_kv, assigned_kv_s, pos_i, bt_i)
+        (_alloc((1, h_loc, B * C_qsa, c.head_dim), dtypes.half, ax=ax_a1, d=d_i),
+         _alloc((1, h_loc, B * C_qsa, 2), ax=ax_a1, d=d_i)), q_f16, assigned_kv, assigned_kv_s, pos_i, bt_i)
     (attn,) = ops.run_uop(QK.qsa_flash_combine(h_loc, c.head_dim, C_qsa, B),
-                          (_alloc((1, h_loc, B, c.head_dim), d=d_i),), part, stats)
+                          (_alloc((1, h_loc, B, c.head_dim), ax=ax_a1, d=d_i),), part, stats)
     k_ag = K.attn_gate(h_loc, c.head_dim, B, attn_dt=attn.dtype, gate_dt=qg.dtype, out_dt=dtypes.float32, interleaved_qg=True)
     (ag,) = ops.run_uop(k_ag, (_alloc((1, B, h_loc * c.head_dim), dtypes.float32, ax=ax_a2, d=d_i),), attn, qg, B)
-    return _lin(p+"attn_output.weight", ag, B)
+    return _attn_out(p, ag, B, B, d_i)
 
   def _moe_sub(p:str, h:Tensor, d_i:str|tuple[str, ...], T:int|UOp, T_pad:int, h_dt:DType) -> tuple[Tensor, bool, Tensor, Tensor|None]:
     r_logits = _lin(p+"ffn_gate_inp.weight", h, T)
