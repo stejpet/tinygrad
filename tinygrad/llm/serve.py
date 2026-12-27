@@ -1,5 +1,5 @@
 from __future__ import annotations
-import functools, hmac, html, json, pathlib, queue, re, socket, socketserver, threading, time, traceback, typing, uuid
+import functools, hmac, html, inspect, json, os, pathlib, queue, re, socket, socketserver, threading, time, traceback, typing, urllib.parse, uuid
 from tinygrad.helpers import DEBUG, colored, stderr_log
 from tinygrad.viz.serve import TCPServerWithReuse, Handler as VizHandler
 from tinygrad.llm.tokenizer import SimpleTokenizer
@@ -11,7 +11,32 @@ from tinygrad.llm.scheduler import Request as SchedulerRequest, Scheduler
 
 DSML = "\uff5cDSML\uff5c"  # the DeepSeek tool call tags, between fullwidth bars
 
-def parse_tool_call(s:str) -> tuple[str, typing.Any]|None:
+def _parse_arg(value:str, prop:dict|None=None) -> typing.Any:
+  t = prop.get("type") if isinstance(prop, dict) else None
+  is_str = t == "string" or (isinstance(t, list) and "string" in t and set(t) <= {"string", "null"})
+  if is_str and not (isinstance(t, list) and "null" in t and value == "null"):
+    try: parsed = json.loads(value)
+    except json.JSONDecodeError: return value
+    return parsed if isinstance(parsed, str) else value
+  try: return json.loads(value)
+  except json.JSONDecodeError: return value
+
+def _tool_schemas(tools:list[dict]|None) -> dict[str, dict]|None:
+  if not tools: return None
+  schemas: dict[str, dict] = {}
+  for t in tools:
+    fn = t.get("function") if isinstance(t, dict) else None
+    if isinstance(fn, dict) and isinstance(fn.get("name"), str):
+      props = (fn.get("parameters") or {}).get("properties")
+      if isinstance(props, dict): schemas[fn["name"]] = props
+  return schemas or None
+
+def _accepts_kwarg(fn, name:str) -> bool:
+  try: sig = inspect.signature(fn)
+  except (TypeError, ValueError): return False
+  return name in sig.parameters or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+def parse_tool_call(s:str, tool_schemas:dict[str, dict]|None=None) -> tuple[str, typing.Any]|None:
   s = s.strip()
   # Kimi-K3 format: tool="name" index="1"<|sep|><|open|>argument key="key" type="string"<|sep|>value<|close|>argument<|sep|>...
   if (m := re.fullmatch(r'tool="([^"]+)"(?: index="\d+")?<\|sep\|>(.*)', s, re.DOTALL)):
@@ -30,12 +55,13 @@ def parse_tool_call(s:str) -> tuple[str, typing.Any]|None:
   if (m := re.fullmatch(r'<atem:function_calls>\s*<atem:invoke name="([^"]+)">\s*(.*?)\s*</atem:invoke>\s*</atem:function_calls>', s, re.DOTALL)):
     pattern = r'<atem:parameter name="([^"]+)">(.*?)</atem:parameter>'
     if re.sub(pattern, '', m[2], flags=re.DOTALL).strip(): return None
+    fn_name = html.unescape(m[1])
+    props = (tool_schemas or {}).get(fn_name) or {}
     args: dict[str, typing.Any] = {}
     for a in re.finditer(pattern, m[2], re.DOTALL):
-      try: val = json.loads(a[2])
-      except json.JSONDecodeError: val = a[2]
-      args[html.unescape(a[1])] = val
-    return html.unescape(m[1]), args
+      k = html.unescape(a[1])
+      args[k] = _parse_arg(a[2], props.get(k))
+    return fn_name, args
   if s.startswith("{"):  # hermes JSON format: {"name": ..., "arguments"|"parameters"|"args": {...}}
     try:
       call = json.loads(s)
@@ -48,29 +74,34 @@ def parse_tool_call(s:str) -> tuple[str, typing.Any]|None:
     (r"([\w.-]+)\s*((?:<arg_key>[^<]+</arg_key>\s*<arg_value>.*?</arg_value>\s*)*)$", r"<arg_key>([^<]+)</arg_key>\s*<arg_value>(.*?)</arg_value>"))
   for call_pattern, arg_pattern in patterns:
     if (fm := re.match(call_pattern, s, re.DOTALL)):
+      fn_name = fm.group(1)
+      props = (tool_schemas or {}).get(fn_name) or {}
       args = {}
       for pm in re.finditer(arg_pattern, fm.group(2), re.DOTALL):
         value = re.sub(r"^\r?\n|\r?\n\Z", "", pm.group(2))
-        try: args[pm.group(1)] = json.loads(value)
-        except json.JSONDecodeError: args[pm.group(1)] = value
-      return fm.group(1), args
+        args[pm.group(1)] = _parse_arg(value, props.get(pm.group(1)))
+      return fn_name, args
   return None
 
-def normalize_messages(messages:list[dict], *, allow_media:bool=False) -> list[str]:
+def normalize_messages(messages:list[dict], *, allow_media:bool=False, map_developer:bool=False) -> list[str]:
   # chat templates expect tool_call arguments as dicts (OpenAI clients send JSON strings)
   image_urls: list[str] = []
   for m in messages:
+    if map_developer and m.get("role") == "developer": m["role"] = "system"
     for tc in m.get("tool_calls") or []:
       if "function" in tc and isinstance(args := tc["function"].get("arguments"), str):
-        try: tc["function"]["arguments"] = json.loads(args)
-        except json.JSONDecodeError: pass
+        if not args.strip(): tc["function"]["arguments"] = {}
+        else:
+          try: tc["function"]["arguments"] = json.loads(args)
+          except json.JSONDecodeError: pass
     # string-only templates need text parts joined and explicit null content emptied
     if m.get("content", "") is None: m["content"] = ""
     elif isinstance(c := m.get("content"), list):
       if all(isinstance(p, dict) and p.get("type") == "text" for p in c):
-        m["content"] = "".join(p["text"] for p in c)
+        m["content"] = "".join(p.get("text") or "" for p in c)
       else:
         for p in c:
+          if isinstance(p, dict) and p.get("type") == "text" and p.get("text") is None: p["text"] = ""
           if isinstance(p, dict) and p.get("type") in ("image_url", "image"):
             if not allow_media:
               raise ValueError("image inputs are not enabled; start the server with --mmproj")
@@ -102,9 +133,11 @@ class StreamRouter:
              # Muse-Glimmer: recipient header selects self (reasoning), commentary/user (content), or tool name (ATEM call)
              ("<|start|>assistant to=self<|message|>", "<|eom|>", "<|start|>assistant", "<|eom|>",
               r"(<atem:function_calls>.*?(?:</atem:function_calls>|$))", "<|eom|>"))
-  def __init__(self, special_tokens:dict[str, int], reasoning:bool=False):
+  def __init__(self, special_tokens:dict[str, int], reasoning:bool=False, enable_tools:bool=True):
     self.think, self.end_think, self.start_content, self.end_content, self.call = next((f for f in self.FORMATS if f[-1] in special_tokens),
                                                                                        self.FORMATS[0])[:-1]
+    self.call_closed = self.call.replace("|$)", ")")
+    self.enable_tools = enable_tools
     self.buf = ""
     self.mode = "reasoning" if reasoning else "undecided"  # output inside a think block is sent as reasoning_content
   def split(self, tag:str, final:bool) -> tuple[str, bool]:
@@ -120,28 +153,51 @@ class StreamRouter:
     if self.mode == "undecided" and self.end_think == "<|eom|>":
       if "<|message|>" not in self.buf:
         if not final: return
-        self.mode = "tool" if self.buf.lstrip().startswith("<atem:function_calls>") else "content"
+        self.mode = "tool" if self.enable_tools and self.buf.lstrip().startswith("<atem:function_calls>") else "content"
       else:
         header, rest = self.buf.split("<|message|>", 1)
         if (h := header.strip().removeprefix(self.start_content).strip()).startswith("to="):
           recipient, self.buf = h[3:], rest
-          self.mode = "reasoning" if recipient == "self" else "content" if recipient in ("user", "commentary") else "tool"
+          self.mode = "reasoning" if recipient == "self" else "content" if (recipient in ("user", "commentary") or not self.enable_tools) else "tool"
         else: self.mode = "content"
     elif self.mode == "undecided":  # decide whether the next block is a think block, the content or tool calls
-      if not final and any(len(self.buf) < len(t) and t.startswith(self.buf) for t in (self.think, self.start_content)): return
-      if self.buf.startswith(self.think): self.mode, self.buf = "reasoning", self.buf[len(self.think):]
-      elif self.buf.startswith(self.start_content): self.mode, self.buf = "content", self.buf[len(self.start_content):]
-      else: self.mode = "tool"
+      if not self.start_content:
+        stripped = self.buf.lstrip()
+        if not final and ((not stripped and len(self.buf) <= len(self.think)) or
+                          (stripped and len(stripped) < len(self.think) and self.think.startswith(stripped))): return
+        if stripped.startswith(self.think): self.mode, self.buf = "reasoning", stripped[len(self.think):]
+        else: self.mode = "content"
+      else:
+        if not final and any(len(self.buf) < len(t) and t.startswith(self.buf) for t in (self.think, self.start_content)): return
+        if self.buf.startswith(self.think): self.mode, self.buf = "reasoning", self.buf[len(self.think):]
+        elif self.buf.startswith(self.start_content): self.mode, self.buf = "content", self.buf[len(self.start_content):]
+        else: self.mode = "tool" if self.enable_tools else "content"
     if self.mode == "reasoning":
       emit, done = self.split(self.end_think, final)
       if emit: yield "reasoning_content", emit
       if not done: return
       self.mode = "undecided" if self.start_content else "content"
     if self.mode == "content":
-      emit, found = self.split(self.end_content, final)
-      if emit: yield "content", emit
-      if found: self.mode, self.buf = ("undecided", self.buf) if self.start_content else ("tool", self.end_content + self.buf)
+      if not self.enable_tools and not self.start_content:
+        if self.buf:
+          emit, self.buf = self.buf, ""
+          yield "content", emit
+      else:
+        emit, found = self.split(self.end_content, final)
+        if emit: yield "content", emit
+        if found: self.mode, self.buf = ("undecided", self.buf) if self.start_content else ("tool", self.end_content + self.buf)
     if self.mode == "undecided": yield from self.route("", final)
+  def pop_tool_calls(self, final:bool=False) -> list[tuple[str, str]]:
+    if not self.enable_tools or self.mode != "tool": return []
+    if final:
+      calls = [(m.group(0), m.group(1)) for m in re.finditer(self.call, self.buf, re.DOTALL)]
+      self.buf = ""
+      return calls
+    calls: list[tuple[str, str]] = []
+    while (m := re.search(self.call_closed, self.buf, re.DOTALL)):
+      calls.append((m.group(0), m.group(1)))
+      self.buf = self.buf[m.end():]
+    return calls
 
 class Request(SchedulerRequest):
   def __init__(self, ids:list[int], disconnected:typing.Callable[[], bool], max_tokens:int|None=None, temperature:float=0.0,
@@ -155,6 +211,9 @@ class Request(SchedulerRequest):
 class Handler(VizHandler):
   server: LLMServer
   def log_request(self, code='-', size='-'): pass
+  def send_response(self, code, message=None):
+    self._responded = True
+    super().send_response(code, message)
   def end_headers(self):
     self.send_header("Access-Control-Allow-Origin", "*")
     super().end_headers()
@@ -170,21 +229,75 @@ class Handler(VizHandler):
     if hmac.compare_digest(auth, f"Bearer {self.server.api_key}"): return True
     self._send_error(401, "Invalid API key", err_type="authentication_error", code="invalid_api_key")
     return False
+  def _model_obj(self) -> dict[str, typing.Any]:
+    return {"id":self.server.model_name, "object":"model", "created":self.server.created,
+            "owned_by":"tinygrad", "meta":{"n_ctx":getattr(self.server.model, "max_context", 0)}}
+  def _read_body(self) -> bytes:
+    if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+      chunks: list[bytes] = []
+      while True:
+        line = self.rfile.readline()
+        if not line or not line.endswith(b"\n"): raise ValueError("malformed chunked encoding")
+        size = int(line.split(b";", 1)[0].strip(), 16)
+        if size < 0: raise ValueError("negative chunk size")
+        if size == 0:
+          while self.rfile.readline() not in (b"\r\n", b"\n", b""): pass
+          return b"".join(chunks)
+        data = self.rfile.read(size)
+        if len(data) != size: raise ValueError("truncated chunk")
+        if self.rfile.readline() not in (b"\r\n", b"\n"): raise ValueError("missing chunk CRLF")
+        chunks.append(data)
+    content_length = int(self.headers.get("Content-Length", "0"))
+    if content_length < 0: raise ValueError("negative Content-Length")
+    return self.rfile.read(content_length)
+  def stream_json(self, source):
+    errored = False
+    try:
+      self.send_response(200)
+      self.send_header("Content-Type", "text/event-stream")
+      self.send_header("Cache-Control", "no-cache")
+      self.send_header("X-Accel-Buffering", "no")
+      self.end_headers()
+      for r in source:
+        if isinstance(r, str): self.wfile.write(r.encode("utf-8"))
+        else:
+          if isinstance(r, dict) and "error" in r: errored = True
+          self.wfile.write(f"data: {json.dumps({k:v for k, v in r.items() if not k.startswith('_')})}\n\n".encode("utf-8"))
+        self.wfile.flush()
+      if not errored:
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+    except (BrokenPipeError, ConnectionResetError): source.close()
   def do_OPTIONS(self):
     self.send_response(204)
-    self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-    self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+    self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+    self.send_header("Access-Control-Allow-Headers", self.headers.get("Access-Control-Request-Headers") or "*")
     self.send_header("Content-Length", "0")
     self.end_headers()
   def do_GET(self):
+    self._responded = False
+    try: self._handle_get()
+    except (BrokenPipeError, ConnectionResetError): pass
+    except Exception as e:
+      traceback.print_exc()
+      if not self._responded: self._send_error(500, f"{type(e).__name__}: {e}", err_type="server_error", code="internal_error")
+  def _handle_get(self):
     path = self.path.split("?", 1)[0]
-    if path == "/health": self.send_data(json.dumps({"status":"ok"}).encode())
-    elif path == "/v1/models":
+    if path in ("/health", "/v1/health"): self.send_data(json.dumps({"status":"ok"}).encode())
+    elif path in ("/v1/models", "/models"):
       if not self._check_auth(): return
-      self.send_data(json.dumps({"object":"list","data":[{"id":self.server.model_name,"object":"model"}]}).encode())
+      self.send_data(json.dumps({"object":"list", "data":[self._model_obj()]}).encode())
+    elif path.startswith(("/v1/models/", "/models/")):
+      if not self._check_auth(): return
+      prefix = "/v1/models/" if path.startswith("/v1/models/") else "/models/"
+      mid = urllib.parse.unquote(path[len(prefix):])
+      if mid == self.server.model_name: self.send_data(json.dumps(self._model_obj()).encode())
+      else: self._send_error(404, f"The model '{mid}' does not exist", code="model_not_found")
     elif path.startswith("/assets/"): super().do_GET()
-    else: self.send_data((pathlib.Path(__file__).parent / "chat.html").read_bytes(), content_type="text/html")
-  def run_model(self, req:Request, model_name:str, include_usage:bool=False, reasoning:bool=False, continuous_usage:bool=False):
+    elif path in ("/", "/index.html"): self.send_data((pathlib.Path(__file__).parent / "chat.html").read_bytes(), content_type="text/html")
+    else: self._send_error(404, f"Unknown endpoint {path}", code="not_found")
+  def run_model(self, req:Request, model_name:str, include_usage:bool=False, reasoning:bool=False, continuous_usage:bool=False,
+                tool_schemas:dict[str, dict]|None=None, enable_tools:bool=True, ping_interval:float|None=None):
     tok = self.server.tok
     prompt_tokens = len(req.ids)
     tmpl = {"id":f"chatcmpl-{uuid.uuid4().hex[:24]}", "object":"chat.completion.chunk", "created":int(time.time()), "model":model_name}
@@ -197,7 +310,7 @@ class Handler(VizHandler):
       if continuous_usage: ret["usage"] = usage()
       return ret
     dec = tok.stream_decoder()
-    router = StreamRouter(tok._special_tokens, reasoning)
+    router = StreamRouter(tok._special_tokens, reasoning, enable_tools=enable_tools)
     stops = req.stop
     stop_buf, stopped = "", False
     def filter_stop(piece:str, final:bool=False) -> str:
@@ -215,44 +328,73 @@ class Handler(VizHandler):
       hold = max((i for s in stops for i in range(1, min(len(stop_buf), len(s) - 1) + 1) if s.startswith(stop_buf[-i:])), default=0)
       emit, stop_buf = stop_buf[:len(stop_buf)-hold], stop_buf[len(stop_buf)-hold:]
       return emit
+    tool_call_count = 0
+    last_emit = time.monotonic()
+    def emit_tool_calls(final:bool=False):
+      nonlocal tool_call_count, last_emit
+      for raw, inner in router.pop_tool_calls(final=final):
+        last_emit = time.monotonic()
+        if (parsed := parse_tool_call(inner, tool_schemas)) is None:
+          stderr_log(f"{colored('failed to parse tool call', 'red')}: {inner[:200]}\n")
+          yield chunk({"content":raw})  # don't silently drop output the client can't use
+        else:
+          name, args = parsed
+          tc = {"index":tool_call_count, "id":f"call_{uuid.uuid4().hex[:24]}", "type":"function",
+                "function":{"name":name, "arguments":args if isinstance(args, str) else json.dumps(args)}}
+          tool_call_count += 1
+          yield chunk({"tool_calls":[tc]})
     self.server.waiting.put(req)
     yield chunk({"role":"assistant", "content":""})
-    while (next_id := req.out.get()) is not None:
+    last_emit = time.monotonic()
+    while True:
+      if ping_interval and ping_interval > 0:
+        try: next_id = req.out.get(timeout=ping_interval)
+        except queue.Empty:
+          yield ": keep-alive\n\n"
+          last_emit = time.monotonic()
+          continue
+      else: next_id = req.out.get()
+      if next_id is None: break
       out.append(next_id)
+      emitted = False
       if not stopped:
         piece = filter_stop(dec(next_id))
         if piece or not stops:
-          for field, delta in router.route(piece): yield chunk({field:delta})
+          for field, delta in router.route(piece):
+            emitted = True
+            last_emit = time.monotonic()
+            yield chunk({field:delta})
+          for tc_chunk in emit_tool_calls(final=False):
+            emitted = True
+            yield tc_chunk
+      if not emitted and ping_interval and ping_interval > 0 and time.monotonic() - last_emit >= ping_interval:
+        yield ": keep-alive\n\n"
+        last_emit = time.monotonic()
     if req.error is not None:
       yield {"error":{"message":f"{type(req.error).__name__}: {req.error}", "type":"server_error", "code":"generation_failed"}}
       return
     finish_reason = req.finish_reason
     for field, delta in router.route(filter_stop(dec(), final=True), final=True): yield chunk({field:delta})
-    tool_calls: list[dict] = []
-    for m in re.finditer(router.call, router.buf, re.DOTALL):
-      if (parsed := parse_tool_call(m.group(1))) is None:
-        stderr_log(f"{colored('failed to parse tool call', 'red')}: {m.group(1)[:200]}\n")
-        yield chunk({"content":m.group(0)})  # don't silently drop output the client can't use
-      else:
-        name, args = parsed
-        tool_calls.append({"index":len(tool_calls), "id":f"call_{uuid.uuid4().hex[:24]}", "type":"function",
-                           "function":{"name":name, "arguments":args if isinstance(args, str) else json.dumps(args)}})
-    if tool_calls:
-      yield chunk({"tool_calls":tool_calls})
-      if finish_reason == "stop": finish_reason = "tool_calls"
+    yield from emit_tool_calls(final=True)
+    if tool_call_count and finish_reason == "stop": finish_reason = "tool_calls"
     yield chunk({}, finish_reason)
     if include_usage: yield {"choices": [], "usage": usage(), **tmpl}
   def do_POST(self):
+    self._responded = False
+    try: self._handle_post()
+    except (BrokenPipeError, ConnectionResetError): pass
+    except Exception as e:
+      traceback.print_exc()
+      if not self._responded: self._send_error(500, f"{type(e).__name__}: {e}", err_type="server_error", code="internal_error")
+  def _handle_post(self):
     request_st = time.perf_counter()
     path = self.path.split("?", 1)[0]
     log_prefix = f"{path}  {colored('--', 'BLACK')}  "
-    if path != "/v1/chat/completions":
+    if path not in ("/v1/chat/completions", "/chat/completions"):
       return self._send_error(404, f"Unknown endpoint {path}", code="not_found")
     if not self._check_auth(): return
     try:
-      content_length = int(self.headers.get("Content-Length", "0"))
-      if content_length < 0: raise ValueError("negative Content-Length")
-      raw_body = self.rfile.read(content_length)
+      raw_body = self._read_body()
       body: dict[str, typing.Any] = json.loads(raw_body.decode("utf-8"))
       if not isinstance(body, dict): raise ValueError("request body must be a JSON object")
     except Exception as e:
@@ -266,11 +408,46 @@ class Handler(VizHandler):
       return self._send_error(400, "'chat_template_kwargs' must be an object", param="chat_template_kwargs")
     tmpl_kwargs: dict[str, typing.Any] = {"preserve_thinking": True, **self.server.chat_template_kwargs}
     if req_ctk: tmpl_kwargs.update(req_ctk)
+    if "preserve-thinking" in tmpl_kwargs: tmpl_kwargs["preserve_thinking"] = tmpl_kwargs.pop("preserve-thinking")
     if body.get("reasoning_effort") is not None: tmpl_kwargs["reasoning_effort"] = body["reasoning_effort"]
-    if body.get("enable_thinking") is not None:
-      tmpl_kwargs["enable_thinking"] = body["enable_thinking"]
-      if body["enable_thinking"] is False and body.get("reasoning_effort") is None and not (req_ctk and "reasoning_effort" in req_ctk):
-        tmpl_kwargs.pop("reasoning_effort", None)
+    if body.get("enable_thinking") is not None: tmpl_kwargs["enable_thinking"] = body["enable_thinking"]
+    req_et = body.get("enable_thinking") if body.get("enable_thinking") is not None else (req_ctk.get("enable_thinking") if req_ctk else None)
+    req_re = body.get("reasoning_effort") if body.get("reasoning_effort") is not None else (req_ctk.get("reasoning_effort") if req_ctk else None)
+    re_val = tmpl_kwargs.get("reasoning_effort")
+    if isinstance(re_val, str) and re_val.lower() in ("none", "off"):
+      tmpl_kwargs["enable_thinking"] = False
+      tmpl_kwargs.pop("reasoning_effort", None)
+    elif tmpl_kwargs.get("enable_thinking") is False:
+      if req_re is not None and req_et is None: tmpl_kwargs["enable_thinking"] = True
+      else: tmpl_kwargs.pop("reasoning_effort", None)
+    tools = body.get("tools")
+    if tools is not None and not isinstance(tools, list):
+      return self._send_error(400, "'tools' must be a list", param="tools")
+    tool_choice = body.get("tool_choice")
+    enable_tools = True
+    if tool_choice == "none":
+      tools, enable_tools = None, False
+    elif isinstance(tool_choice, dict):
+      tc_type = tool_choice.get("type")
+      if tc_type == "function":
+        fn_name = (tool_choice.get("function") or {}).get("name") if isinstance(tool_choice.get("function"), dict) else None
+        if not isinstance(fn_name, str) or not fn_name:
+          return self._send_error(400, "tool_choice function missing name", param="tool_choice")
+        tools = [t for t in (tools or []) if isinstance(t, dict) and (t.get("function") or {}).get("name") == fn_name]
+        if not tools: return self._send_error(400, f"Unknown tool_choice function '{fn_name}'", param="tool_choice")
+      elif tc_type == "allowed_tools":
+        allowed_obj = tool_choice.get("allowed_tools")
+        if not isinstance(allowed_obj, dict) or not isinstance(allowed_obj.get("tools"), list):
+          return self._send_error(400, "invalid allowed_tools", param="tool_choice")
+        if allowed_obj.get("mode") == "none": tools, enable_tools = None, False
+        else:
+          allowed = {((a.get("function") or {}).get("name") or a.get("name")) if isinstance(a, dict) else a for a in allowed_obj["tools"]}
+          if tools is not None:
+            tools = [t for t in tools if isinstance(t, dict) and (t.get("function") or {}).get("name") in allowed]
+    elif tool_choice is not None and tool_choice not in ("auto", "required"):
+      return self._send_error(400, f"Invalid tool_choice: {tool_choice}", param="tool_choice")
+    if tool_choice not in (None, "none") and _accepts_kwarg(self.server.template.render, "tool_choice"):
+      tmpl_kwargs["tool_choice"] = tool_choice
     try:
       max_tokens_raw = body.get("max_completion_tokens") if body.get("max_completion_tokens") is not None else body.get("max_tokens")
       max_tokens = int(max_tokens_raw) if max_tokens_raw is not None else None
@@ -288,9 +465,12 @@ class Handler(VizHandler):
     else: return self._send_error(400, "'stop' must be a string or list of strings", param="stop")
     # render and tokenize (decode/preprocess any images on HTTP thread; GPU encode runs strictly on main inference thread)
     image_specs: list[tuple[int, typing.Any, int, int, str]]|None = None
+    tmpl_src = getattr(self.server.template, "_source", None) or (ct if isinstance(ct := getattr(self.server.tok, "chat_template", None), str) else None)
+    if tmpl_kwargs.get("reasoning_effort") == "medium" and tmpl_src and "xhigh" in tmpl_src and "medium" not in tmpl_src:
+      tmpl_kwargs["reasoning_effort"] = "high"
     try:
       mmproj = self.server.mmproj
-      image_urls = normalize_messages(messages, allow_media=(mmproj is not None))
+      image_urls = normalize_messages(messages, allow_media=(mmproj is not None), map_developer=(tmpl_src is None or "developer" not in tmpl_src))
       pre_images: list[tuple[typing.Any, int, int, str]] = []
       if image_urls:
         assert mmproj is not None
@@ -298,7 +478,13 @@ class Handler(VizHandler):
           img, sha = decode_image_with_hash(url, allow_file=False)
           patches, gh, gw = preprocess_image(img, mmproj.cfg, mmproj.min_tokens, mmproj.max_tokens)
           pre_images.append((patches, gh, gw, sha))
-      rendered = self.server.template.render(messages=messages, tools=body.get("tools"), add_generation_prompt=True, **tmpl_kwargs)
+      try:
+        rendered = self.server.template.render(messages=messages, tools=tools, add_generation_prompt=True, **tmpl_kwargs)
+      except Exception:
+        if tmpl_kwargs.get("reasoning_effort") == "medium":
+          tmpl_kwargs["reasoning_effort"] = "high"
+          rendered = self.server.template.render(messages=messages, tools=tools, add_generation_prompt=True, **tmpl_kwargs)
+        else: raise
       raw_ids: list[int] = self.server.tok.encode(rendered)
       if pre_images:
         assert mmproj is not None
@@ -336,11 +522,14 @@ class Handler(VizHandler):
     continuous_usage = include_usage and stream_options.get("continuous_usage_stats", False)
     model_name = body.get("model") or self.server.model_name
     chunks = self.run_model(req, model_name, include_usage, continuous_usage=continuous_usage,
-                            reasoning=rendered.rstrip().endswith(tuple(f[0] for f in StreamRouter.FORMATS)))
+                            reasoning=rendered.rstrip().endswith(tuple(f[0] for f in StreamRouter.FORMATS)),
+                            tool_schemas=_tool_schemas(tools), enable_tools=enable_tools,
+                            ping_interval=self.server.sse_ping_interval if body.get("stream") else None)
     if body.get("stream"): self.stream_json(chunks)
     else:
       out, reasoning, tool_calls, finish_reason = [], [], [], "stop"
       for c in chunks:
+        if isinstance(c, str): continue
         if "error" in c: return self.send_data(json.dumps(c).encode(), status_code=500)
         if not c["choices"]: continue
         choice = c["choices"][0]
@@ -386,6 +575,8 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     self.mmproj = mmproj
     self.image_pad_id = (image_pad_id if image_pad_id is not None else
                          (getattr(tok, "_special_tokens", None) or getattr(tok, "special_tokens", None) or {}).get("<|image_pad|>", 248056))
+    self.created = int(time.time())
+    self.sse_ping_interval = float(os.environ.get("SSE_PING_INTERVAL", "15.0"))
     self.waiting: queue.Queue[Request|None] = queue.Queue()
     super().__init__(server_address, Handler)
 
