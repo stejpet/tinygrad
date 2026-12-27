@@ -38,6 +38,7 @@ class FallbackTemplate:
   # minimal jinja2.Template-compatible chat template without jinja2, no tool calling support
   def __init__(self, tok:SimpleTokenizer): self.tok = tok
   def role(self, role:str) -> str:
+    if role == 'developer': role = 'system'
     if self.tok.preset == 'olmo': return "<|" + role + "|>\n"  # OLMoE Instruct format
     if self.tok.preset == 'kimi-k2': return "<|im_" + role + "|>" + role + "<|im_middle|>"
     if self.tok.preset == 'qwen2': return "<|im_start|>" + role + "\n"
@@ -54,7 +55,7 @@ class FallbackTemplate:
     if self.tok.preset == 'glm4': return ""
     if self.tok.preset == 'tekken': return "[/INST]"
     return self.tok.decode([self.tok.eos_id])
-  def render(self, messages:list[dict], tools=None, add_generation_prompt:bool=True, preserve_thinking:bool=False) -> str:
+  def render(self, messages:list[dict], tools=None, add_generation_prompt:bool=True, preserve_thinking:bool=False, **kwargs) -> str:
     out = self.tok.decode([self.tok.bos_id] if self.tok.add_bos and self.tok.bos_id is not None else [])
     out += "<sop>" if self.tok.preset == 'glm4' else ""
     for msg in messages:
@@ -140,6 +141,7 @@ def main():
       env.globals['bos_token'] = tok.decode([tok.bos_id]) if tok.bos_id is not None else ""
       env.globals['eos_token'] = tok.decode([tok.eos_id])
       template = env.from_string(ct)
+      setattr(template, "_source", ct)
     except ImportError: print("warning: jinja2 is not installed, the model's chat template is disabled")
 
   # warmup the JIT
