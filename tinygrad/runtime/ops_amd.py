@@ -24,6 +24,11 @@ SQTT = ContextVar("SQTT", int(abs(VIZ.value)>=2))
 SQTT_ITRACE_SE_MASK, SQTT_LIMIT_SE, SQTT_SIMD_SEL, SQTT_TOKEN_EXCLUDE = \
   ContextVar("SQTT_ITRACE_SE_MASK", 0b11), ContextVar("SQTT_LIMIT_SE", 0), ContextVar("SQTT_SIMD_SEL", 0), ContextVar("SQTT_TOKEN_EXCLUDE", 0)
 PMC = ContextVar("PMC", int(abs(VIZ.value)>=2))
+AMD_PREFILL_CU_MASK = ContextVar("AMD_PREFILL_CU_MASK", 0)
+AMD_PREFILL_CU_ONLY_GEMM = ContextVar("AMD_PREFILL_CU_ONLY_GEMM", 0)
+AMD_PREFILL_WAVES = ContextVar("AMD_PREFILL_WAVES", 0)
+_AMD_PREFILL_HEAVY_PFX = ("gfx900_gemm_", "gfx900_moe_gemm_", "gfx900_moe_q6_", "gfx900_gdn_chunked",
+                          "gfx900_qsa_flash_prefill", "gfx900_qsa_flash_sparse_prefill")
 
 RING_SIZE = 16 << 20
 SDMA_MAX_COPY = 1 << 30
@@ -401,6 +406,15 @@ def mec_exec(ctx:MECCtx, call:UOp, prg:UOp) -> list[sint]:
     pkts += wreg(gc.regCOMPUTE_RESTART_X, 0, 0, 0)
     pkts += wreg(gc.regCOMPUTE_RESOURCE_LIMITS, gc.regCOMPUTE_RESOURCE_LIMITS.encode(waves_per_sh=getenv("WAVES_PER_SH")))
     pkts += wreg(gc.regCOMPUTE_START_X, 0, 0, 0, *local_size, 0, 0)
+  pf_cu, pf_w = AMD_PREFILL_CU_MASK.value, AMD_PREFILL_WAVES.value
+  if pf_cu or pf_w:
+    pf_pfx = ("gfx900_gemm_",) if AMD_PREFILL_CU_ONLY_GEMM.value else _AMD_PREFILL_HEAVY_PFX
+    is_heavy_pf = (getattr(prg.src[0].arg, "name", "") if prg.src else "").startswith(pf_pfx)
+    if pf_cu:
+      m = pf_cu if is_heavy_pf else 0xffffffff
+      for se in range(8 if gc.version[0] != 9 else 4): pkts += wreg(getattr(gc, f'regCOMPUTE_STATIC_THREAD_MGMT_SE{se}'), m)
+    if pf_w:
+      pkts += wreg(gc.regCOMPUTE_RESOURCE_LIMITS, gc.regCOMPUTE_RESOURCE_LIMITS.encode(waves_per_sh=pf_w if is_heavy_pf else getenv("WAVES_PER_SH")))
   pkts += pkt3(pm4.PACKET3_DISPATCH_DIRECT, *global_size, dispatch_init)
   if sqtt_on(): pkts += pkt3(pm4.PACKET3_EVENT_WRITE, pm4.EVENT_TYPE(import_soc(gc.version).THREAD_TRACE_MARKER) | pm4.EVENT_INDEX(0))
   if pmc_on() or sqtt_on():
@@ -436,6 +450,10 @@ def mec_start(ctx:MECCtx) -> list[sint]:
     pkts += wreg(ctx.gc.regCOMPUTE_RESTART_X, 0, 0, 0)
     pkts += wreg(ctx.gc.regCOMPUTE_RESOURCE_LIMITS, ctx.gc.regCOMPUTE_RESOURCE_LIMITS.encode(waves_per_sh=getenv("WAVES_PER_SH")))
     pkts += wreg(ctx.gc.regCOMPUTE_START_X, 0, 0, 0, 1, 1, 1, 0, 0)
+  if AMD_PREFILL_CU_MASK.value:
+    for se in range(8 if ctx.gc.version[0] != 9 else 4): pkts += wreg(getattr(ctx.gc, f'regCOMPUTE_STATIC_THREAD_MGMT_SE{se}'), 0xffffffff)
+  if AMD_PREFILL_WAVES.value and not getenv("AMD_PM4_FAST_EXEC", 1):
+    pkts += wreg(ctx.gc.regCOMPUTE_RESOURCE_LIMITS, ctx.gc.regCOMPUTE_RESOURCE_LIMITS.encode(waves_per_sh=getenv("WAVES_PER_SH")))
   if ctx.xccs > 1: # every xcc runs the ring and takes its thread groups of a dispatch. kfd leaves that unset on a pm4 queue
     pkts += wreg(ctx.gc.regCOMPUTE_TG_CHUNK_SIZE, 1)
     xcc_id = AMDReg("regCOMPUTE_CURRENT_LOGIC_XCC_ID", 0xe25, 0, {}, ctx.gc.bases)

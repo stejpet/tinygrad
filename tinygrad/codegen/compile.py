@@ -1,6 +1,6 @@
 from dataclasses import replace
 from tinygrad.helpers import CAPTURE_PROCESS_REPLAY, DEBUG, ansipad, Context, to_tuple, tqdm, BEAM, PROFILE, pluralize, SCACHE
-from tinygrad.helpers import srccache_get, srccache_put, NO_MEMORY_PLANNER, Target
+from tinygrad.helpers import srccache_get, srccache_put, NO_MEMORY_PLANNER, Target, ContextVar
 from tinygrad.uop.ops import get_process_replay_loc, Ops, PatternMatcher, UOp, UPat, graph_rewrite, ProgramInfo, KernelInfo
 from tinygrad.uop.ops import pm_flatten_linear, rewrite_group
 from tinygrad.device import Device, DEV, host_of, Compiled
@@ -94,8 +94,10 @@ def compile_linear(linear:UOp, beam:int|None=None, validate=False, profile:bool|
   if linear.op is Ops.LINEAR: linear = canonical_alloc_slots(linear)
 
   # cache lookup
+  amd_pf = tuple(v.value for k in ("AMD_PREFILL_CU_MASK", "AMD_PREFILL_CU_ONLY_GEMM", "AMD_PREFILL_WAVES")
+                 if (v:=ContextVar._cache.get(k)) is not None)
   key = (linear, beam, bool(validate), profile, tuple(DEV.value), NO_MEMORY_PLANNER.value,
-         *[x.value for x in to_program_config+schedule_config])
+         *[x.value for x in to_program_config+schedule_config], *(amd_pf if any(amd_pf) else ()))
   if cache and SCACHE and (hit:=schedule_cache.get(key)) is not None: return hit
   disk_key = {"key": linear.key + repr((key[1:], get_targets(linear))).encode()} if cache and SCACHE >= 2 and not profile else None
   if disk_key is not None and (hit:=srccache_get("linear_cache", disk_key)) is not None: return schedule_cache.setdefault(key, hit)
