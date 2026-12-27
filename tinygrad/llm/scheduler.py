@@ -16,11 +16,12 @@ class StepPlan:
 
 class Request:
   def __init__(self, ids:list[int], disconnected:Callable[[], bool]=lambda:False, max_tokens:int|None=None,
-               temperature:float=0.0, top_k:int=0, top_p:float=1.0, min_p:float=0.0):
+               temperature:float=0.0, top_k:int=0, top_p:float=1.0, min_p:float=0.0, system_prefix_len:int=0):
     if max_tokens is not None and max_tokens < 0: raise ValueError("max_tokens must be nonnegative")
     self.ids = list(ids)  # the scheduler owns this prompt; callers must not mutate it
     self.disconnected, self.max_tokens, self.temperature = disconnected, max_tokens, temperature
     self.top_k, self.top_p, self.min_p = top_k, top_p, min_p
+    self.system_prefix_len = max(0, int(system_prefix_len))
     self.generated: list[int] = []
     self.n = 0
     self.state: Any = None  # opaque adapter-owned execution/cache state
@@ -174,6 +175,9 @@ class Scheduler:
       req = self.filling.pop(fill_idx)
       target = req.prefill_target
       end = min(req.n + self.prefill_chunk, target)
+      if (pb_fn := getattr(self.adapter, "prefill_boundary", None)) is not None:
+        if (b_end := pb_fn(req)) is not None and req.n < b_end < end:
+          end = b_end
       start_n = req.n
       try: result = self.adapter.prefill(req, end, replay=bool(req.generated))
       except Exception as e:

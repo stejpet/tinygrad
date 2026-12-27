@@ -1,5 +1,7 @@
 from __future__ import annotations
 import array
+from collections import OrderedDict
+from dataclasses import dataclass
 from typing import Any, Sequence
 
 class PageManager:
@@ -172,3 +174,196 @@ class PageManager:
     raw = memoryview(arr).cast("B")
     if len(mv) < len(raw): raise ValueError(f"byte out_buf too small: {len(mv)} < {len(raw)}")
     mv[:len(raw)] = raw
+def coalesce_page_runs(pages:Sequence[int]) -> list[tuple[int, int, int]]:
+  """Coalesces physical page IDs into `(phys_start, count, logical_start)` contiguous runs for minimal DMA calls."""
+  if not pages: return []
+  runs: list[tuple[int, int, int]] = []
+  p_start = prev = pages[0]
+  l_start = 0
+  count = 1
+  for i in range(1, len(pages)):
+    pg = pages[i]
+    if pg == prev + 1:
+      prev = pg
+      count += 1
+    else:
+      runs.append((p_start, count, l_start))
+      p_start = prev = pg
+      l_start = i
+      count = 1
+  runs.append((p_start, count, l_start))
+  return runs
+
+def _media_prefix(media_spans:tuple[Any, ...], length:int) -> tuple[Any, ...]:
+  return tuple(m for m in media_spans if m[0] < length)
+
+@dataclass(frozen=True)
+class KVCacheSliceSpec:
+  """Describes a KV or indexer cache tensor for compact D2H/H2D prefix caching."""
+  tensor: Any
+  seq_axis: int
+  elems_per_page: int = 0  # > 0 for paged pools; 0 for contiguous per-slot buffers
+  token_divisor: int = 1   # for non-paged buffers: elements = ceil(n_tokens / token_divisor)
+  shape: tuple[int, ...]|None = None  # optional explicit logical shape (e.g. for 1D reloaded JIT cache buffers)
+
+@dataclass
+class RamPrefixEntry:
+  """Immutable host-RAM snapshot of a cached token prefix (KV/indexer slices + optional recurrent states)."""
+  tokens: tuple[int, ...]
+  media_spans: tuple[Any, ...]
+  n_pages: int
+  kv_blobs: list[list[memoryview]]
+  rec_blobs: list[list[memoryview]]
+  nbytes: int
+  pinned: bool = False
+
+class RamPrefixCache:
+  """Bounded host-RAM LRU prefix cache for idle slots and shared system prompts (stdlib only)."""
+  def __init__(self, max_bytes:int=0):
+    if max_bytes < 0: raise ValueError(f"max_bytes must be nonnegative, got {max_bytes}")
+    self.max_bytes: int = int(max_bytes)
+    self._entries: OrderedDict[tuple[tuple[int, ...], tuple[Any, ...]], RamPrefixEntry] = OrderedDict()
+    self._total_bytes: int = 0
+    self.hits: int = 0
+    self.saves: int = 0
+    self.evictions: int = 0
+    self.skipped_oversize: int = 0
+
+  @property
+  def enabled(self) -> bool: return self.max_bytes > 0
+
+  @property
+  def total_bytes(self) -> int: return self._total_bytes
+
+  @property
+  def num_entries(self) -> int: return len(self._entries)
+
+  def __len__(self) -> int: return len(self._entries)
+
+  def _key(self, tokens:Sequence[int], media_spans:tuple[Any, ...]=()) -> tuple[tuple[int, ...], tuple[Any, ...]]:
+    tok_t = tokens if isinstance(tokens, tuple) else tuple(tokens)
+    return (tok_t, _media_prefix(media_spans, len(tok_t)))
+
+  def contains(self, tokens:Sequence[int], media_spans:tuple[Any, ...]=()) -> bool:
+    if not self.enabled or not self._entries: return False
+    return self._key(tokens, media_spans) in self._entries
+
+  def touch(self, tokens:Sequence[int], media_spans:tuple[Any, ...]=()) -> bool:
+    if not self.enabled: return False
+    key = self._key(tokens, media_spans)
+    if key not in self._entries: return False
+    self._entries.move_to_end(key)
+    return True
+
+  def touch_entry(self, entry:RamPrefixEntry) -> bool:
+    return self.touch(entry.tokens, entry.media_spans)
+
+  def record_hit(self, entry:RamPrefixEntry) -> None:
+    self.hits += 1
+    self.touch_entry(entry)
+
+  def evict_for(self, needed_bytes:int, *, allow_pinned:bool=False) -> bool:
+    """Evicts LRU entries (unpinned first) so `total_bytes + needed_bytes <= max_bytes`. Returns True if room is available."""
+    if not self.enabled or needed_bytes > self.max_bytes: return False
+    if self._total_bytes + needed_bytes <= self.max_bytes: return True
+    if not allow_pinned:
+      pinned_bytes = sum(e.nbytes for e in self._entries.values() if e.pinned)
+      if pinned_bytes + needed_bytes > self.max_bytes: return False
+    # Pass 1: evict unpinned entries in LRU order
+    if self._total_bytes + needed_bytes > self.max_bytes:
+      for k in list(self._entries.keys()):
+        if self._total_bytes + needed_bytes <= self.max_bytes: break
+        if not self._entries[k].pinned:
+          ev = self._entries.pop(k)
+          self._total_bytes -= ev.nbytes
+          self.evictions += 1
+    # Pass 2: evict pinned entries in LRU order only when explicitly allowed (e.g. inserting a new pinned system prompt)
+    if allow_pinned and self._total_bytes + needed_bytes > self.max_bytes:
+      while self._entries and self._total_bytes + needed_bytes > self.max_bytes:
+        _, ev = self._entries.popitem(last=False)
+        self._total_bytes -= ev.nbytes
+        self.evictions += 1
+    return self._total_bytes + needed_bytes <= self.max_bytes
+
+  def put(self, entry:RamPrefixEntry) -> bool:
+    """Inserts or updates `entry` under strict byte budget with LRU eviction. Returns True if cached."""
+    if not self.enabled: return False
+    if entry.nbytes < 0: raise ValueError(f"entry.nbytes must be nonnegative, got {entry.nbytes}")
+    if entry.nbytes > self.max_bytes:
+      self.skipped_oversize += 1
+      return False
+    key = self._key(entry.tokens, entry.media_spans)
+    old = self._entries.get(key)
+    pinned = entry.pinned or (old.pinned if old is not None else False)
+    if old is not None:
+      del self._entries[key]
+      self._total_bytes -= old.nbytes
+    if not self.evict_for(entry.nbytes, allow_pinned=pinned):
+      if old is not None:
+        self._entries[key] = old
+        self._total_bytes += old.nbytes
+      return False
+    if pinned != entry.pinned:
+      entry = RamPrefixEntry(entry.tokens, entry.media_spans, entry.n_pages, entry.kv_blobs, entry.rec_blobs, entry.nbytes, pinned=pinned)
+    self._entries[key] = entry
+    self._total_bytes += entry.nbytes
+    self.saves += 1
+    return True
+
+  def find_longest_match(self, history:Sequence[int], media_spans:tuple[Any, ...]=(), *,
+                         max_len:int|None=None, recurrent:bool=True, touch:bool=False) -> tuple[RamPrefixEntry|None, int]:
+    """Finds the cached entry with the longest valid prefix match for `history[:limit]`."""
+    if not self.enabled or not self._entries: return None, 0
+    limit = len(history) if max_len is None else min(len(history), max_len)
+    if limit <= 0: return None, 0
+    best_key: tuple[tuple[int, ...], tuple[Any, ...]]|None = None
+    best_entry: RamPrefixEntry|None = None
+    best_n = 0
+    h0 = history[0]
+    if recurrent:
+      # For recurrent GDN/PLE models, states cannot be rolled back mid-sequence: ONLY exact prefix match is valid!
+      for key, entry in self._entries.items():
+        e_toks = entry.tokens
+        n = len(e_toks)
+        if n < best_n or n == 0 or n > limit or e_toks[0] != h0: continue
+        if all(a == b for a, b in zip(e_toks, history)) and _media_prefix(media_spans, n) == entry.media_spans:
+          best_key, best_entry, best_n = key, entry, n
+    else:
+      for key, entry in self._entries.items():
+        e_toks = entry.tokens
+        if not e_toks or e_toks[0] != h0: continue
+        cap = min(len(e_toks), limit)
+        if cap < best_n: continue
+        n = 0
+        while n < cap and e_toks[n] == history[n]: n += 1
+        if n < best_n or n == 0: continue
+        if media_spans or entry.media_spans:
+          cm, em = _media_prefix(media_spans, n), _media_prefix(entry.media_spans, n)
+          if cm != em:
+            # Clamp to the start of the first differing or split media span
+            cut = n
+            for i in range(max(len(cm), len(em))):
+              if i >= len(cm): cut = min(cut, em[i][0]); break
+              if i >= len(em): cut = min(cut, cm[i][0]); break
+              if cm[i] != em[i]: cut = min(cut, cm[i][0], em[i][0]); break
+            n = cut
+            if n < best_n or n == 0: continue
+        best_key, best_entry, best_n = key, entry, n
+    if best_entry is not None and touch and best_key is not None:
+      self._entries.move_to_end(best_key)
+    return best_entry, best_n
+
+  def clear(self) -> None:
+    self._entries.clear()
+    self._total_bytes = 0
+
+  def stats(self) -> dict[str, int]:
+    return {
+      "ram_cache_max_bytes": self.max_bytes,
+      "ram_cache_bytes": self._total_bytes,
+      "ram_cache_entries": len(self._entries),
+      "ram_cache_hits": self.hits,
+      "ram_cache_saves": self.saves,
+      "ram_cache_evictions": self.evictions,
+      "ram_cache_skipped_oversize": self.skipped_oversize,
+    }

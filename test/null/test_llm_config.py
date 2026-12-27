@@ -157,6 +157,23 @@ lora = ["/loras/a.gguf", "/loras/b.gguf"]
       with self.assertRaises(ValueError):
         parse_args(["--config", str(bad_kv)], reexec=False)
 
+  def test_cache_ram_cli_and_toml(self):
+    # Default is None (falls back to CACHE_RAM_MB env var, default 0)
+    self.assertIsNone(parse_args([], reexec=False).cache_ram)
+    self.assertEqual(parse_args(["--cache_ram", "8192"], reexec=False).cache_ram, 8192)
+    self.assertEqual(parse_args(["--cache-ram", "4096"], reexec=False).cache_ram, 4096)
+    with tempfile.TemporaryDirectory() as td:
+      p1 = self._write(td, "ram1.toml", "cache_ram = 8192\n")
+      self.assertEqual(parse_args(["--config", str(p1)], reexec=False).cache_ram, 8192)
+      # CLI overrides TOML (including 0 to disable)
+      self.assertEqual(parse_args(["--config", str(p1), "--cache_ram", "0"], reexec=False).cache_ram, 0)
+      p2 = self._write(td, "ram2.toml", "cache-ram = 2048\n")
+      self.assertEqual(parse_args(["--config", str(p2)], reexec=False).cache_ram, 2048)
+      # Misplaced under [env] is rejected
+      p_bad = self._write(td, "bad_ram.toml", "[env]\ncache_ram = 8192\n")
+      with self.assertRaises(ValueError):
+        parse_args(["--config", str(p_bad)], reexec=False)
+
 
 if __name__ == "__main__":
   unittest.main()

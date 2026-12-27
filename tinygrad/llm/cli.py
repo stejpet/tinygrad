@@ -7,7 +7,7 @@ from tinygrad.engine.jit import jit_load, jit_save
 from tinygrad.uop.ops import UOp, Ops
 from tinygrad.helpers import DEBUG, Timing, GlobalCounters, Context, ContextVar, fetch, profile_marker, getenv, round_up, unwrap
 from tinygrad.llm.gguf import gguf_copy, gguf_parse, GGUFPackedTable
-from tinygrad.llm.kv_pool import PageManager
+from tinygrad.llm.kv_pool import KVCacheSliceSpec, PageManager
 from tinygrad.llm.lora import parse_lora_specs
 from tinygrad.llm.model import PLEConfig, Transformer, load_gguf_weights, make_batch_ple_writes, make_ple_writes, prepare_model_weights
 from tinygrad.llm.runner import LLMRunner, MTPBundle, _clone_jit, _clone_slot_jits, _tensor_buffers
@@ -127,11 +127,15 @@ def export_llm_jit(model:LLMRunner, fn:str, refs:dict[str, Any], *, arch:str="",
   n_slots = model.n_slots
   slot_cache_counts: list[int] = []
   slot_rec_indices: list[list[int]] = []
+  slot_kv_specs_meta: list[list[list[Any]]] = []
   for sr in model.slot_runners:
     sc = [t.uop.storage_base for t in sr._cache_tensors] if sr._cache_tensors else [u.storage_base for u in sr.caches]
     slot_cache_counts.append(len(sc))
     cidx = {b: i for i, b in enumerate(sc)}
     slot_rec_indices.append([cidx[t.uop.storage_base] for t in (sr._recurrent_states or []) if t.uop.storage_base in cidx])
+    slot_kv_specs_meta.append([[cidx[sp.tensor.uop.storage_base], list(int(x) for x in (sp.shape or sp.tensor.shape)),
+                                sp.seq_axis, sp.elems_per_page, sp.token_divisor]
+                               for sp in sr._kv_cache_specs if sp.tensor.uop.storage_base in cidx])
   if n_slots > 1 and sr0.mtp is not None:
     sr1 = model.slot_runners[1]
     for cs, jit in sr1.jits.items():
@@ -170,7 +174,7 @@ def export_llm_jit(model:LLMRunner, fn:str, refs:dict[str, Any], *, arch:str="",
     metadata["llm_ext"] = json.dumps({
       "arch": arch, "pipe_splits": list(pipe_splits), "pipe_stages": sr0._pipe_stages, "pipe_out_dev": sr0._pipe_out_dev,
       "n_slots": n_slots, "caches_per_slot": caches_per_slot, "slot_cache_counts": slot_cache_counts,
-      "rec_indices": rec_indices, "slot_rec_indices": slot_rec_indices,
+      "rec_indices": rec_indices, "slot_rec_indices": slot_rec_indices, "slot_kv_specs": slot_kv_specs_meta,
       "pipe_s": pipe_s_meta, "pipe_j": pipe_j_meta, "mtp": mtp_meta, "has_loras": has_loras,
       "use_weight_refs": bool(pipe_splits or has_loras or arch == "qwen4exp"),
       "paged_kv": pm is not None, "kv_pool_pages": pm.num_pages if pm is not None else 0,
@@ -291,6 +295,7 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
   slot_cache_counts = [int(x) for x in ext.get("slot_cache_counts", [caches_per_slot] * n_slots)]
   rec_indices = [int(i) for i in (ext.get("rec_indices") or [])]
   slot_rec_indices = [[int(i) for i in lst] for lst in ext.get("slot_rec_indices", [rec_indices] * n_slots)]
+  slot_kv_specs_raw = ext.get("slot_kv_specs") or [[] for _ in range(n_slots)]
   arch = ext.get("arch", "")
 
   def _build_ple(slot_caches:list[Tensor]) -> list[Callable]:
@@ -322,11 +327,13 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
   max_batch_decode = int(ext.get("max_batch_decode", min(n_slots, 4)))
   if n_slots <= 1:
     rec_states = [caches[i] for i in rec_indices] if rec_indices else None
+    kv_specs0 = [KVCacheSliceSpec(caches[int(ci)], int(ax), int(epp), int(td), shape=tuple(int(x) for x in sh)) for ci, sh, ax, epp, td in (slot_kv_specs_raw[0] if slot_kv_specs_raw else ())]
     return LLMRunner(base_jits, runner_weights, max_context, recurrent=True, caches=caches, ple_writes=_build_ple(caches),
                      spec_jit=spec_jit, n_draft=n_draft, vocab_size=vocab_size, recurrent_states=rec_states,
                      pipe_stages=pipe_stages, pipe_out_dev=pipe_out_dev, mtp=mtp_bundle,
                      pipe_stage_jits=pipe_stage_jits, pipe_jits=pipe_jits,
-                     page_manager=page_manager, max_pages=max_pages, sync_slot_bt_fn=sync_fn, prefill_chunk=prefill_chunk), max_context
+                     page_manager=page_manager, max_pages=max_pages, sync_slot_bt_fn=sync_fn, prefill_chunk=prefill_chunk,
+                     kv_cache_specs=kv_specs0), max_context
 
   slot_runners: list[LLMRunner] = []
   c_off = 0
@@ -336,19 +343,21 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
     c_off += cnt
     s_rec_idx = slot_rec_indices[s]
     s_rec = [sc[i] for i in s_rec_idx] if s_rec_idx else None
+    s_kv_raw = slot_kv_specs_raw[s] if s < len(slot_kv_specs_raw) else ()
+    s_kv_specs = [KVCacheSliceSpec(sc[int(ci)], int(ax), int(epp), int(td), shape=tuple(int(x) for x in sh)) for ci, sh, ax, epp, td in s_kv_raw]
     s_ple = _build_ple(sc)
     if s == 0:
       slot_runners.append(LLMRunner(base_jits, {}, max_context, recurrent=True, caches=sc, ple_writes=s_ple,
                                     vocab_size=vocab_size, recurrent_states=s_rec, pipe_stages=pipe_stages,
                                     pipe_out_dev=pipe_out_dev, mtp=mtp_bundle, pipe_stage_jits=pipe_stage_jits, pipe_jits=pipe_jits,
                                     page_manager=page_manager, max_pages=max_pages, sync_slot_bt_fn=sync_fn, slot_idx=s,
-                                    prefill_chunk=prefill_chunk))
+                                    prefill_chunk=prefill_chunk, kv_cache_specs=s_kv_specs))
     elif s == 1 and s1_jits:
       slot_runners.append(LLMRunner(s1_jits, {}, max_context, recurrent=True, caches=sc, ple_writes=s_ple,
                                     vocab_size=vocab_size, recurrent_states=s_rec, pipe_stages=pipe_stages,
                                     pipe_out_dev=pipe_out_dev, pipe_stage_jits=s1_pipe_stage_jits, pipe_jits=s1_pipe_jits,
                                     page_manager=page_manager, max_pages=max_pages, sync_slot_bt_fn=sync_fn, slot_idx=s,
-                                    prefill_chunk=prefill_chunk))
+                                    prefill_chunk=prefill_chunk, kv_cache_specs=s_kv_specs))
     else:
       src = slot_runners[1] if (s > 1 and s1_jits) else slot_runners[0]
       buf_map = {a.uop.storage_base: b.uop.storage_base for a, b in zip(src._cache_tensors, sc)}
@@ -361,7 +370,7 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
                                     vocab_size=vocab_size, recurrent_states=s_rec, pipe_stages=pipe_stages,
                                     pipe_out_dev=pipe_out_dev, pipe_stage_jits=s_ps, pipe_jits=s_pj,
                                     page_manager=page_manager, max_pages=max_pages, sync_slot_bt_fn=sync_fn, slot_idx=s,
-                                    prefill_chunk=prefill_chunk))
+                                    prefill_chunk=prefill_chunk, kv_cache_specs=s_kv_specs))
   root_extra = caches[c_off:]
   return LLMRunner(slot_runners[0].jits, runner_weights, max_context, recurrent=True, caches=root_extra,
                    ple_writes=slot_runners[0].ple_writes, vocab_size=vocab_size,
@@ -369,7 +378,8 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
                    mtp=mtp_bundle, slot_runners=slot_runners, batch_decode_jits=batch_decode_jits,
                    static_batch_jits=static_batch_jits, max_batch_decode=max_batch_decode, share_slot_jits=True,
                    page_manager=page_manager, max_pages=max_pages, sync_slot_bt_fn=sync_fn,
-                   batch_ple_writes=batch_ple_writes, prefill_chunk=prefill_chunk), max_context
+                   batch_ple_writes=batch_ple_writes, prefill_chunk=prefill_chunk,
+                   kv_cache_specs=slot_runners[0]._kv_cache_specs), max_context
 
 from tinygrad.llm.serve import LLMServer
 
@@ -435,7 +445,7 @@ def _coerce_config_defaults(cfg:dict[str, Any], valid_dests:set[str]) -> tuple[d
     elif k == "jit": defaults[k] = pathlib.Path(v) if v is not None else None
     elif k == "chat_template_kwargs": defaults[k] = json.dumps(v) if isinstance(v, dict) else str(v)
     elif k in ("warmup", "no_chat_template"): defaults[k] = bool(v)
-    elif k in ("max_context", "shard", "draft_tokens", "mtp", "top_k", "predict", "parallel", "image_min_tokens", "image_max_tokens"):
+    elif k in ("max_context", "shard", "draft_tokens", "mtp", "top_k", "predict", "parallel", "cache_ram", "image_min_tokens", "image_max_tokens"):
       defaults[k] = int(v) if v is not None else None
     elif k in ("temp", "top_p", "min_p"): defaults[k] = float(v)
     elif k == "kv_quant":
@@ -478,6 +488,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
                       help="LoRA adapter GGUF file or PEFT dir, optionally with :scale (repeatable or comma-separated)")
   parser.add_argument("--parallel", "-np", type=int, default=1,
                       help="Number of parallel request slots for continuous batching (default 1)")
+  parser.add_argument("--cache_ram", "--cache-ram", dest="cache_ram", type=int, default=None,
+                      help="Host RAM budget in MiB for idle-slot & system-prompt prefix caching (0=off; defaults to CACHE_RAM_MB)")
   parser.add_argument("--mmproj", default=None, metavar="PATH",
                       help="Multimodal vision projector GGUF file (e.g. mmproj-F16.gguf)")
   parser.add_argument("--image-min-tokens", dest="image_min_tokens", type=int, default=1024,
@@ -511,6 +523,7 @@ def main():
   parser = build_arg_parser()
   args = parse_args()
   if args.parallel < 1: parser.error("--parallel/-np must be at least 1")
+  if args.cache_ram is not None and args.cache_ram < 0: parser.error("--cache_ram must be >= 0")
   chat_template_kwargs: dict[str, Any] = {}
   if args.chat_template_kwargs:
     chat_template_kwargs = json.loads(args.chat_template_kwargs)
@@ -612,7 +625,7 @@ def main():
     LLMServer((args.host, args.serve), model, model_name, tok, template,
               default_temp=args.temp, default_top_p=args.top_p, default_top_k=args.top_k, default_min_p=args.min_p,
               default_max_tokens=args.predict, api_key=args.api_key, chat_template_kwargs=chat_template_kwargs,
-              n_slots=args.parallel, mmproj=mmproj).serve_forever()
+              n_slots=args.parallel, mmproj=mmproj, cache_ram_mb=args.cache_ram).serve_forever()
 
   # do benchmark
   if args.benchmark is not None:

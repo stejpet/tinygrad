@@ -1,6 +1,6 @@
 from __future__ import annotations
 import functools, hmac, html, inspect, json, os, pathlib, queue, re, socket, socketserver, threading, time, traceback, typing, urllib.parse, uuid
-from tinygrad.helpers import DEBUG, colored, stderr_log
+from tinygrad.helpers import DEBUG, colored, getenv, stderr_log
 from tinygrad.viz.serve import TCPServerWithReuse, Handler as VizHandler
 from tinygrad.llm.tokenizer import SimpleTokenizer
 from dataclasses import dataclass
@@ -218,11 +218,42 @@ def _make_stop_filter(stops:list[str]):
     return emit, False
   return filter_stop
 
+def _detect_system_prefix_len(rendered:str, ids:list[int], messages:list[dict], tools:list[dict]|None,
+                              template:typing.Any, tok:SimpleTokenizer, tmpl_kwargs:dict[str, typing.Any],
+                              min_tokens:int=256) -> int:
+  """Detects the exact token boundary of a leading system/developer/tools prefix for cross-slot RAM caching."""
+  n_lead_sys = 0
+  while n_lead_sys < len(messages) and isinstance(messages[n_lead_sys], dict) and messages[n_lead_sys].get("role") in ("system", "developer"):
+    n_lead_sys += 1
+  if n_lead_sys == 0 and not tools: return 0
+  if len(ids) <= min_tokens: return 0
+  # 1. Exact template render of leading system/developer message(s) (with tools if present).
+  if 0 < n_lead_sys < len(messages):
+    try:
+      sys_only = template.render(messages=messages[:n_lead_sys], tools=tools, add_generation_prompt=False, **tmpl_kwargs)
+      if isinstance(sys_only, str) and sys_only and rendered.startswith(sys_only):
+        sys_ids = tok.encode(sys_only)
+        if min_tokens <= len(sys_ids) < len(ids) and ids[:len(sys_ids)] == sys_ids:
+          return len(sys_ids)
+    except Exception: pass
+  # 2. ChatML (<|im_start|>system ... <|im_end|>\n) or Llama (<|start_header_id|>system ... <|eot_id|>) delimiter fallback.
+  for start_tag, end_tag, eat_nl in (("<|im_start|>system", "<|im_end|>", True),
+                                     ("<|begin_of_text|><|start_header_id|>system<|end_header_id|>", "<|eot_id|>", False),
+                                     ("<|start_header_id|>system<|end_header_id|>", "<|eot_id|>", False)):
+    if rendered.startswith(start_tag) and (end_pos := rendered.find(end_tag, len(start_tag))) >= 0:
+      cut = end_pos + len(end_tag)
+      if eat_nl and cut < len(rendered) and rendered[cut] == "\n": cut += 1
+      sys_ids = tok.encode(rendered[:cut])
+      if min_tokens <= len(sys_ids) < len(ids) and ids[:len(sys_ids)] == sys_ids:
+        return len(sys_ids)
+  return 0
+
 class Request(SchedulerRequest):
   def __init__(self, ids:list[int], disconnected:typing.Callable[[], bool], max_tokens:int|None=None, temperature:float=0.0,
                top_k:int=0, top_p:float=1.0, min_p:float=0.0, stop:list[str]|None=None, log_prefix:str="",
-               image_specs:list[tuple[int, typing.Any, int, int, str]]|None=None):
-    super().__init__(ids, disconnected=disconnected, max_tokens=max_tokens, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p)
+               image_specs:list[tuple[int, typing.Any, int, int, str]]|None=None, system_prefix_len:int=0):
+    super().__init__(ids, disconnected=disconnected, max_tokens=max_tokens, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
+                     system_prefix_len=system_prefix_len)
     self.stop, self.log_prefix = stop or [], log_prefix
     self.image_specs = image_specs
     self.cached_tokens = 0
@@ -356,6 +387,7 @@ class Handler(VizHandler):
         }},
         "total_slots": self.server.n_slots, "model_alias": self.server.model_name,
         "modalities": {"vision": self.server.mmproj is not None, "audio": False}, "n_ctx": n_ctx,
+        "ram_cache": self.server.ram_cache_stats(),
       }).encode())
     elif path == "/slots":
       if not self._check_auth(): return
@@ -692,9 +724,12 @@ class Handler(VizHandler):
       return self._send_error(400, f"prompt has {len(ids)} tokens, but the model context is {self.server.model.max_context}",
                               param="messages", code="context_length_exceeded")
 
+    sys_prefix_len = (_detect_system_prefix_len(rendered, ids, messages, tools, self.server.template, self.server.tok, tmpl_kwargs)
+                      if self.server.cache_ram_bytes > 0 and not pre_images else 0)
     # reply
     req = Request(ids, functools.partial(disconnected, self.connection), max_tokens=max_tokens, temperature=temperature,
-                  top_k=top_k, top_p=top_p, min_p=min_p, stop=stop, log_prefix=log_prefix, image_specs=image_specs)
+                  top_k=top_k, top_p=top_p, min_p=min_p, stop=stop, log_prefix=log_prefix, image_specs=image_specs,
+                  system_prefix_len=sys_prefix_len)
     stream_options = body.get("stream_options") or {}
     include_usage = not body.get("stream") or stream_options.get("include_usage", False)
     continuous_usage = include_usage and stream_options.get("continuous_usage_stats", False)
@@ -743,7 +778,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
                default_temp:float=0.0, default_top_p:float=1.0, default_top_k:int=0, default_min_p:float=0.0,
                default_max_tokens:int|None=None, api_key:str|None=None, chat_template_kwargs:dict[str, typing.Any]|None=None,
                n_slots:int|None=None, prefill_chunk:int|None=None, decode_burst:int|None=None,
-               mmproj:Qwen3VLVisionEncoder|None=None, image_pad_id:int|None=None):
+               mmproj:Qwen3VLVisionEncoder|None=None, image_pad_id:int|None=None, cache_ram_mb:int|None=None):
     self.model, self.model_name, self.tok, self.template = model, model_name, tok, template
     self.default_temp, self.default_top_p, self.default_top_k, self.default_min_p = default_temp, default_top_p, default_top_k, default_min_p
     self.default_max_tokens = default_max_tokens
@@ -764,14 +799,25 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     self.created = int(time.time())
     self.system_fingerprint = f"fp_tinygrad_{self.created}"
     self.sse_ping_interval = float(os.environ.get("SSE_PING_INTERVAL", "15.0"))
+    ram_mb = int(getenv("CACHE_RAM_MB", 0)) if cache_ram_mb is None else max(0, int(cache_ram_mb))
+    self.cache_ram_bytes: int = ram_mb * 1024 * 1024
+    self._adapter: typing.Any = None
     self._slot_busy = [False] * self.n_slots
     self.waiting: queue.Queue[Request|None] = queue.Queue()
     super().__init__(server_address, Handler)
 
+  def ram_cache_stats(self) -> dict[str, int]:
+    if self._adapter is not None and hasattr(self._adapter, "ram_cache_stats"):
+      return self._adapter.ram_cache_stats()
+    return {
+      "ram_cache_max_bytes": self.cache_ram_bytes, "ram_cache_bytes": 0, "ram_cache_entries": 0,
+      "ram_cache_hits": 0, "ram_cache_saves": 0, "ram_cache_evictions": 0, "ram_cache_skipped_oversize": 0,
+    }
+
   def serve_forever(self, poll_interval:float=0.5):
     # inference runs on the caller's thread: BEAM with PARALLEL=0 uses SIGALRM, which only works on the main thread
     threading.Thread(target=super().serve_forever, args=(poll_interval,), daemon=True, name="HTTPServer").start()
-    if self.n_slots > 1:
+    if self.n_slots > 1 or (self.cache_ram_bytes > 0 and isinstance(self.model, LLMRunner)):
       self._serve_parallel()
       return
     while (req := self.waiting.get()) is not None:
@@ -787,7 +833,9 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       req.out.put(None)
 
   def _serve_parallel(self):
-    adapter = self.model if (hasattr(self.model, "attach") and hasattr(self.model, "decode")) else RunnerAdapter(self.model)
+    adapter = (self.model if (hasattr(self.model, "attach") and hasattr(self.model, "decode"))
+               else RunnerAdapter(self.model, ram_cache_bytes=self.cache_ram_bytes))
+    self._adapter = adapter
     pf_chunk = self.prefill_chunk if self._explicit_prefill_chunk is not None else int(getattr(adapter, "prefill_chunk", self.prefill_chunk))
     sched = Scheduler(adapter, prefill_chunk=pf_chunk, is_end=self.tok.is_end, prefill_zero=True, decode_burst=self.decode_burst)
     tracked: dict[Request, _ParallelReqMeta] = {}

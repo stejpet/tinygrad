@@ -7,7 +7,7 @@ from tinygrad.dtype import DType
 from tinygrad.helpers import getenv, prod, round_up, unwrap
 from tinygrad.llm import ops
 from tinygrad.llm.gguf import GGUFPackedTable, find_packed
-from tinygrad.llm.kv_pool import PageManager
+from tinygrad.llm.kv_pool import KVCacheSliceSpec, PageManager
 from tinygrad.llm.lora import apply_embd_lora, apply_lora
 from tinygrad.llm.mmproj import compute_mrope_table
 from tinygrad.llm.runner import LLMRunner, MTPBundle, _tensor_buffers
@@ -420,6 +420,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         b.allocator.dev.synchronize()
         if (host := b._host_mv()) is not None: host[:] = raw
         else: b.copy_from(Buffer("NPY", b.nbytes, opaque=raw))
+  _sync_slot_bt.invalidate = lambda: _last_bt_synced.__setitem__(0, None)  # type: ignore[attr-defined]
 
   p2p_ar_state: tuple|None = None
   p2p_ar_va: Tensor|None = None
@@ -1586,6 +1587,17 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   n_pipe_stages = len(stages) if pipe_stage_fxns is not None else (len(unique_devs) if amd_pipe else 1)
   p_out_dev = out_dev if amd_pipe else None
   default_pf_chunk = max_cs if (tgt == (9, 0, 0) and sharded) else (256 if sharded else 512)
+  def _bank_kv_specs(b:_SlotBank) -> list[KVCacheSliceSpec]:
+    if use_paged_kv:
+      return [*(KVCacheSliceSpec(shared_kvs[i], 3, PAGE_SIZE) for i in sorted(shared_kvs)),
+              *(KVCacheSliceSpec(shared_kv_scales[i], 3, PAGE_SIZE) for i in sorted(shared_kv_scales)),
+              *(KVCacheSliceSpec(shared_kgs[i], 1, PAGE_SIZE) for i in sorted(shared_kgs)),
+              *(KVCacheSliceSpec(shared_kps[i], 1, PAGE_SIZE // kp_i) for i in sorted(shared_kps))]
+    return [*(KVCacheSliceSpec(b.kvs[i], 3) for i in sorted(b.kvs) if i < c.n_blk),
+            *(KVCacheSliceSpec(b.kv_scales[i], 3) for i in sorted(b.kv_scales) if i < c.n_blk),
+            *(KVCacheSliceSpec(b.kgs[i], 1) for i in sorted(b.kgs) if i < c.n_blk),
+            *(KVCacheSliceSpec(b.kps[i], 1, 0, kp_i) for i in sorted(b.kps) if i < c.n_blk)]
+
   if n_slots == 1:
     step0 = _make_step(bank0, use_mtp=has_mtp)
     single_caches = [*caches, *bt_prefill_by_dev.values()] if use_paged_kv else caches
@@ -1595,7 +1607,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
                        embed_toks_fn=_embed_toks_pub, embd_stage0_fxn=embd_stage0_fxn, embd_step_fxn=embd_step0, set_mrope_fn=_set_mrope,
                        vision_kernels=vision_kernels,
                        page_manager=page_manager, max_pages=max_pages if use_paged_kv else 0,
-                       sync_slot_bt_fn=_sync_slot_bt if use_paged_kv else None, slot_idx=0, prefill_chunk=default_pf_chunk)
+                       sync_slot_bt_fn=_sync_slot_bt if use_paged_kv else None, slot_idx=0, prefill_chunk=default_pf_chunk,
+                       kv_cache_specs=_bank_kv_specs(bank0))
     if p2p_ar_state is not None: runner._p2p_ar_state = p2p_ar_state  # type: ignore[attr-defined]
     if _host_out_bufs: runner._mtp_host_bufs = _host_out_bufs  # type: ignore[attr-defined]
     return runner
@@ -1615,7 +1628,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
                                   embed_toks_fn=_embed_toks_pub, embd_stage0_fxn=s_embd_s0, embd_step_fxn=s_embd_step, set_mrope_fn=_set_mrope,
                                   vision_kernels=vision_kernels,
                                   page_manager=page_manager, max_pages=max_pages if use_paged_kv else 0,
-                                  sync_slot_bt_fn=_sync_slot_bt if use_paged_kv else None, slot_idx=s, prefill_chunk=default_pf_chunk))
+                                  sync_slot_bt_fn=_sync_slot_bt if use_paged_kv else None, slot_idx=s, prefill_chunk=default_pf_chunk,
+                                  kv_cache_specs=_bank_kv_specs(b)))
   max_b_dec = min(n_slots, 4)
   static_batch_jits = ({B: TinyJit(_make_static_batch_step(B)) for B in range(1, max_b_dec + 1)} if use_paged_kv else {})
   batch_decode_jits = {} if use_paged_kv else {(0, 1): TinyJit(_make_batch_step((0, 1)))}
@@ -1634,7 +1648,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
                      vision_kernels=vision_kernels,
                      static_batch_jits=static_batch_jits, page_manager=page_manager, max_pages=max_pages if use_paged_kv else 0,
                      sync_slot_bt_fn=_sync_slot_bt if use_paged_kv else None, batch_ple_writes=batch_ple_writes,
-                     prefill_chunk=default_pf_chunk)
+                     prefill_chunk=default_pf_chunk, kv_cache_specs=slot_runners[0]._kv_cache_specs)
   if p2p_ar_state is not None: runner._p2p_ar_state = p2p_ar_state  # type: ignore[attr-defined]
   if _host_out_bufs: runner._mtp_host_bufs = _host_out_bufs  # type: ignore[attr-defined]
   if bt_prefill_by_dev: runner._bt_prefill_tensors = list(bt_prefill_by_dev.values())  # type: ignore[attr-defined]
