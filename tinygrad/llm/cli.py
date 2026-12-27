@@ -494,9 +494,13 @@ def parse_args(argv:list[str]|None=None, *, reexec:bool=True) -> argparse.Namesp
   cfg_lora: list[str]|None = None
   if pre_args.config is not None:
     cfg = load_config_file(pre_args.config)
+    valid_dests = {a.dest for a in parser._actions if a.dest != "help"}
+    if isinstance(cfg.get("env"), dict):
+      misplaced = [k for k in cfg["env"] if k.replace("-", "_") in valid_dests]
+      if misplaced:
+        raise ValueError(f"CLI option(s) {misplaced} found inside [env] table — in TOML, top-level options must appear BEFORE [env]")
     full_argv = [sys.argv[0], *argv] if argv is not None else sys.argv
     apply_config_env(cfg, argv=full_argv, reexec=reexec)
-    valid_dests = {a.dest for a in parser._actions if a.dest != "help"}
     defaults, cfg_lora = _coerce_config_defaults(cfg, valid_dests)
     parser.set_defaults(**defaults)
   args = parser.parse_args(argv)
