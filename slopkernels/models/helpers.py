@@ -8,6 +8,7 @@ TOPK_SAMPLE = ContextVar("TOPK_SAMPLE", 0)
 KV_Q8 = ContextVar("KV_Q8", 0)
 PAGED_KV = ContextVar("PAGED_KV", -1)
 B2B_MAX_CS = ContextVar("B2B_MAX_CS", 64)
+GFX900_FAST_LORA_PREFILL = ContextVar("GFX900_FAST_LORA_PREFILL", 1)
 from tinygrad.llm import ops
 from tinygrad.llm.gguf import find_packed
 from tinygrad.llm.lora import apply_lora
@@ -36,6 +37,70 @@ def packed_weights(weights:dict[str, Tensor]) -> dict[str, tuple[int, Tensor, in
   return {k: (fp[0], fp[1], int(w.shape[1]), int(w.shape[0]), w.uop.axis)
           for k, w in weights.items() if w.ndim == 2 and (fp := find_packed(w, int(w.shape[-1]))) is not None}
 
+def apply_lora_fast(x:Tensor, out:Tensor, lora:tuple[Tensor, Tensor, Tensor], *,
+                    valid_tokens:int|UOp|None=None, reduce:bool=True) -> Tensor:
+  """gfx900 fast prefill LoRA path (Stage 1 + Stage 2 fused add); falls back cleanly to tinygrad.llm.lora.apply_lora."""
+  if not GFX900_FAST_LORA_PREFILL.value or ops.amd_target(out.device) != (9, 0, 0):
+    return apply_lora(x, out, lora, reduce=reduce)
+  A_cat, B_t_cat, s_cat = lora
+  if (x.device != out.device or A_cat.device != out.device or B_t_cat.device != out.device or s_cat.device != out.device
+      or x.ndim != 3 or not all(isinstance(d, int) for d in x.shape) or not all(isinstance(d, int) for d in out.shape)
+      or int(x.shape[0]) != 1 or A_cat.dtype != dtypes.half or B_t_cat.dtype != dtypes.half or s_cat.dtype != dtypes.float32
+      or x.dtype not in (dtypes.float32, dtypes.bfloat16, dtypes.half)
+      or out.dtype not in (dtypes.float32, dtypes.bfloat16, dtypes.half)
+      or s_cat.uop.axis is not None or int(x.shape[-1]) != int(A_cat.shape[1]) or int(B_t_cat.shape[1]) != int(out.shape[-1])):
+    return apply_lora(x, out, lora, reduce=reduce)
+  R = int(A_cat.shape[0])
+  if R < 1 or int(B_t_cat.shape[0]) != R or int(s_cat.shape[0]) != R:
+    return apply_lora(x, out, lora, reduce=reduce)
+  R_pad = round_up(R, 32)
+  def _buf(t:Tensor) -> Tensor: return t if t.uop.has_buffer_identity(after_ok=True) else t.contiguous()
+  if A_cat.uop.axis is None and B_t_cat.uop.axis is None:
+    if (x.uop.axis in (None, 1) and out.ndim == 3 and out.uop.axis == x.uop.axis
+        and int(out.shape[0]) == 1 and int(out.shape[1]) == int(x.shape[1])):
+      M_loc, K_loc, N_loc = int(x.uop.max_shard_shape[1]), int(A_cat.shape[1]), int(B_t_cat.shape[1])
+      if M_loc >= 16 and K_loc % 32 == 0 and N_loc % 64 == 0:
+        vt = M_loc if x.uop.axis == 1 else (valid_tokens if valid_tokens is not None else M_loc)
+        ax_m = x.uop.axis
+        x_c, o_c, a_c, b_c, s_c = _buf(x), _buf(out), _buf(A_cat), _buf(B_t_cat), _buf(s_cat)
+        h = ops.run_uop(K.gfx900_lora_a_prefill(M_loc, R, K_loc, x_c.dtype, dtypes.half),
+                        (UOp.alloc((1, M_loc, R_pad), dtypes.half, device=out.device, axis=ax_m),), a_c, x_c, s_c, vt)[0]
+        return ops.run_uop(K.gfx900_lora_b_add_prefill(M_loc, N_loc, R, R_pad, dtypes.half, o_c.dtype),
+                           (UOp.alloc((1, M_loc, N_loc), o_c.dtype, device=out.device, axis=ax_m),), o_c, b_c, h, vt)[0]
+  elif A_cat.uop.axis is None and B_t_cat.uop.axis == 1:
+    if (isinstance(out.device, tuple) and x.uop.axis is None and out.ndim == 3 and out.uop.axis == 2
+        and int(out.shape[0]) == 1 and int(out.shape[1]) == int(x.shape[1])):
+      M_loc, K_loc, N_loc = int(x.shape[1]), int(A_cat.shape[1]), int(B_t_cat.uop.max_shard_shape[1])
+      if int(out.uop.max_shard_shape[2]) == N_loc and M_loc >= 16 and K_loc % 32 == 0 and N_loc % 64 == 0:
+        vt = valid_tokens if valid_tokens is not None else M_loc
+        x_c, o_c, a_c, b_c, s_c = _buf(x), _buf(out), _buf(A_cat), _buf(B_t_cat), _buf(s_cat)
+        h = ops.run_uop(K.gfx900_lora_a_prefill(M_loc, R, K_loc, x_c.dtype, dtypes.half),
+                        (UOp.alloc((1, M_loc, R_pad), dtypes.half, device=out.device, axis=None),), a_c, x_c, s_c, vt)[0]
+        return ops.run_uop(K.gfx900_lora_b_add_prefill(M_loc, N_loc, R, R_pad, dtypes.half, o_c.dtype),
+                           (UOp.alloc((1, M_loc, N_loc), o_c.dtype, device=out.device, axis=2),), o_c, b_c, h, vt)[0]
+  elif A_cat.uop.axis == 1 and B_t_cat.uop.axis is None:
+    if isinstance(out.device, tuple) and x.uop.axis == 2:
+      ndev = len(out.device)
+      M_loc, K_loc, N_loc = int(x.shape[1]), int(A_cat.uop.max_shard_shape[1]), int(B_t_cat.shape[1])
+      if int(x.uop.max_shard_shape[2]) == K_loc and M_loc >= 16 and K_loc % 32 == 0 and N_loc % 64 == 0:
+        vt = valid_tokens if valid_tokens is not None else M_loc
+        if (not reduce and out.uop.axis == 0 and out.ndim == 4
+            and int(out.shape[0]) == ndev and int(out.shape[1]) == 1 and int(out.shape[2]) == M_loc and int(out.shape[3]) == N_loc):
+          x_c, o_c, a_c, b_c, s_c = _buf(x), _buf(out).reshape(ndev, M_loc, N_loc), _buf(A_cat), _buf(B_t_cat), _buf(s_cat)
+          h_loc = ops.run_uop(K.gfx900_lora_a_prefill(M_loc, R, K_loc, x_c.dtype, dtypes.half),
+                              (UOp.alloc((1, M_loc, R_pad), dtypes.half, device=out.device, axis=0),), a_c, x_c, s_c, vt)[0]
+          out_3d = ops.run_uop(K.gfx900_lora_b_add_prefill(M_loc, N_loc, R, R_pad, dtypes.half, o_c.dtype),
+                               (UOp.alloc((1, M_loc, N_loc), o_c.dtype, device=out.device, axis=0),), o_c, b_c, h_loc, vt)[0]
+          return out_3d.reshape(ndev, 1, M_loc, N_loc)
+        if reduce and out.uop.axis is None and out.ndim == 3 and int(out.shape[0]) == 1 and int(out.shape[1]) == M_loc and int(out.shape[2]) == N_loc:
+          x_c, o_c, a_c, b_c, s_c = _buf(x), _buf(out), _buf(A_cat), _buf(B_t_cat), _buf(s_cat)
+          h_loc = ops.run_uop(K.gfx900_lora_a_prefill(M_loc, R, K_loc, x_c.dtype, dtypes.float32),
+                              (UOp.alloc((1, M_loc, R_pad), dtypes.float32, device=out.device, axis=0),), a_c, x_c, s_c, vt)[0]
+          h = _buf(h_loc.sum(0).reshape(1, M_loc, R_pad))
+          return ops.run_uop(K.gfx900_lora_b_add_prefill(M_loc, N_loc, R, R_pad, dtypes.float32, o_c.dtype),
+                             (UOp.alloc((1, M_loc, N_loc), o_c.dtype, device=out.device, axis=None),), o_c, b_c, h, vt)[0]
+  return apply_lora(x, out, lora, reduce=reduce)
+
 def make_lin(weights:dict[str, Tensor], packed:dict[str, tuple[int, Tensor, int, int, int|None]]|None=None,
              loras:dict[str, tuple[Tensor, Tensor, Tensor]]|None=None) -> Callable[..., Tensor]:
   packed = packed_weights(weights) if packed is None else packed
@@ -50,7 +115,7 @@ def make_lin(weights:dict[str, Tensor], packed:dict[str, tuple[int, Tensor, int,
     if out is None:
       assert reduce, f"reduce=False requires packed linear_quant for {key}"
       out = linear(x, weights[key])
-    if (lr := loras.get(key)) is not None: out = apply_lora(x, out, lr, reduce=reduce)
+    if (lr := loras.get(key)) is not None: out = apply_lora_fast(x, out, lr, valid_tokens=valid_tokens, reduce=reduce)
     return out
   return _lin
 

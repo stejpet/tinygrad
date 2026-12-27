@@ -16,7 +16,7 @@ from tinygrad.llm.runner import LLMRunner, MTPBundle, _tensor_buffers
 from tinygrad.codegen.multi import multi_pm
 from tinygrad.uop.ops import Ops, graph_rewrite
 from slopkernels.models import kernels as K
-from slopkernels.models.helpers import B2B_MAX_CS, KV_Q8, PAGED_KV, TOPK_SAMPLE, embed, make_lin, packed_weights, prefill_sizes, sample, sample_batch
+from slopkernels.models.helpers import B2B_MAX_CS, KV_Q8, PAGED_KV, TOPK_SAMPLE, apply_lora_fast, embed, make_lin, packed_weights, prefill_sizes, sample, sample_batch
 
 def _effect_dep(t:Tensor) -> UOp:
   u = t.uop
@@ -336,7 +336,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         out = ops.run_uop(K.gfx900_gemm_dense(M_p, out_f, in_f, w.dtype, x.dtype, out_dt, native_dt=True),
                           (_alloc((1, M_p, out_f), out_dt, ax=x.uop.axis, d=w.device),), w, x, vt)[0]
     if out is None: out = _lin_base(key, x, valid_tokens, reduce=reduce)
-    if (lr := loras.get(key)) is not None: out = apply_lora(x, out, lr, reduce=reduce)
+    if (lr := loras.get(key)) is not None: out = apply_lora_fast(x, out, lr, valid_tokens=valid_tokens, reduce=reduce)
     return out
   luts_by_dev = {(qt, d): Tensor(ops._iq_lut(qt, d)) for qt in sorted({p[0] for p in packed.values()}) for d in unique_devs}
   q8_up = {k: p for k, p in packed.items()
