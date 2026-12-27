@@ -252,9 +252,11 @@ def prepare_weights(weights:dict[str, Tensor], *, all_blks:list[int]|None=None) 
       all_ok = True
       layer_jobs: list[tuple[Tensor, int, int, int, bool]] = []
       for mp_x, w_x in zip(mps_i, ws_i):
-        raw_x = mp_x[1]
-        off_x = raw_x.uop.contiguous_view_offset()
-        base_u = raw_x.uop.storage_base
+        raw_u = mp_x[1].uop
+        while raw_u.op is Ops.STAGE and (raw_u.arg is None or getattr(raw_u.arg, "device", None) == raw_u.src[0].device):
+          raw_u = raw_u.src[0]
+        off_x = raw_u.contiguous_view_offset()
+        base_u = raw_u.storage_base
         is_multi = isinstance(base_u.device, tuple)
         if off_x is None or base_u.op is not Ops.BUFFER or off_x % 2 != 0 or (is_multi and off_x != 0):
           all_ok = False; break
