@@ -1027,5 +1027,6 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
                    pipe_stages=n_pipe_stages, pipe_out_dev=p_out_dev, pipe_stage_fxns=slot_runners[0]._pipe_stage_fxns,
                    slot_runners=slot_runners, batch_decode_jits=batch_decode_jits,
                    batch_decode_factory=lambda sids: TinyJit(_make_batch_step(sids)), max_batch_decode=min(n_slots, 3),
+                   share_slot_jits=True,
                    embed_toks_fn=_embed_toks_pub, embd_stage0_fxn=embd_stage0_fxn, embd_step_fxn=embd_step0, set_mrope_fn=_set_mrope,
                    vision_kernels=vision_kernels)

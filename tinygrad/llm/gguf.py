@@ -186,15 +186,25 @@ def ggml_data_to_tensor(t: Tensor, n: int, ggml_type: int) -> Tensor:
       return d * (bits * 2 - 1)
   raise ValueError(f"GGML type '{ggml_type}' is not supported!")
 
+_SCALAR_FMTS: dict[int, tuple[str, int]] = {
+  0: ("c", 1), 1: ("b", 1), 2: ("H", 2), 3: ("h", 2), 4: ("I", 4), 5: ("i", 4),
+  6: ("f", 4), 7: ("?", 1), 10: ("Q", 8), 11: ("q", 8), 12: ("d", 8),
+}
+_UNPACK_U64 = struct.Struct("<Q").unpack
 def _read_unpack(fmt: str, n: int, r:io.BufferedIOBase): return struct.unpack(fmt, r.read(n))[0]
-def read_str(r:io.BufferedIOBase): return str(r.read(read_uint64(r)), "utf-8")
+def read_str(r:io.BufferedIOBase): return str(r.read(_UNPACK_U64(r.read(8))[0]), "utf-8")
 def read_arr(r:io.BufferedIOBase):
-  item_reader, n = readers[read_int32(r)], read_uint64(r)
+  typ, n = read_int32(r), read_uint64(r)
+  if (fmt_nb := _SCALAR_FMTS.get(typ)) is not None:
+    return list(struct.unpack(f"<{n}{fmt_nb[0]}", r.read(n * fmt_nb[1]))) if n else []
+  if typ == 8:
+    r_read, u64 = r.read, _UNPACK_U64
+    return [r_read(u64(r_read(8))[0]).decode("utf-8") for _ in range(n)]
+  item_reader = readers[typ]
   return [item_reader(r) for _ in range(n)]
 
 readers: dict[int, Callable[[io.BufferedIOBase], Any]] = { 8: read_str, 9: read_arr,
-  **{ t: functools.partial(_read_unpack, "<"+f, nb) for t,f,nb in \
-    [ (0,"c",1), (1,"b",1), (2,"H",2), (3,"h",2), (4,"I",4), (5,"i",4), (6,"f",4), (7,"?",1), (10,"Q",8), (11,"q",8), (12,"d",8) ] } }
+  **{ t: functools.partial(_read_unpack, "<"+f, nb) for t, (f, nb) in _SCALAR_FMTS.items() } }
 read_uint32, read_int32, read_uint64, read_int64 = readers[4], readers[5], readers[10], readers[11]
 
 def gguf_parse(fn: Tensor|str|pathlib.Path) -> tuple[dict, dict[str, tuple[Tensor, tuple[int, ...], int]]]:
@@ -267,16 +277,26 @@ def gguf_load(fn: Tensor|str|pathlib.Path) -> tuple[dict, dict[str, Tensor]]:
 
 _PLE_WARMED: set[tuple[str, int, int]] = set()
 
-def _warm_ple_table(mem:mmap.mmap|None, table:memoryview, off_a:int, length:int, nbytes:int) -> None:
+def _warm_ple_table(filename:str|None, mem:mmap.mmap|None, off_a:int, length:int) -> None:
   with contextlib.suppress(Exception):
-    chunk = 64 << 20
-    willneed = getattr(mmap, "MADV_WILLNEED", None)
-    for pos in range(0, nbytes, chunk):
-      if mem is not None and willneed is not None and hasattr(mem, "madvise"):
+    if filename is not None and not filename.startswith("shm:") and length > 0:
+      # Read via a separate non-O_DIRECT fd into a reusable buffer: releases the GIL and warms the OS page cache.
+      fd = os.open(filename, os.O_RDONLY)
+      with io.FileIO(fd, "rb", closefd=True) as f:
+        f.seek(off_a)
+        buf, rem = bytearray(min(4 << 20, length)), length
+        mv = memoryview(buf)
+        while rem > 0:
+          n = f.readinto(mv[:min(len(buf), rem)])
+          if not n: break
+          rem -= n
+      return
+    if mem is not None and (willneed := getattr(mmap, "MADV_WILLNEED", None)) is not None and hasattr(mem, "madvise"):
+      chunk = 64 << 20
+      for pos in range(0, length, chunk):
         c_len = min(chunk, length - pos)
         if c_len > 0:
           with contextlib.suppress(OSError): mem.madvise(willneed, off_a + pos, c_len)
-      _ = bytes(table[pos:min(pos + chunk, nbytes):4096])
 
 def _drop_disk_pages(data:Tensor) -> None:
   if not (getenv("GGUF_DROP_CACHE", 1) and hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")): return
@@ -287,6 +307,20 @@ def _drop_disk_pages(data:Tensor) -> None:
         pg = getattr(mmap, "PAGESIZE", 4096)
         s_off, e_off = round_up(off, pg), (off + nb) & ~(pg - 1)
         if e_off > s_off: os.posix_fadvise(fd, s_off, e_off - s_off, os.POSIX_FADV_DONTNEED)
+
+def _realize_batches(tensors:list[Tensor], max_bytes:int, max_count:int=64, free_devs:tuple[str, ...]=()) -> None:
+  batch, batch_bytes = [], 0
+  for t in tensors:
+    nb = t.nbytes()
+    if batch and (len(batch) >= max_count or (max_bytes > 0 and batch_bytes + nb > max_bytes)):
+      Tensor.realize(*batch)
+      for d in free_devs: Device[d].allocator.free_cache()
+      batch, batch_bytes = [], 0
+    batch.append(t)
+    batch_bytes += nb
+  if batch:
+    Tensor.realize(*batch)
+    for d in free_devs: Device[d].allocator.free_cache()
 
 class GGUFPackedTable:
   """
@@ -302,12 +336,13 @@ class GGUFPackedTable:
         off, nbytes = data.uop.contiguous_view_offset() or 0, data.nbytes()
         pg = getattr(mmap, "PAGESIZE", 4096)
         off_a = off - (off % pg)
-        length = min(len(mem) - off_a, ((off + nbytes - off_a + pg - 1) // pg) * pg) if mem is not None else 0
+        length = min(len(mem) - off_a, ((off + nbytes - off_a + pg - 1) // pg) * pg) if mem is not None else nbytes
         if mem is not None and hasattr(mem, "madvise") and hasattr(mmap, "MADV_RANDOM") and length > 0:
           mem.madvise(mmap.MADV_RANDOM, off_a, length)
         if getenv("PLE_WARM", 1) and nbytes > 0 and (key := (data.device, off, nbytes)) not in _PLE_WARMED:
           _PLE_WARMED.add(key)
-          threading.Thread(target=_warm_ple_table, args=(mem, self.table, off_a, length, nbytes), daemon=True).start()
+          filename = data.device[len("DISK:"):] if len(data.device) > len("DISK:") else None
+          threading.Thread(target=_warm_ple_table, args=(filename, mem, off_a, length), daemon=True).start()
   def write(self, start:int, ids:list[list[int]], slots:int):
     if not hasattr(self, "rows"): self.rows = Tensor.empty(slots, len(ids[0]), self.row_bytes, dtype=dtypes.uint8, device="CPU").realize()
     rows, rb = self.rows._buffer().as_memoryview(allow_zero_copy=True), self.row_bytes
@@ -317,8 +352,43 @@ class GGUFPackedTable:
 
 def gguf_load_devices(entries:dict[str, tuple[Tensor, tuple[int, ...], int]], device_map:dict[str, str]) -> dict[str, Tensor]:
   """Loads parsed `entries` onto individual target devices (pipeline / layer split) without duplicating weights."""
-  packed = {name: data.to(device_map[name]) for name, (data, _, _) in entries.items()}
-  for t in packed.values(): t.realize()
+  if not entries: return {}
+  max_span = getenv("GGUF_COALESCE_MB", 512) << 20
+  batch_bytes = getenv("GGUF_LOAD_BATCH_MB", 2048) << 20
+  packed: dict[str, Tensor] = {}
+  disk_items: list[tuple[str, int, int, str, str, UOp]] = []
+  direct: list[Tensor] = []
+  for name, (data, _, _) in entries.items():
+    dst = device_map[name]
+    if (max_span > 0 and isinstance(data.device, str) and data.device.startswith("DISK:")
+        and (off := data.uop.contiguous_view_offset()) is not None and (nb := data.nbytes()) > 0):
+      disk_items.append((data.device, off, nb, dst, name, data.uop.storage_base))
+    else:
+      packed[name] = data.to(dst)
+      direct.append(packed[name])
+
+  # Coalesce contiguous DISK runs targeting the same device into large streaming copies (zero-copy SHRINK views).
+  to_realize: list[Tensor] = []
+  if disk_items:
+    disk_items.sort(key=lambda x: (x[0], x[1]))
+    runs: list[list[Any]] = []
+    for disk_dev, off, nb, dst, name, base_uop in disk_items:
+      if (runs and runs[-1][0] == disk_dev and runs[-1][1] is base_uop and runs[-1][2] == dst
+          and 0 <= off - runs[-1][4] <= 4096 and (off - runs[-1][3]) % 32 == 0 and (off + nb) - runs[-1][3] <= max_span):
+        runs[-1][4] = max(runs[-1][4], off + nb)
+        runs[-1][5].append((name, off, nb))
+      else:
+        runs.append([disk_dev, base_uop, dst, off, off + nb, [(name, off, nb)]])
+    for _, base_uop, dst, run_start, run_end, members in runs:
+      base = Tensor(base_uop)[run_start:run_end].to(dst)
+      to_realize.append(base)
+      if len(members) == 1 and members[0][1] == run_start and members[0][2] == run_end - run_start:
+        packed[members[0][0]] = base
+      else:
+        for name, off, nb in members:
+          packed[name] = base[off - run_start : off - run_start + nb]
+  to_realize.extend(direct)
+  _realize_batches(to_realize, batch_bytes)
   for d in dedup(device_map.values()):
     Device[d].synchronize()
     Device[d].allocator.free_cache()
@@ -331,7 +401,7 @@ def gguf_shard(entries:dict[str, tuple[Tensor, tuple[int, ...], int]], devices:t
   Loads the parsed `entries` on `devices`: a tensor in `shard_map` is sharded on the given axis, the others are copied to every device.
   A tensor in `repeats` is first cut into `len(devices)//repeats` row blocks that are each repeated `repeats` times.
   """
-  n, packed, shard_map = len(devices), {}, shard_map or {}
+  n, packed, shard_map, uses_cpu = len(devices), {}, shard_map or {}, bool(repeats)
   for name, r in (repeats or {}).items():
     data, shape, typ = entries[name]
     if n % r or shape[0] % (n//r): raise ValueError(f"{name}: can't repeat {shape} {r} times over {n} devices")
@@ -341,10 +411,12 @@ def gguf_shard(entries:dict[str, tuple[Tensor, tuple[int, ...], int]], devices:t
     else:
       if shape[axis] % n or (axis == len(shape)-1 and shape[axis]//n % _GGML_QUANT.get(typ, (1,))[0]):
         raise ValueError(f"{name}: can't split {shape} on axis {axis} over {n} devices")
+      if prod(shape[:axis]) > 1: uses_cpu = True
       parts = (data.to("CPU") if prod(shape[:axis]) > 1 else data).reshape(*shape[:axis], n, -1)
       packed[name] = parts.permute(axis, *range(axis), axis+1).shard(devices, 0)
   # TODO: shard copies the full tensor to every device
-  for t in packed.values(): t.realize()
+  batch_bytes = getenv("GGUF_SHARD_BATCH_MB", 512) << 20
+  _realize_batches(list(packed.values()), batch_bytes, free_devs=("CPU",) if uses_cpu else ())
   for d in devices:
     Device[d].synchronize()
     Device[d].allocator.free_cache()
