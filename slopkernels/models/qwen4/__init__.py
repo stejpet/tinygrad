@@ -7,6 +7,7 @@ from tinygrad.dtype import DType
 from tinygrad.helpers import ContextVar, getenv, prod, round_up, unwrap
 GFX900_QSA_SEL_GROUP = ContextVar("GFX900_QSA_SEL_GROUP", 4)
 GFX900_B2B_SEQ_PAR_MHC = ContextVar("GFX900_B2B_SEQ_PAR_MHC", 1)
+GFX900_B2B_Q8_P2P = ContextVar("GFX900_B2B_Q8_P2P", 1)
 from tinygrad.llm import ops
 from tinygrad.llm.gguf import GGUFPackedTable, find_packed
 from tinygrad.llm.kv_pool import KVCacheSliceSpec, PageManager
@@ -57,11 +58,66 @@ def _shard_sp(t:Tensor, T_pad:int, T_loc:int) -> Tensor:
     chunks.append(c)
   return Tensor(UOp.mstack(*chunks).unshard((1,), UOp.device_range_src(d_t)))
 
-def _reduce_scatter_sp(y_part:Tensor, T_pad:int, T_loc:int) -> Tensor:
-  """FP16 Ring Reduce-Scatter from (ndev, 1, T_pad, D) axis=0 -> (1, ndev*T_loc, D) axis=1 with 0 extra padded bytes."""
+def _ensure_buf(t:Tensor) -> Tensor:
+  return t if t.uop.has_buffer_identity(after_ok=True) else t.contiguous()
+
+def _use_q8_p2p(dev, D:int) -> bool:
+  return (isinstance(dev, tuple) and len(dev) >= 2 and D >= 64 and D % 64 == 0
+          and bool(GFX900_B2B_Q8_P2P.value) and ops.amd_target(dev) == (9, 0, 0))
+
+def _reduce_scatter_sp(y_part:Tensor, T_pad:int, T_loc:int, *,
+                       shexp_loc:Tensor|None=None, sg:Tensor|None=None, vt:int|UOp|None=None) -> Tensor:
+  """Ring Reduce-Scatter from (ndev, 1, T_pad, D) axis=0 -> (1, ndev*T_loc, D) axis=1 with 0 extra padded bytes.
+  On gfx900 with GFX900_B2B_Q8_P2P=1, compresses each hop to Block-64 Q8 (1.03125 B/elem) and fuses + shexp_loc*sg."""
   dev = y_part.device
   assert isinstance(dev, tuple) and y_part.uop.axis == 0
   nd, D = len(dev), int(y_part.shape[-1])
+  has_sh = shexp_loc is not None and sg is not None
+  if (_use_q8_p2p(dev, D) and y_part.dtype in (dtypes.float32, dtypes.half, dtypes.bfloat16)
+      and (not has_sh or (shexp_loc.dtype in (dtypes.float32, dtypes.half, dtypes.bfloat16) and sg.dtype == dtypes.float32))):
+    row_bytes = K.q8_p2p_row_bytes(D)
+    y_loc, rng = _peel_map(_ensure_buf(y_part), 0)
+    y_buf = y_loc.reshape((1, T_pad, D))
+    if has_sh:
+      assert shexp_loc is not None and sg is not None
+      sh_loc, _ = _peel_map(_ensure_buf(shexp_loc), 0)
+      sh_buf = sh_loc.reshape((1, T_pad, D))
+      sg_u = _ensure_buf(sg).uop
+      sh_dt = shexp_loc.dtype
+    else:
+      sh_buf = sg_u = None
+      sh_dt = dtypes.float32
+    vt_arg: int | UOp = T_pad if vt is None else vt
+    reduced_chunks = []
+    for i in range(nd):
+      s, e = min(i * T_loc, T_pad), min((i + 1) * T_loc, T_pad)
+      if s == e:
+        reduced = UOp.const(0.0, dtypes.half).expand((1, T_loc, D)).copy_to_device(dev[i]).contiguous()
+      else:
+        T_c = e - s
+        src0 = (i + 1) % nd
+        k_pk = K.gfx900_q8_p2p_pack(T_pad, s, s, T_c, D, y_part.dtype, has_shexp=has_sh, sh_dt=sh_dt)
+        sh_a0 = (sh_buf.mselect(src0), sg_u.mselect(src0)) if (has_sh and sh_buf is not None and sg_u is not None) else ()
+        (q_cur,) = ops.run_uop(k_pk, (UOp.alloc((T_c * row_bytes,), dtypes.uint8, device=dev[src0]),),
+                               y_buf.mselect(src0), *sh_a0, vt_arg)
+        for step in range(nd - 1):
+          dst = (i + step + 2) % nd
+          q_cp = q_cur.uop.copy_to_device(dev[dst])
+          sh_ad = (sh_buf.mselect(dst), sg_u.mselect(dst)) if (has_sh and sh_buf is not None and sg_u is not None) else ()
+          if step < nd - 2:
+            k_ap = K.gfx900_q8_p2p_add_pack(T_pad, s, T_c, D, y_part.dtype, has_shexp=has_sh, sh_dt=sh_dt)
+            (q_cur,) = ops.run_uop(k_ap, (UOp.alloc((T_c * row_bytes,), dtypes.uint8, device=dev[dst]),),
+                                   q_cp, y_buf.mselect(dst), *sh_ad, vt_arg)
+          else:
+            k_au = K.gfx900_q8_p2p_add_unpack(T_pad, s, T_c, T_loc, D, y_part.dtype, dtypes.half, has_shexp=has_sh, sh_dt=sh_dt)
+            (r_t,) = ops.run_uop(k_au, (UOp.alloc((1, T_loc, D), dtypes.half, device=dev[dst]),),
+                                 q_cp, y_buf.mselect(dst), *sh_ad, vt_arg)
+            reduced = r_t.uop
+      reduced_chunks.append(reduced)
+    return Tensor(UOp.mstack(*reduced_chunks).unshard((1,), (rng,)))
+  if has_sh:
+    assert shexp_loc is not None and sg is not None
+    y_part = y_part + shexp_loc * sg.unsqueeze(0)
   local, rng = _peel_map(y_part.half().contiguous(), 0)
   buf = local.reshape((1, T_pad, D)).contiguous()
   reduced_chunks = []
@@ -80,11 +136,35 @@ def _reduce_scatter_sp(y_part:Tensor, T_pad:int, T_loc:int) -> Tensor:
     reduced_chunks.append(reduced)
   return Tensor(UOp.mstack(*reduced_chunks).unshard((1,), (rng,)))
 
-def _allgather_sp(h_sp:Tensor, T_pad:int, T_loc:int) -> Tensor:
-  """Ring AllGather from (1, ndev*T_loc, *tail) axis=1 -> replicated (1, T_pad, *tail) with 0 extra padded bytes."""
+def _allgather_sp(h_sp:Tensor, T_pad:int, T_loc:int, *, vt:int|UOp|None=None) -> Tensor:
+  """Ring AllGather from (1, ndev*T_loc, *tail) axis=1 -> replicated (1, T_pad, *tail) with 0 extra padded bytes.
+  On gfx900 with GFX900_B2B_Q8_P2P=1 (3D tensors with D%64==0), compresses hops to Block-64 Q8 + fused unpack_cat."""
   dev = h_sp.device
   assert isinstance(dev, tuple) and h_sp.uop.axis == 1
   nd = len(dev)
+  if h_sp.ndim == 3 and _use_q8_p2p(dev, int(h_sp.shape[-1])) and h_sp.dtype in (dtypes.float32, dtypes.half, dtypes.bfloat16):
+    local, _ = _peel_map(_ensure_buf(h_sp), 1)
+    D = int(h_sp.shape[-1])
+    row_bytes = K.q8_p2p_row_bytes(D)
+    vt_arg: int | UOp = T_pad if vt is None else vt
+    active: list[tuple[int, int]] = []
+    chains: list[list[UOp]] = []
+    for i in range(nd):
+      s, e = min(i * T_loc, T_pad), min((i + 1) * T_loc, T_pad)
+      if s == e: continue
+      T_c = e - s
+      active.append((i, T_c))
+      k_pk = K.gfx900_q8_p2p_pack(T_loc, 0, s, T_c, D, h_sp.dtype)
+      (q0,) = ops.run_uop(k_pk, (UOp.alloc((T_c * row_bytes,), dtypes.uint8, device=dev[i]),), local.mselect(i), vt_arg)
+      rc = q0.uop
+      chain = [rc]
+      for step in range(1, nd):
+        rc = rc.copy_to_device(dev[(i + step) % nd])
+        chain.append(rc)
+      chains.append(chain)
+    k_uc = K.gfx900_q8_p2p_unpack_cat(T_pad, tuple(tc for _, tc in active), D, h_sp.dtype)
+    q_mstacks = tuple(UOp.mstack(*(chains[k][(j - i) % nd] for j in range(nd))) for k, (i, _) in enumerate(active))
+    return ops.run_uop(k_uc, (UOp.alloc((1, T_pad, D), h_sp.dtype, device=dev),), *q_mstacks, vt_arg)[0]
   local, _ = _peel_map(h_sp.contiguous(), 1)
   local = local.contiguous()
   tail_sh = tuple(int(s) for s in local.shape[2:])
@@ -639,7 +719,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   def _attn_out(p:str, ag:Tensor, T:int|UOp, T_pad:int, d_i:str|tuple[str, ...], sp_t_loc:int=0) -> Tensor:
     if attn_q_sh:
       sub_loc = _lin(p+"attn_output.weight", ag, T, reduce=False)
-      if sp_t_loc > 0: return _reduce_scatter_sp(sub_loc, T_pad, sp_t_loc)
+      if sp_t_loc > 0: return _reduce_scatter_sp(sub_loc, T_pad, sp_t_loc, vt=T)
       if p2p_ar_va is not None and T_pad in (1, 2, 3, 4) and sub_loc.dtype == dtypes.float32:
         (sub,) = ops.run_uop(K.gfx900_p2p_ar_f32(D, ndev, T_pad), (_alloc((1, T_pad, D), d=d_i),), sub_loc, p2p_ar_va)
       else:
@@ -1015,24 +1095,32 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       (sh_in,) = ops.run_uop(QK.moe_swiglu(sh_dim_loc, 1, T_pad, gate_dt=sg_e.dtype, up_dt=su_e.dtype, out_dt=h_dt),
                              (_alloc((1, T_pad, sh_dim_loc), h_dt, ax=ax_sh, d=d_i),), sg_e, su_e, T)
     w_sg = weights[p+"ffn_gate_inp_shexp.weight"]
+    def _shexp_gate_fn() -> Tensor:
+      if (tgt == (9, 0, 0) and D % 256 == 0 and w_sg.uop.axis is None and w_sg.device == d_i
+          and h.dtype in (dtypes.float32, dtypes.half, dtypes.bfloat16)
+          and w_sg.dtype in (dtypes.float32, dtypes.half, dtypes.bfloat16)):
+        return ops.run_uop(K.gfx900_shexp_gate(T_pad, D, h.dtype, w_sg.dtype),
+                           (_alloc((1, T_pad, 1), dtypes.float32, d=d_i),), h, w_sg, T)[0]
+      return (h.float() * w_sg.float()).sum(-1, keepdim=True).sigmoid()
     if ep_dn and shexp_sh:
       shexp_loc = _lin(p+"ffn_down_shexp.weight", sh_in, T, reduce=False)
       if sp_t_loc > 0:
-        sg = (h.float() * w_sg.float()).sum(-1, keepdim=True).sigmoid()
-        x_down = _reduce_scatter_sp(x_down.reshape(ndev, 1, T_pad, D) + shexp_loc * sg.unsqueeze(0), T_pad, sp_t_loc).unsqueeze(2)
+        sg = _shexp_gate_fn()
+        x_down = _reduce_scatter_sp(x_down.reshape(ndev, 1, T_pad, D), T_pad, sp_t_loc,
+                                    shexp_loc=shexp_loc, sg=sg, vt=T)
       elif (p2p_ar_va is not None and T_pad in (1, 2, 3, 4) and x_down.dtype == dtypes.float32 and shexp_loc.dtype == dtypes.float32
             and h.dtype == dtypes.float32 and w_sg.dtype in (dtypes.float32, dtypes.half)):
         wsg_in = w_sg.bitcast(dtypes.uint16) if w_sg.dtype == dtypes.half else w_sg
         (x_down,) = ops.run_uop(K.gfx900_p2p_ar_moe_shexp(D, ndev, w_sg.dtype, T_pad), (_alloc((1, T_pad, 1, D), d=d_i),),
                                 x_down, shexp_loc, h, wsg_in, p2p_ar_va)
       else:
-        sg = (h.float() * w_sg.float()).sum(-1, keepdim=True).sigmoid()
+        sg = _shexp_gate_fn()
         x_down = (x_down.reshape(ndev, 1, T_pad, D) + shexp_loc * sg.unsqueeze(0)).half().sum(0).unsqueeze(2)
       shexp: Tensor|None = None
     else:
       if ep_dn:
         if sp_t_loc > 0:
-          x_down = _reduce_scatter_sp(x_down.reshape(ndev, 1, T_pad, D), T_pad, sp_t_loc).unsqueeze(2)
+          x_down = _reduce_scatter_sp(x_down.reshape(ndev, 1, T_pad, D), T_pad, sp_t_loc, vt=T)
         else:
           x_down = ((x_down.half().sum(0) if (tgt == (9, 0, 0) or gdn_sh) else x_down.sum(0))
                     if x_down.ndim == 5 else x_down.reshape(ndev, 1, T_pad, 1, D).half().sum(0))
@@ -1040,7 +1128,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         x_down = _shard_sp(x_down, T_pad, sp_t_loc)
       if shexp_sh:
         shexp_loc = _lin(p+"ffn_down_shexp.weight", sh_in, T, reduce=False)
-        shexp = _reduce_scatter_sp(shexp_loc, T_pad, sp_t_loc) if sp_t_loc > 0 else shexp_loc.half().sum(0)
+        shexp = _reduce_scatter_sp(shexp_loc, T_pad, sp_t_loc, vt=T) if sp_t_loc > 0 else shexp_loc.half().sum(0)
       else:
         shexp = _lin(p+"ffn_down_shexp.weight", sh_in, T)
         if sp_t_loc > 0: shexp = _shard_sp(shexp, T_pad, sp_t_loc)
@@ -1069,9 +1157,10 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         s = kq.sum(-1, keepdim=True) * (D ** -0.5)
         gated = (pv.unsqueeze(2) * (s.sign() * s.abs().clamp(min_=1e-6).sqrt()).sigmoid()).contiguous()
         nc_raw = _grouped_rmsnorm(gated, weights[p+"ple_norm_conv.weight"]).flatten(2)
-        nc = _allgather_sp(nc_raw, T_pad, T_loc) if seq_par else nc_raw
         ps_t = bank.ple_states[i]
-        pwin = Tensor(start_pos, device=d_i).eq(0).where(0, ps_t).cat(nc[:, :T].cast(ps_t.dtype), dim=1).pad_to((1, ple_hist + T_pad, C_hc * D)).contiguous()
+        nc_in = nc_raw.cast(ps_t.dtype)
+        nc = _allgather_sp(nc_in, T_pad, T_loc, vt=T) if seq_par else nc_in
+        pwin = Tensor(start_pos, device=d_i).eq(0).where(0, ps_t).cat(nc[:, :T], dim=1).pad_to((1, ple_hist + T_pad, C_hc * D)).contiguous()
         p_stores = [ps_t.uop.after(pwin.uop).store(pwin[:, T:T + ple_hist].uop)]
         if save_snaps and i in ple_snaps:
           ps_stack = Tensor.stack(*[pwin[:, min(si + 1, T_pad - 1):min(si + 1, T_pad - 1) + ple_hist] for si in range(max_draft)], dim=0).contiguous()
@@ -1086,7 +1175,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         (xn,) = ops.run_uop(k_n0, (_alloc((1, T_loc, C_hc * D), h_dt, ax=ax_sp, d=d_i),), x, w_an, vt_mhc)
 
       h_a, di_a = _hc_mix(xn, p+"hc_attn_down_inject.weight", p+"hc_attn_up.weight", vt_mhc, T_loc, h_dt)
-      h = _allgather_sp(h_a, T_pad, T_loc) if seq_par else h_a
+      h = _allgather_sp(h_a, T_pad, T_loc, vt=T) if seq_par else h_a
       if c.ssm_layers[i]:
         ax_g1, ax_g2 = (1, 2) if gdn_sh else (None, None)
         dtb, sa = weights[p+"ssm_dt.bias"], weights[p+"ssm_a"]
@@ -1151,7 +1240,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         if gdn_sh:
           sub_loc = _lin(p+"ssm_out.weight", z, T, reduce=False)
           if seq_par:
-            sub = _reduce_scatter_sp(sub_loc, T_pad, T_loc)
+            sub = _reduce_scatter_sp(sub_loc, T_pad, T_loc, vt=T)
           elif p2p_ar_va is not None and T_pad in (1, 2, 3, 4) and sub_loc.dtype == dtypes.float32:
             (sub,) = ops.run_uop(K.gfx900_p2p_ar_f32(D, ndev, T_pad), (_alloc((1, T_pad, D), d=d_i),), sub_loc, p2p_ar_va)
           else:
@@ -1169,7 +1258,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
                           x, sub, di_a, w_fn, vt_mhc)
 
       h_f, di_f = _hc_mix(xn, p+"hc_ffn_down_inject.weight", p+"hc_ffn_up.weight", vt_mhc, T_loc, h_dt)
-      h = _allgather_sp(h_f, T_pad, T_loc) if seq_par else h_f
+      h = _allgather_sp(h_f, T_pad, T_loc, vt=T) if seq_par else h_f
       x_down, ep_red, probs, shexp = _moe_sub(p, h, d_i, T, T_pad, h_dt, sp_t_loc=sp_t_loc)
       w_sg = weights[p+"ffn_gate_inp_shexp.weight"]
       w_nx = w_nx_map[i]

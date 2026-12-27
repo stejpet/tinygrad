@@ -3470,3 +3470,314 @@ def gfx900_p2p_ar_moe_shexp(D:int, ndev:int, wsg_dt:DType, T_pad:int=1) -> UOp:
   return tok_r[0].store(_g9_nat(src, xd[0, 0, 0, 0], sh[0, 0, 0], h[0, 0, 0], wsg[0], out[0, 0, 0, 0], va_p[0], tid, dev_id)).end(tid, bid).sink(
     arg=_nat_ki(kname, (0, 5)))
 
+def q8_p2p_row_bytes(D:int) -> int:
+  assert D >= 64 and D % 64 == 0
+  nb = D // 64
+  return D + ((2 * nb + 15) // 16) * 16
+
+def _q8_p2p_ptr_ty(dt:DType, *, const:bool=True) -> str:
+  base = "float*" if dt == dtypes.float32 else "unsigned short*"
+  return f"const {base}" if const else base
+
+def _q8_p2p_ld_c(ptr:str, idx:str, dt:DType) -> str:
+  if dt == dtypes.float32: return f"{ptr}[{idx}]"
+  if dt == dtypes.half: return f"(float)__builtin_bit_cast(_Float16, {ptr}[{idx}])"
+  return f"__builtin_bit_cast(float, ((unsigned int){ptr}[{idx}]) << 16)"
+
+def _q8_p2p_st_c(ptr:str, idx:str, val:str, dt:DType) -> str:
+  if dt == dtypes.float32: return f"{ptr}[{idx}] = {val};"
+  if dt == dtypes.half: return f"{ptr}[{idx}] = __builtin_bit_cast(unsigned short, (_Float16)({val}));"
+  return f"{{ unsigned int _u = __builtin_bit_cast(unsigned int, (float)({val})); {ptr}[{idx}] = (unsigned short)((_u + 0x7fffu + ((_u >> 16) & 1u)) >> 16); }}"
+
+def _q8_p2p_quant_store_c(val:str, q_dst:str, row_off:str, blk:str, lane:str, D:int) -> str:
+  return f"""float _am = __builtin_fabsf({val});
+      _am = __builtin_fmaxf(_am, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _am), 0x401f)));
+      _am = __builtin_fmaxf(_am, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _am), 0x201f)));
+      _am = __builtin_fmaxf(_am, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _am), 0x101f)));
+      _am = __builtin_fmaxf(_am, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _am), 0x081f)));
+      _am = __builtin_fmaxf(_am, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _am), 0x041f)));
+      int _am_hi = __builtin_amdgcn_ds_bpermute(128, __builtin_bit_cast(int, _am));
+      _am = __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, __builtin_fmaxf(_am, __builtin_bit_cast(float, _am_hi)))));
+      float _sc_raw = _am * (1.0f / 127.0f);
+      if (_sc_raw > 65504.0f) _sc_raw = 65504.0f;
+      _Float16 _sc_h = (_Float16)_sc_raw;
+      float _sc_eff = (float)_sc_h;
+      float _inv = (_sc_eff > 0.0f) ? (1.0f / _sc_eff) : 0.0f;
+      int _qi = (int)__builtin_rintf(({val}) * _inv);
+      if (_qi > 127) _qi = 127;
+      if (_qi < -127) _qi = -127;
+      int _qb = _qi & 0xFF;
+      int _la = ({lane} & 15) << 4;
+      int _b0 = __builtin_amdgcn_ds_bpermute(_la, _qb);
+      int _b1 = __builtin_amdgcn_ds_bpermute(_la + 4, _qb);
+      int _b2 = __builtin_amdgcn_ds_bpermute(_la + 8, _qb);
+      int _b3 = __builtin_amdgcn_ds_bpermute(_la + 12, _qb);
+      if ({lane} < 16) {{
+        unsigned int _pk = (unsigned int)_b0 | ((unsigned int)_b1 << 8) | ((unsigned int)_b2 << 16) | ((unsigned int)_b3 << 24);
+        ((unsigned int*)({q_dst} + {row_off} + {blk} * 64))[{lane}] = _pk;
+      }}
+      if ({lane} == 0) {{
+        ((unsigned short*)({q_dst} + {row_off} + {D}))[{blk}] = __builtin_bit_cast(unsigned short, _sc_h);
+      }}"""
+
+def _q8_p2p_dequant_c(q_src:str, row_off:str, blk:str, lane:str, D:int) -> str:
+  return f"""signed char _q = ((const signed char*)({q_src} + {row_off} + {blk} * 64))[{lane}];
+      unsigned short _su = ((const unsigned short*)({q_src} + {row_off} + {D}))[{blk}];
+      float _dq = (float)_q * (float)__builtin_bit_cast(_Float16, _su);"""
+
+@functools.cache
+def gfx900_shexp_gate(M_pad:int, D:int, h_dt:DType, w_dt:DType, *, native_dt:bool=True) -> UOp:
+  # Vega 10 4-wave/token fused shared-expert sigmoid gate: sg[m] = sigmoid(dot(h[m], w_sg)).
+  assert M_pad >= 1 and D >= 256 and D % 256 == 0
+  assert h_dt in (dtypes.float32, dtypes.bfloat16, dtypes.half) and w_dt in (dtypes.float32, dtypes.bfloat16, dtypes.half)
+  out = _p(0, (1, M_pad, 1), dtypes.float32)
+  h = _p(1, (1, M_pad, D), h_dt if native_dt else (dtypes.uint16 if h_dt in (dtypes.bfloat16, dtypes.half) else dtypes.float32))
+  w = _p(2, (D,), w_dt if native_dt else (dtypes.uint16 if w_dt in (dtypes.bfloat16, dtypes.half) else dtypes.float32))
+  vt_v = _v(3, "valid_tokens")
+  bid, tid = UOp.range(M_pad, 0, AxisType.GLOBAL), UOp.range(256, 1, AxisType.LOCAL)
+  h_t, w_t = _q8_p2p_ptr_ty(h_dt), _q8_p2p_ptr_ty(w_dt)
+  def _ld8(ptr_e:str, dt:DType, pfx:str) -> str:
+    if dt == dtypes.float32:
+      return f"_f4 {pfx}a = *(const _f4*)({ptr_e}), {pfx}b = *(const _f4*)(({ptr_e}) + 4); float {pfx}[8] = {{{pfx}a.x,{pfx}a.y,{pfx}a.z,{pfx}a.w,{pfx}b.x,{pfx}b.y,{pfx}b.z,{pfx}b.w}};"
+    if dt == dtypes.half:
+      return f"""_h8 {pfx}u = *(const _h8*)({ptr_e});
+        float {pfx}[8] = {{(float){pfx}u[0],(float){pfx}u[1],(float){pfx}u[2],(float){pfx}u[3],(float){pfx}u[4],(float){pfx}u[5],(float){pfx}u[6],(float){pfx}u[7]}};"""
+    return f"""_u4 {pfx}u = *(const _u4*)({ptr_e});
+        unsigned int {pfx}a[4] = {{{pfx}u.x, {pfx}u.y, {pfx}u.z, {pfx}u.w}};
+        float {pfx}[8] = {{__builtin_bit_cast(float, ({pfx}a[0] & 0xffffu) << 16), __builtin_bit_cast(float, {pfx}a[0] & 0xffff0000u),
+          __builtin_bit_cast(float, ({pfx}a[1] & 0xffffu) << 16), __builtin_bit_cast(float, {pfx}a[1] & 0xffff0000u),
+          __builtin_bit_cast(float, ({pfx}a[2] & 0xffffu) << 16), __builtin_bit_cast(float, {pfx}a[2] & 0xffff0000u),
+          __builtin_bit_cast(float, ({pfx}a[3] & 0xffffu) << 16), __builtin_bit_cast(float, {pfx}a[3] & 0xffff0000u)}};"""
+  if D % 2048 == 0:
+    n_it = D // 2048
+    dot_loop = f"""_Pragma("unroll") for (int _it = 0; _it < {n_it}; ++_it) {{
+        int _off = _it * 2048 + _tid * 8;
+        {_ld8("_hr + _off", h_dt, "_hv")}
+        {_ld8("_w + _off", w_dt, "_wv")}
+        _Pragma("unroll") for (int _k = 0; _k < 8; ++_k) _dot = __builtin_fmaf(_hv[_k], _wv[_k], _dot); }}"""
+  else:
+    dot_loop = f"""for (int _off = _tid; _off < {D}; _off += 256) {{
+        _dot = __builtin_fmaf({_q8_p2p_ld_c("_hr", "_off", h_dt)}, {_q8_p2p_ld_c("_w", "_off", w_dt)}, _dot); }}"""
+  src = f"""({{ typedef _Float16 _h8 __attribute__((ext_vector_type(8)));
+    typedef unsigned int _u4 __attribute__((ext_vector_type(4)));
+    typedef float _f4 __attribute__((ext_vector_type(4)));
+    float* _out = (float*)(@0@); {h_t} _h = ({h_t})(@1@); {w_t} _w = ({w_t})(@2@);
+    int _bid = (int)(@3@), _tid = (int)(@4@), _vtok = (int)(@5@);
+    if (_vtok > {M_pad}) _vtok = {M_pad};
+    __attribute__((shared)) float _sw[4];
+    if (_bid < _vtok) {{
+      {h_t} _hr = _h + (long long)_bid * {D};
+      float _dot = 0.0f;
+      {dot_loop}
+      _dot += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _dot), 0x401f));
+      _dot += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _dot), 0x201f));
+      _dot += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _dot), 0x101f));
+      _dot += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _dot), 0x081f));
+      _dot += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _dot), 0x041f));
+      int _hi = __builtin_amdgcn_ds_bpermute(128, __builtin_bit_cast(int, _dot));
+      if ((_tid & 63) == 0) _sw[_tid >> 6] = _dot + __builtin_bit_cast(float, _hi);
+      __builtin_amdgcn_s_barrier();
+      if (_tid == 0) {{
+        float _s = _sw[0] + _sw[1] + _sw[2] + _sw[3];
+        _out[_bid] = 1.0f / (1.0f + __builtin_amdgcn_exp2f(-_s * 1.4426950408889634f));
+      }}
+    }} else if (_tid == 0) {{
+      _out[_bid] = 0.0f;
+    }}
+    0; }})"""
+  tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+  dt_tags = tuple(UOp.const(0.0, dt) for dt in (dtypes.half, dtypes.bfloat16) if dt in (h.dtype, w.dtype))
+  return tok_r[0].store(_g9_nat(src, out[0, 0, 0], h[0, 0, 0], w[0], bid, tid, vt_v, *dt_tags)).end(tid, bid).sink(
+    arg=_nat_ki(f"gfx900_shexp_gate_{h_dt.name}_{w_dt.name}", (0,)))
+
+@functools.cache
+def gfx900_q8_p2p_pack(T_pad:int, s_in:int, s_glob:int, T_c:int, D:int, in_dt:DType, *,
+                       has_shexp:bool=False, sh_dt:DType=dtypes.float32, native_dt:bool=True) -> UOp:
+  # Vega 10 Block-64 Q8 P2P Ring pack (4 waves/WG = 4 blocks/WG, 0 LDS, coalesced 64B stores), optional fused + shexp*sg.
+  assert T_c >= 1 and s_in >= 0 and s_in + T_c <= T_pad and D >= 64 and D % 64 == 0
+  assert in_dt in (dtypes.float32, dtypes.bfloat16, dtypes.half) and sh_dt in (dtypes.float32, dtypes.bfloat16, dtypes.half)
+  row_bytes, nb = q8_p2p_row_bytes(D), D // 64
+  n_blks, n_wg = T_c * nb, (T_c * nb + 3) // 4
+  q_out = _p(0, (T_c * row_bytes,), dtypes.uint8)
+  x = _p(1, (1, T_pad, D), in_dt if native_dt else (dtypes.uint16 if in_dt in (dtypes.bfloat16, dtypes.half) else dtypes.float32))
+  if has_shexp:
+    sh = _p(2, (1, T_pad, D), sh_dt if native_dt else (dtypes.uint16 if sh_dt in (dtypes.bfloat16, dtypes.half) else dtypes.float32))
+    sg = _p(3, (1, T_pad, 1), dtypes.float32)
+    vt_v = _v(4, "valid_tokens")
+    sh_decl = f"{_q8_p2p_ptr_ty(sh_dt)} _sh = ({_q8_p2p_ptr_ty(sh_dt)})(@2@); const float* _sg = (const float*)(@3@);"
+    sh_fma = f"_v = __builtin_fmaf({_q8_p2p_ld_c('_sh', '_in_idx', sh_dt)}, _sg[{s_in} + _row], _v);"
+    ctl_c = "int _bid = (int)(@4@), _tid = (int)(@5@), _vtok = (int)(@6@);"
+    cargs: tuple[UOp, ...] = (q_out[0], x[0, 0, 0], sh[0, 0, 0], sg[0, 0, 0])
+    dt_set = (x.dtype, sh.dtype)
+  else:
+    vt_v = _v(2, "valid_tokens")
+    sh_decl, sh_fma = "", ""
+    ctl_c = "int _bid = (int)(@2@), _tid = (int)(@3@), _vtok = (int)(@4@);"
+    cargs = (q_out[0], x[0, 0, 0])
+    dt_set = (x.dtype,)
+  bid, tid = UOp.range(n_wg, 0, AxisType.GLOBAL), UOp.range(256, 1, AxisType.LOCAL)
+  x_t = _q8_p2p_ptr_ty(in_dt)
+  src = f"""({{ unsigned char* _q_out = (unsigned char*)(@0@); {x_t} _x = ({x_t})(@1@);
+    {sh_decl}
+    {ctl_c}
+    int _b_idx = _bid * 4 + (_tid >> 6), _lane = _tid & 63;
+    if (_b_idx < {n_blks}) {{
+      int _row = _b_idx / {nb}, _blk = _b_idx % {nb};
+      if ({s_glob} + _row < _vtok) {{
+        long long _in_idx = (long long)({s_in} + _row) * {D} + _blk * 64 + _lane;
+        float _v = {_q8_p2p_ld_c("_x", "_in_idx", in_dt)};
+        {sh_fma}
+        long long _row_off = (long long)_row * {row_bytes};
+        {_q8_p2p_quant_store_c("_v", "_q_out", "_row_off", "_blk", "_lane", D)}
+      }}
+    }}
+    0; }})"""
+  tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+  dt_tags = tuple(UOp.const(0.0, dt) for dt in (dtypes.half, dtypes.bfloat16) if dt in dt_set)
+  return tok_r[0].store(_g9_nat(src, *cargs, bid, tid, vt_v, *dt_tags)).end(tid, bid).sink(
+    arg=_nat_ki(f"gfx900_q8_p2p_pack_{in_dt.name}_sh{int(has_shexp)}", (0,)))
+
+@functools.cache
+def gfx900_q8_p2p_add_pack(T_pad:int, s:int, T_c:int, D:int, in_dt:DType, *,
+                           has_shexp:bool=False, sh_dt:DType=dtypes.float32, native_dt:bool=True) -> UOp:
+  # Vega 10 Block-64 Q8 P2P Ring mid-hop: dequant(q_in) + local_x (+ shexp*sg) -> requant(q_out), 0 LDS.
+  assert T_c >= 1 and s >= 0 and s + T_c <= T_pad and D >= 64 and D % 64 == 0
+  assert in_dt in (dtypes.float32, dtypes.bfloat16, dtypes.half) and sh_dt in (dtypes.float32, dtypes.bfloat16, dtypes.half)
+  row_bytes, nb = q8_p2p_row_bytes(D), D // 64
+  n_blks, n_wg = T_c * nb, (T_c * nb + 3) // 4
+  q_out = _p(0, (T_c * row_bytes,), dtypes.uint8)
+  q_in = _p(1, (T_c * row_bytes,), dtypes.uint8)
+  x = _p(2, (1, T_pad, D), in_dt if native_dt else (dtypes.uint16 if in_dt in (dtypes.bfloat16, dtypes.half) else dtypes.float32))
+  if has_shexp:
+    sh = _p(3, (1, T_pad, D), sh_dt if native_dt else (dtypes.uint16 if sh_dt in (dtypes.bfloat16, dtypes.half) else dtypes.float32))
+    sg = _p(4, (1, T_pad, 1), dtypes.float32)
+    vt_v = _v(5, "valid_tokens")
+    sh_decl = f"{_q8_p2p_ptr_ty(sh_dt)} _sh = ({_q8_p2p_ptr_ty(sh_dt)})(@3@); const float* _sg = (const float*)(@4@);"
+    sh_fma = f"_v = __builtin_fmaf({_q8_p2p_ld_c('_sh', '_in_idx', sh_dt)}, _sg[{s} + _row], _v);"
+    ctl_c = "int _bid = (int)(@5@), _tid = (int)(@6@), _vtok = (int)(@7@);"
+    cargs: tuple[UOp, ...] = (q_out[0], q_in[0], x[0, 0, 0], sh[0, 0, 0], sg[0, 0, 0])
+    dt_set = (x.dtype, sh.dtype)
+  else:
+    vt_v = _v(3, "valid_tokens")
+    sh_decl, sh_fma = "", ""
+    ctl_c = "int _bid = (int)(@3@), _tid = (int)(@4@), _vtok = (int)(@5@);"
+    cargs = (q_out[0], q_in[0], x[0, 0, 0])
+    dt_set = (x.dtype,)
+  bid, tid = UOp.range(n_wg, 0, AxisType.GLOBAL), UOp.range(256, 1, AxisType.LOCAL)
+  x_t = _q8_p2p_ptr_ty(in_dt)
+  src = f"""({{ unsigned char* _q_out = (unsigned char*)(@0@); const unsigned char* _q_in = (const unsigned char*)(@1@);
+    {x_t} _x = ({x_t})(@2@);
+    {sh_decl}
+    {ctl_c}
+    int _b_idx = _bid * 4 + (_tid >> 6), _lane = _tid & 63;
+    if (_b_idx < {n_blks}) {{
+      int _row = _b_idx / {nb}, _blk = _b_idx % {nb};
+      if ({s} + _row < _vtok) {{
+        long long _row_off = (long long)_row * {row_bytes};
+        {_q8_p2p_dequant_c("_q_in", "_row_off", "_blk", "_lane", D)}
+        long long _in_idx = (long long)({s} + _row) * {D} + _blk * 64 + _lane;
+        float _v = _dq + {_q8_p2p_ld_c("_x", "_in_idx", in_dt)};
+        {sh_fma}
+        {_q8_p2p_quant_store_c("_v", "_q_out", "_row_off", "_blk", "_lane", D)}
+      }}
+    }}
+    0; }})"""
+  tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+  dt_tags = tuple(UOp.const(0.0, dt) for dt in (dtypes.half, dtypes.bfloat16) if dt in dt_set)
+  return tok_r[0].store(_g9_nat(src, *cargs, bid, tid, vt_v, *dt_tags)).end(tid, bid).sink(
+    arg=_nat_ki(f"gfx900_q8_p2p_add_pack_{in_dt.name}_sh{int(has_shexp)}", (0,)))
+
+@functools.cache
+def gfx900_q8_p2p_add_unpack(T_pad:int, s:int, T_c:int, T_loc:int, D:int, in_dt:DType, out_dt:DType, *,
+                             has_shexp:bool=False, sh_dt:DType=dtypes.float32, native_dt:bool=True) -> UOp:
+  # Vega 10 Block-64 Q8 P2P Ring final hop: dequant(q_in) + local_x (+ shexp*sg) -> out_dt (1, T_loc, D) with clean zero padding.
+  assert 1 <= T_c <= T_loc and s >= 0 and s + T_c <= T_pad and D >= 64 and D % 64 == 0
+  assert in_dt in (dtypes.float32, dtypes.bfloat16, dtypes.half) and out_dt in (dtypes.float32, dtypes.bfloat16, dtypes.half)
+  assert sh_dt in (dtypes.float32, dtypes.bfloat16, dtypes.half)
+  row_bytes, nb = q8_p2p_row_bytes(D), D // 64
+  n_blks, n_wg = T_loc * nb, (T_loc * nb + 3) // 4
+  out = _p(0, (1, T_loc, D), out_dt)
+  q_in = _p(1, (T_c * row_bytes,), dtypes.uint8)
+  x = _p(2, (1, T_pad, D), in_dt if native_dt else (dtypes.uint16 if in_dt in (dtypes.bfloat16, dtypes.half) else dtypes.float32))
+  if has_shexp:
+    sh = _p(3, (1, T_pad, D), sh_dt if native_dt else (dtypes.uint16 if sh_dt in (dtypes.bfloat16, dtypes.half) else dtypes.float32))
+    sg = _p(4, (1, T_pad, 1), dtypes.float32)
+    vt_v = _v(5, "valid_tokens")
+    sh_decl = f"{_q8_p2p_ptr_ty(sh_dt)} _sh = ({_q8_p2p_ptr_ty(sh_dt)})(@3@); const float* _sg = (const float*)(@4@);"
+    sh_fma = f"_v = __builtin_fmaf({_q8_p2p_ld_c('_sh', '_in_idx', sh_dt)}, _sg[{s} + _row], _v);"
+    ctl_c = "int _bid = (int)(@5@), _tid = (int)(@6@), _vtok = (int)(@7@);"
+    cargs: tuple[UOp, ...] = (out[0, 0, 0], q_in[0], x[0, 0, 0], sh[0, 0, 0], sg[0, 0, 0])
+    dt_set = (out.dtype, x.dtype, sh.dtype)
+  else:
+    vt_v = _v(3, "valid_tokens")
+    sh_decl, sh_fma = "", ""
+    ctl_c = "int _bid = (int)(@3@), _tid = (int)(@4@), _vtok = (int)(@5@);"
+    cargs = (out[0, 0, 0], q_in[0], x[0, 0, 0])
+    dt_set = (out.dtype, x.dtype)
+  bid, tid = UOp.range(n_wg, 0, AxisType.GLOBAL), UOp.range(256, 1, AxisType.LOCAL)
+  o_t, x_t = _q8_p2p_ptr_ty(out_dt, const=False), _q8_p2p_ptr_ty(in_dt)
+  src = f"""({{ {o_t} _out = ({o_t})(@0@); const unsigned char* _q_in = (const unsigned char*)(@1@);
+    {x_t} _x = ({x_t})(@2@);
+    {sh_decl}
+    {ctl_c}
+    int _b_idx = _bid * 4 + (_tid >> 6), _lane = _tid & 63;
+    if (_b_idx < {n_blks}) {{
+      int _row = _b_idx / {nb}, _blk = _b_idx % {nb};
+      long long _out_idx = (long long)_row * {D} + _blk * 64 + _lane;
+      if (_row < {T_c} && ({s} + _row) < _vtok) {{
+        long long _row_off = (long long)_row * {row_bytes};
+        {_q8_p2p_dequant_c("_q_in", "_row_off", "_blk", "_lane", D)}
+        long long _in_idx = (long long)({s} + _row) * {D} + _blk * 64 + _lane;
+        float _v = _dq + {_q8_p2p_ld_c("_x", "_in_idx", in_dt)};
+        {sh_fma}
+        {_q8_p2p_st_c("_out", "_out_idx", "_v", out_dt)}
+      }} else {{
+        {_q8_p2p_st_c("_out", "_out_idx", "0.0f", out_dt)}
+      }}
+    }}
+    0; }})"""
+  tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+  dt_tags = tuple(UOp.const(0.0, dt) for dt in (dtypes.half, dtypes.bfloat16) if dt in dt_set)
+  return tok_r[0].store(_g9_nat(src, *cargs, bid, tid, vt_v, *dt_tags)).end(tid, bid).sink(
+    arg=_nat_ki(f"gfx900_q8_p2p_add_unpack_{in_dt.name}_{out_dt.name}_sh{int(has_shexp)}", (0,)))
+
+@functools.cache
+def gfx900_q8_p2p_unpack_cat(T_pad:int, chunk_tcs:tuple[int, ...], D:int, out_dt:DType, *, native_dt:bool=True) -> UOp:
+  # Vega 10 Block-64 Q8 P2P Ring AllGather fused unpack + concat into contiguous (1, T_pad, D) in 1 kernel launch.
+  assert len(chunk_tcs) >= 1 and all(tc > 0 for tc in chunk_tcs) and sum(chunk_tcs) == T_pad and D >= 64 and D % 64 == 0
+  assert out_dt in (dtypes.float32, dtypes.bfloat16, dtypes.half)
+  row_bytes, nb = q8_p2p_row_bytes(D), D // 64
+  n_blks, n_wg = T_pad * nb, (T_pad * nb + 3) // 4
+  nc = len(chunk_tcs)
+  out = _p(0, (1, T_pad, D), out_dt)
+  qs = tuple(_p(1 + k, (tc * row_bytes,), dtypes.uint8) for k, tc in enumerate(chunk_tcs))
+  vt_v = _v(1 + nc, "valid_tokens")
+  bid, tid = UOp.range(n_wg, 0, AxisType.GLOBAL), UOp.range(256, 1, AxisType.LOCAL)
+  o_t = _q8_p2p_ptr_ty(out_dt, const=False)
+  q_decls = " ".join(f"const unsigned char* _q{k} = (const unsigned char*)(@{1 + k}@);" for k in range(nc))
+  sel_lines = ["const unsigned char* _qp = _q0; int _lr = _m;"]
+  acc = chunk_tcs[0]
+  for k in range(1, nc):
+    sel_lines.append(f"if (_m >= {acc}) {{ _qp = _q{k}; _lr = _m - {acc}; }}")
+    acc += chunk_tcs[k]
+  sel_c = " ".join(sel_lines)
+  src = f"""({{ {o_t} _out = ({o_t})(@0@); {q_decls}
+    int _bid = (int)(@{1 + nc}@), _tid = (int)(@{2 + nc}@), _vtok = (int)(@{3 + nc}@);
+    int _b_idx = _bid * 4 + (_tid >> 6), _lane = _tid & 63;
+    if (_b_idx < {n_blks}) {{
+      int _m = _b_idx / {nb}, _blk = _b_idx % {nb};
+      long long _out_idx = (long long)_m * {D} + _blk * 64 + _lane;
+      if (_m < _vtok) {{
+        {sel_c}
+        long long _row_off = (long long)_lr * {row_bytes};
+        {_q8_p2p_dequant_c("_qp", "_row_off", "_blk", "_lane", D)}
+        {_q8_p2p_st_c("_out", "_out_idx", "_dq", out_dt)}
+      }} else {{
+        {_q8_p2p_st_c("_out", "_out_idx", "0.0f", out_dt)}
+      }}
+    }}
+    0; }})"""
+  tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+  dt_tags = tuple(UOp.const(0.0, dt) for dt in (dtypes.half, dtypes.bfloat16) if dt == out.dtype)
+  return tok_r[0].store(_g9_nat(src, out[0, 0, 0], *(q[0] for q in qs), bid, tid, vt_v, *dt_tags)).end(tid, bid).sink(
+    arg=_nat_ki(f"gfx900_q8_p2p_unpack_cat_n{nc}_{out_dt.name}", (0,)))
