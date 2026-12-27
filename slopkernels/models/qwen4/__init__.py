@@ -404,8 +404,12 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       _uniq_c.append(t)
   Tensor.realize(*_uniq_c, *luts_by_dev.values(), *frq_by_dev.values(), *w_nx_extra)
 
+  _last_bt_synced: list[tuple[int, tuple[int, ...]]|None] = [None]
   def _sync_slot_bt(slot:int, pages:list[int]) -> None:
     if not bt_prefill_by_dev: return
+    key = (slot, tuple(pages[:max_pages]))
+    if _last_bt_synced[0] == key: return
+    _last_bt_synced[0] = key
     arr = array.array("i", [0]) * max_pages
     for idx_p, pg in enumerate(pages[:max_pages]): arr[idx_p] = pg
     raw = memoryview(arr).cast("B")
@@ -1581,7 +1585,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   vision_kernels = (K.gfx900_gemm_dense, K.gfx900_vit_flash_attn) if tgt == (9, 0, 0) else None
   n_pipe_stages = len(stages) if pipe_stage_fxns is not None else (len(unique_devs) if amd_pipe else 1)
   p_out_dev = out_dev if amd_pipe else None
-  default_pf_chunk = min(max_cs, 256) if (tgt == (9, 0, 0) and sharded) else (256 if sharded else 512)
+  default_pf_chunk = max_cs if (tgt == (9, 0, 0) and sharded) else (256 if sharded else 512)
   if n_slots == 1:
     step0 = _make_step(bank0, use_mtp=has_mtp)
     single_caches = [*caches, *bt_prefill_by_dev.values()] if use_paged_kv else caches

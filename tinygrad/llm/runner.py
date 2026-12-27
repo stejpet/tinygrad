@@ -159,6 +159,14 @@ class _HostToken(int):
   def item(self) -> int: return int(self)
   def numel(self) -> int: return 1
 
+class _HostArray:
+  """Zero-copy view wrapper for batched host-side candidate arrays (avoids per-step CPU Tensor creation)."""
+  __slots__ = ("_arr", "dtype", "shape")
+  def __init__(self, arr:np.ndarray, dtype):
+    self._arr, self.dtype, self.shape = arr, dtype, arr.shape
+  def numpy(self) -> np.ndarray: return self._arr
+  def numel(self) -> int: return int(self._arr.size)
+
 def _realize_ret(x):
   if isinstance(x, (tuple, list)): Tensor.realize(*(t for t in x if isinstance(t, Tensor)))
   elif isinstance(x, Tensor): x.realize()
@@ -889,8 +897,12 @@ class LLMRunner:
         arr_np = raw_out.numpy().reshape(-1)
         outs = tuple(_HostToken(int(arr_np[bi])) for bi in range(B))
     else:
-      arr_np = raw_out.numpy()
-      outs = tuple(Tensor(arr_np[bi], device="CPU") for bi in range(B))
+      if (b := getattr(raw_out.uop, "buffer", None)) is not None and (hmv := b._host_mv()) is not None and raw_out.dtype == dtypes.float32:
+        Device[raw_out.device].synchronize()
+        arr_np = np.frombuffer(hmv, dtype=np.float32).reshape(raw_out.shape).copy()
+      else:
+        arr_np = raw_out.numpy()
+      outs = tuple(_HostArray(arr_np[bi], raw_out.dtype) for bi in range(B))
     for bi, s in enumerate(slot_ids):
       self.slot_runners[s]._cached_tokens = list(histories[bi][:start_poses[bi] + 1])
     return outs
@@ -1351,6 +1363,8 @@ class _SlotLease:
   mtp_last_pos: int = 0
   mtp_last_depth: int = 0
   mtp_steps: int = 0
+  mtp_drafts: int = 0
+  mtp_accepted: int = 0
 
 class RunnerAdapter:
   """ModelAdapter bridging a single- or multi-slot LLMRunner to tinygrad.llm.scheduler.Scheduler."""
@@ -1473,6 +1487,10 @@ class RunnerAdapter:
         lease.mtp_prev_acc = n_acc
         lease.mtp_prev_toks = acc_drafts
         lease.mtp_steps += 1
+        lease.mtp_drafts += depth
+        lease.mtp_accepted += n_acc
+        if hasattr(r, "draft_n"): r.draft_n = lease.mtp_drafts
+        if hasattr(r, "draft_n_accepted"): r.draft_n_accepted = lease.mtp_accepted
         self.mtp_decode_calls += 1
         return [StepResult(tokens=step_toks, n=r.n + len(step_toks))]
 
