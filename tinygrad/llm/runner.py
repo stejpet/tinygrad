@@ -10,6 +10,7 @@ from tinygrad.engine.jit import TinyJit, _TinyJit
 from tinygrad.helpers import Context, ContextVar, getenv
 from tinygrad.nn.state import get_state_dict
 from tinygrad.uop.ops import Ops
+from tinygrad.llm.kv_pool import PageManager
 from tinygrad.llm.scheduler import Request as SchedulerRequest, StepResult
 
 PIPE_OVERLAP = ContextVar("PIPE_OVERLAP", 1)
@@ -280,11 +281,14 @@ class LLMRunner:
                recurrent_states:list[Tensor]|None=None, max_checkpoints:int|None=None,
                pipe_stages:int=1, pipe_out_dev:str|None=None, pipe_stage_fxns:list[Callable]|None=None, mtp:MTPBundle|None=None,
                slot_runners:list[LLMRunner]|None=None, batch_decode_jits:dict[tuple[int, ...], _TinyJit]|None=None,
-               batch_decode_factory:Callable[[tuple[int, ...]], _TinyJit]|None=None, max_batch_decode:int=3,
+               batch_decode_factory:Callable[[tuple[int, ...]], _TinyJit]|None=None, max_batch_decode:int=4,
                embed_toks_fn:Callable|None=None, embd_stage0_fxn:Callable|None=None,
                embd_step_fxn:Callable|None=None, set_mrope_fn:Callable|None=None, vision_kernels:tuple[Callable, Callable]|None=None,
                pipe_stage_jits:dict[int, list[list[_TinyJit]]]|None=None, pipe_jits:dict[int, list[_TinyJit]]|None=None,
-               share_slot_jits:bool=False):
+               share_slot_jits:bool=False,
+               static_batch_jits:dict[int, _TinyJit]|None=None, page_manager:PageManager|None=None, max_pages:int=0,
+               sync_slot_bt_fn:Callable[[int, list[int]], None]|None=None, batch_ple_writes:list[Callable]|None=None,
+               slot_idx:int=0, prefill_chunk:int|None=None):
     assert 1 in jits, "jits must include decode bucket 1"
     self.jits, self.weights, self.max_context = jits, weights, max_context
     self.sw, self.ring, self.recurrent = sw, ring, recurrent
@@ -325,9 +329,20 @@ class LLMRunner:
     self.mtp = mtp
     self._mtp_tok_bufs: dict[int, Tensor] = {}
     self.mtp_stats: dict[str, int] = {"steps": 0, "drafts": 0, "accepted": 0, "tokens": 0, "depth1": 0, "depth2": 0}
+    self.static_batch_jits: dict[int, _TinyJit] = dict(static_batch_jits or {})
+    self.page_manager: PageManager|None = page_manager
+    self.max_pages: int = max_pages
+    self._sync_slot_bt_fn = sync_slot_bt_fn
+    self.batch_ple_writes: list[Callable] = list(batch_ple_writes or [])
+    self._slot_idx: int = slot_idx
+    self._sb_tok_bufs: dict[int, Tensor] = {}
+    self._sb_sid_bufs: dict[int, Tensor] = {}
+    self._sb_pos_bufs: dict[int, Tensor] = {}
+    self._sb_bt_bufs: dict[int, Tensor] = {}
+    self._sb_temp_bufs: dict[int, Tensor] = {}
     self.is_sharded: bool = any(isinstance(w.device, tuple) for w in weights.values()) or (
       self._slot_runners is not None and any(getattr(sr, "is_sharded", False) for sr in self._slot_runners))
-    self.prefill_chunk: int = 256 if self.is_sharded else 512
+    self.prefill_chunk: int = int(prefill_chunk) if prefill_chunk is not None else (256 if self.is_sharded else 512)
 
   @property
   def slot_runners(self) -> list[LLMRunner]:
@@ -339,7 +354,17 @@ class LLMRunner:
       return [t.uop for sr in self._slot_runners for t in sr._cache_tensors] + self._caches
     return self._caches + [t.uop for name, t in get_state_dict(self).items() if "cache_" in name or "_state" in name]
 
+  def _static_bucket_for(self, b:int) -> int|None:
+    if not self.static_batch_jits or b < 1 or b > self.max_batch_decode: return None
+    if b in self.static_batch_jits: return b
+    for k in sorted(self.static_batch_jits):
+      if k >= b: return k
+    return None
+
   def get_batch_decode_jit(self, slot_ids:tuple[int, ...]) -> _TinyJit|None:
+    if self.static_batch_jits:
+      if (bk := self._static_bucket_for(len(slot_ids))) is not None: return self.static_batch_jits[bk]
+      return None
     if len(slot_ids) < 2 or len(slot_ids) > self.max_batch_decode: return None
     if (bj := self.batch_decode_jits.get(slot_ids)) is not None: return bj
     if self._batch_decode_factory is not None:
@@ -347,6 +372,12 @@ class LLMRunner:
       self.batch_decode_jits[slot_ids] = bj
       return bj
     return None
+
+  def _ensure_slot_pages(self, end_pos:int) -> None:
+    if self.page_manager is None: return
+    self.page_manager.allocate_for_range(self._slot_idx, 0, max(end_pos, 1))
+    if self._sync_slot_bt_fn is not None:
+      self._sync_slot_bt_fn(self._slot_idx, self.page_manager.get_block_table(self._slot_idx))
 
   def _get_recurrent_states(self) -> list[Tensor]:
     if self._recurrent_states is not None: return self._recurrent_states
@@ -495,6 +526,42 @@ class LLMRunner:
       buf_t.uop.buffer.copy_from(Buffer("NPY", 4 * k, opaque=memoryview(array.array("i", toks)).cast("B")))
     return buf_t
 
+  def _sb_i32_tensor(self, cache:dict[int, Tensor], key:int, shape:tuple[int, ...], vals:list[int]|array.array) -> Tensor:
+    arr = vals if isinstance(vals, array.array) else array.array("i", vals)
+    n = len(arr)
+    if Device.DEFAULT == "NULL": return Tensor(list(arr), dtype=dtypes.int32).reshape(shape)
+    if (buf_t := cache.get(key)) is None:
+      if Device.DEFAULT.split(":")[0] == "AMD":
+        b = Buffer(Device.DEFAULT, 4 * n, options=BufferSpec(host=True, uncached=True, cpu_access=True)).allocate()
+        b._host_mv()[:] = memoryview(arr).cast("B")
+        buf_t = Tensor(UOp.from_buffer(b, dtypes.int32).reshape(shape))
+      else:
+        buf_t = Tensor(list(arr), dtype=dtypes.int32).reshape(shape).realize()
+      cache[key] = buf_t
+    elif (hmv := buf_t.uop.buffer._host_mv()) is not None:
+      hmv[:] = memoryview(arr).cast("B")
+    else:
+      buf_t.uop.buffer.copy_from(Buffer("NPY", 4 * n, opaque=memoryview(arr).cast("B")))
+    return buf_t
+
+  def _sb_f32_tensor(self, cache:dict[int, Tensor], key:int, shape:tuple[int, ...], vals:list[float]) -> Tensor:
+    arr = array.array("f", [float(v) for v in vals])
+    n = len(arr)
+    if Device.DEFAULT == "NULL": return Tensor(list(arr), dtype=dtypes.float32).reshape(shape)
+    if (buf_t := cache.get(key)) is None:
+      if Device.DEFAULT.split(":")[0] == "AMD":
+        b = Buffer(Device.DEFAULT, 4 * n, options=BufferSpec(host=True, uncached=True, cpu_access=True)).allocate()
+        b._host_mv()[:] = memoryview(arr).cast("B")
+        buf_t = Tensor(UOp.from_buffer(b, dtypes.float32).reshape(shape))
+      else:
+        buf_t = Tensor(list(arr), dtype=dtypes.float32).reshape(shape).realize()
+      cache[key] = buf_t
+    elif (hmv := buf_t.uop.buffer._host_mv()) is not None:
+      hmv[:] = memoryview(arr).cast("B")
+    else:
+      buf_t.uop.buffer.copy_from(Buffer("NPY", 4 * n, opaque=memoryview(arr).cast("B")))
+    return buf_t
+
   def _tok1_tensor(self, tok:int) -> Tensor:
     if Device.DEFAULT == "NULL": return Tensor([[tok]], dtype="int32")
     if self._tok1_buf is None:
@@ -546,6 +613,7 @@ class LLMRunner:
 
   def prefill_range(self, tokens:list[int], start_pos:int, end:int, temperature:float=0.0, chunk_size:int|None=None) -> Tensor:
     assert 0 <= start_pos < end <= len(tokens), f"invalid prefill_range [{start_pos}, {end}) for len={len(tokens)}"
+    self._ensure_slot_pages(end)
     max_cs = self._buckets[-1] if self._buckets else 1
     chunk_size = min(chunk_size, max_cs) if chunk_size is not None else max_cs
     v_start_pos = UOp.variable("start_pos", 0, self.max_context - 1)
@@ -625,6 +693,7 @@ class LLMRunner:
     return out
 
   def decode_one(self, token:int, start_pos:int, history:list[int], temperature:float=0.0) -> Tensor:
+    self._ensure_slot_pages(start_pos + 1)
     max_cs = self._buckets[-1] if self._buckets else 1
     for write in self.ple_writes: write(history, start_pos, 1, max_cs)
     v_start_pos = UOp.variable("start_pos", 0, self.max_context - 1)
@@ -642,6 +711,7 @@ class LLMRunner:
     """Runs one lossless adaptive B=1 MTP step (draft -> verify -> rollback) and returns (tokens, n_acc, accepted_drafts, depth)."""
     mtp = self.mtp
     assert mtp is not None
+    self._ensure_slot_pages(start_pos + mtp.max_draft + 2)
     max_cs = self._buckets[-1] if self._buckets else 1
     v_start_pos = UOp.variable("start_pos", 0, self.max_context - 1)
     v_start_pos2 = UOp.variable("start_pos2", 0, self.max_context - 1)
@@ -738,6 +808,7 @@ class LLMRunner:
     """Rolls trunk back to exact emitted boundary and syncs blk.40 KV + pending hidden state."""
     mtp = self.mtp
     if mtp is None: return 0
+    self._ensure_slot_pages(last_pos + max(prev_acc, last_depth) + 2)
     v_start_pos = UOp.variable("start_pos", 0, self.max_context - 1)
     temp = self._temp_tensor(0, temperature)
     if emitted_from_step < prev_acc + 1:
@@ -754,8 +825,51 @@ class LLMRunner:
       mtp.sync_pending_jits[0]()
     return prev_acc
 
+  def decode_static_batch(self, slot_ids:tuple[int, ...], tokens:list[int], start_poses:list[int],
+                          histories:list[list[int]], temperatures:list[float]) -> tuple[Tensor, ...]:
+    B = len(slot_ids)
+    B_pad = self._static_bucket_for(B)
+    assert B_pad is not None, f"no static_batch_jit available for B={B}"
+    bjit = self.static_batch_jits[B_pad]
+    for bi, s in enumerate(slot_ids):
+      sr = self.slot_runners[s]
+      if self.page_manager is not None: self.page_manager.allocate_for_range(s, 0, start_poses[bi] + 1)
+      sr._ring_hwm = max(sr._ring_hwm, start_poses[bi] + 1)
+      if sr.recurrent: sr._cached_tokens = []
+    if self.batch_ple_writes:
+      for write in self.batch_ple_writes: write(slot_ids, histories, start_poses, B_pad)
+    tok_pad = list(tokens) + [0] * (B_pad - B)
+    sid_pad = list(slot_ids) + [-1] * (B_pad - B)
+    pos_pad = list(start_poses) + [0] * (B_pad - B)
+    temp_pad = list(temperatures) + [0.0] * (B_pad - B)
+    inp = self._sb_i32_tensor(self._sb_tok_bufs, B_pad, (1, B_pad), tok_pad)
+    sids_t = self._sb_i32_tensor(self._sb_sid_bufs, B_pad, (B_pad,), sid_pad)
+    pos_t = self._sb_i32_tensor(self._sb_pos_bufs, B_pad, (B_pad,), pos_pad)
+    temp_t = self._sb_f32_tensor(self._sb_temp_bufs, B_pad, (B_pad,), temp_pad)
+    if self.page_manager is not None and self.max_pages > 0:
+      bt_arr = array.array("i", [0]) * (B_pad * self.max_pages)
+      self.page_manager.fill_block_table_buf(sid_pad, bt_arr, max_pages=self.max_pages)
+      bt_t = self._sb_i32_tensor(self._sb_bt_bufs, B_pad, (B_pad, self.max_pages), bt_arr)
+      max_pos_v = UOp.variable("start_pos", 0, self.max_context - 1).bind(max(start_poses))
+      raw_out = _realize_ret(bjit(inp, sids_t, pos_t, bt_t, temp_t, max_pos_v))
+    else:
+      raw_out = _realize_ret(bjit(inp, sids_t, pos_t, temp_t))
+    if isinstance(raw_out, (tuple, list)):
+      outs = tuple(raw_out[:B])
+    elif raw_out.dtype == dtypes.int32:
+      arr_np = raw_out.numpy().reshape(-1)
+      outs = tuple(Tensor(int(arr_np[bi]), dtype=dtypes.int32, device="CPU") for bi in range(B))
+    else:
+      arr_np = raw_out.numpy()
+      outs = tuple(Tensor(arr_np[bi], device="CPU") for bi in range(B))
+    for bi, s in enumerate(slot_ids):
+      self.slot_runners[s]._cached_tokens = list(histories[bi][:start_poses[bi] + 1])
+    return outs
+
   def decode_batch(self, slot_ids:tuple[int, ...], tokens:list[int], start_poses:list[int],
                    histories:list[list[int]], temperatures:list[float]) -> tuple[Tensor, ...]:
+    if self.static_batch_jits and self._static_bucket_for(len(slot_ids)) is not None:
+      return self.decode_static_batch(slot_ids, tokens, start_poses, histories, temperatures)
     bjit = self.get_batch_decode_jit(slot_ids)
     assert bjit is not None, f"no batch_decode_jit available for slot_ids={slot_ids}"
     for bi, s in enumerate(slot_ids):
@@ -813,16 +927,19 @@ class LLMRunner:
           if clone_src is None: clone_src = sr
         if self.max_context >= 4: sr.decode_one(0, 1, [0, 0], temperature=0.0)
       if self.max_context >= 4:
-        for b in range(2, min(self.n_slots, self.max_batch_decode) + 1):
+        b_list = sorted(self.static_batch_jits) if self.static_batch_jits else list(range(2, min(self.n_slots, self.max_batch_decode) + 1))
+        for b in b_list:
+          if b > self.n_slots: continue
           slot_ids = tuple(range(b))
           if self.get_batch_decode_jit(slot_ids) is not None:
             for i in range(2):
               self.decode_batch(slot_ids, [i] * b, [1] * b, [[i, i]] * b, [0.0] * b)
-      for sr in self._slot_runners:
+      for s, sr in enumerate(self._slot_runners):
         sr._cached_tokens.clear()
         sr._cached_media = ()
         sr._checkpoints.clear()
         sr._ring_hwm = 0
+        if self.page_manager is not None: self.page_manager.free_slot(s)
       return
     full = bool(getenv("WARMUP_FULL", 0))
     max_cs = self._buckets[-1] if self._buckets else 1
@@ -937,6 +1054,8 @@ class LLMRunner:
     try:
       while len(tokens) < self.max_context:
         if cancelled is not None and cancelled(): return
+        if self.page_manager is not None:
+          self._ensure_slot_pages(max(len(tokens), start_pos + (mtp.max_draft + 2 if mtp is not None else 1)))
         if self.spec_jit is not None and 0 < start_pos == len(tokens)-1 < self.max_context - self.n_draft - 1:
           res = self.spec_jit(UOp.variable("draft_anchor", 0, self.vocab_size - 1).bind(tokens[-1]),
                               UOp.variable("draft_pos", 1, self.max_context - self.n_draft - 1).bind(start_pos), temp)
@@ -1232,9 +1351,40 @@ class RunnerAdapter:
         best_slot, best_n, best_snap, best_has_mtp = s, n, snap, has_mtp
     return best_slot, max(best_n, 0), best_snap
 
+  def _evict_idle_pages(self, keep_slot:int, needed_pages:int, watermark:int) -> bool:
+    pm = self.runner.page_manager
+    if pm is None: return True
+    if pm.has_capacity(needed_pages, watermark=watermark): return True
+    for s in list(self.free_slots):
+      if s == keep_slot: continue
+      if len(pm.get_block_table(s)) > 0:
+        pm.free_slot(s)
+        sr_ev = self.runner.slot_runners[s]
+        sr_ev._cached_tokens = []
+        sr_ev._cached_media = ()
+        sr_ev._checkpoints.clear()
+        sr_ev._ring_hwm = 0
+        self._slot_mtp_valid[s] = (sr_ev.mtp is not None)
+        if pm.has_capacity(needed_pages, watermark=watermark): return True
+    return pm.has_capacity(needed_pages, watermark=watermark)
+
   def attach(self, req:SchedulerRequest) -> bool:
     if not self.free_slots: return False
     slot, best_n, snap = self._find_best_slot(req)
+    pm = self.runner.page_manager
+    if pm is not None:
+      cur_pages = len(pm.get_block_table(slot)) if best_n > 0 else 0
+      req_pages = pm.logical_pages_for_tokens(max(req.prefill_target, 1))
+      needed = max(0, req_pages - cur_pages)
+      watermark = max(1, len(self.active)) if self.active else 0
+      if best_n == 0 and len(pm.get_block_table(slot)) > 0:
+        pm.free_slot(slot)
+      if not self._evict_idle_pages(slot, needed, watermark):
+        return False
+      if best_n > 0:
+        keep_pages = pm.logical_pages_for_tokens(best_n)
+        if len(pm.get_block_table(slot)) > keep_pages:
+          pm.truncate_slot(slot, best_n)
     self.free_slots.remove(slot)
     self.active[slot] = req
     sr = self.runner.slot_runners[slot]
@@ -1329,8 +1479,11 @@ class RunnerAdapter:
             break
       if not used_batch:
         s, orig_idx, r = ordered[i]
-        sr = self.runner.slot_runners[s]
-        out = sr.decode_one(r.history[r.n], r.n, r.history, temperature=r.temperature)
+        if self.runner.static_batch_jits and 1 in self.runner.static_batch_jits and self.runner.page_manager is not None:
+          (out,) = self.runner.decode_static_batch((s,), [r.history[r.n]], [r.n], [r.history], [r.temperature])
+        else:
+          sr = self.runner.slot_runners[s]
+          out = sr.decode_one(r.history[r.n], r.n, r.history, temperature=r.temperature)
         self.single_decode_calls += 1
         results[orig_idx] = StepResult(tokens=[self._sample_out(out, r)], n=r.n + 1)
         i += 1
@@ -1352,6 +1505,7 @@ class RunnerAdapter:
       sr._cached_media = ()
       if sr.recurrent: sr._save_checkpoint(committed)
     elif not keep:
+      if self.runner.page_manager is not None: self.runner.page_manager.free_slot(slot)
       sr._cached_tokens = []
       sr._cached_media = ()
       sr._checkpoints = sr._checkpoints[:lease.base_checkpoints]

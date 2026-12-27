@@ -219,9 +219,9 @@ def swiglu(H_ffn:int, T_pad:int, *, gate_dt:DType, up_dt:DType, out_dt:DType) ->
   return st.end(lane, wave, blk, tok).sink(arg=KernelInfo(name="swiglu", opts_to_apply=()))
 
 def _logits_head_partial(padded_vocab:int, vocab_size:int, *, scale:float=1.0, softcap:float=0.0, chunks:int=128, waves:int=8,
-                         ndev:int=1, dev_stride:int=0, T_pad:int=1) -> UOp:
+                         ndev:int=1, dev_stride:int=0, T_pad:int=1, per_tok_temp:bool=False) -> UOp:
   out_i, out_v = _p(0, (T_pad, chunks), dtypes.int32), _p(1, (T_pad, chunks), dtypes.float32)
-  logits, temp = _p(2, (T_pad, padded_vocab), dtypes.float32), _p(3, (1,), dtypes.float32)
+  logits, temp = _p(2, (T_pad, padded_vocab), dtypes.float32), _p(3, (T_pad if per_tok_temp else 1,), dtypes.float32)
   seed, cnt = _p(4, (2,), dtypes.uint32), _p(5, (2,), dtypes.uint32)
   nt, inf_i, masks = waves * 32, UOp.const(0x7fffffff, dtypes.int32), (16, 8, 4, 2, 1)
   ln2, eps_u, inv24 = UOp.const(1.0 / LOG2E, dtypes.float32), UOp.const(1e-12, dtypes.float32), UOp.const(1.0 / 16777216.0, dtypes.float32)
@@ -234,7 +234,7 @@ def _logits_head_partial(padded_vocab:int, vocab_size:int, *, scale:float=1.0, s
   tid, it = wave * 32 + lane, UOp.range((local_lim + chunks * nt - 1) // (chunks * nt), 2)
   bv, bi = _reg((1,), -math.inf), (bi0 := UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)).after(bi0[0].store(inf_i))
   sd0 = seed[0].load() ^ seed[1].load() ^ cnt[0].load() ^ cnt[1].load()
-  tv, sd = temp[0].load(), (sd0 ^ (tok.cast(dtypes.uint32) * UOp.const(0x9e3779b9, dtypes.uint32))) if T_pad > 1 else sd0
+  tv, sd = (temp[tok].load() if per_tok_temp else temp[0].load()), (sd0 ^ (tok.cast(dtypes.uint32) * UOp.const(0x9e3779b9, dtypes.uint32))) if T_pad > 1 else sd0
   use_temp = tv > UOp.const(0.0, dtypes.float32)
   idx = (it * chunks + c) * nt + tid
   g_idx = dev_off + idx
@@ -274,23 +274,23 @@ def _logits_head_partial(padded_vocab:int, vocab_size:int, *, scale:float=1.0, s
     arg=KernelInfo(name="logits_head_part" if T_pad == 1 else f"logits_head_part_t{T_pad}", opts_to_apply=()))
 
 @functools.cache
-def logits_head(padded_vocab:int, vocab_size:int, *, scale:float=1.0, softcap:float=0.0, chunks:int=128, T_pad:int=1) -> UOp:
+def logits_head(padded_vocab:int, vocab_size:int, *, scale:float=1.0, softcap:float=0.0, chunks:int=128, T_pad:int=1, per_tok_temp:bool=False) -> UOp:
   po, pl = _p(0, (T_pad, 1), dtypes.int32), _p(1, (T_pad, padded_vocab), dtypes.float32)
-  pt, psd, pcnt = _p(2, (1,), dtypes.float32), _p(3, (2,), dtypes.uint32), _p(4, (2,), dtypes.uint32)
+  pt, psd, pcnt = _p(2, (T_pad if per_tok_temp else 1,), dtypes.float32), _p(3, (2,), dtypes.uint32), _p(4, (2,), dtypes.uint32)
   pv, pi = UOp.alloc((T_pad, chunks), dtypes.float32, slot=0), UOp.alloc((T_pad, chunks), dtypes.int32, slot=1)
-  kp = _logits_head_partial(padded_vocab, vocab_size, scale=scale, softcap=softcap, chunks=chunks, T_pad=T_pad)
+  kp = _logits_head_partial(padded_vocab, vocab_size, scale=scale, softcap=softcap, chunks=chunks, T_pad=T_pad, per_tok_temp=per_tok_temp)
   kc = _argmax_kernel(po, None, _p(1, (T_pad, chunks), dtypes.float32), _p(2, (T_pad, chunks), dtypes.int32),
                       UOp.const(chunks, dtypes.weakint), 1, chunks // 32)
   cp = kp.call(pi, pv, pl, pt, psd, pcnt)
   return UOp.sink(kc.call(po, pv.after(cp), pi.after(cp)))
 
 @functools.cache
-def logits_head_shard(local_vocab:int, vocab_size:int, ndev:int, *, scale:float=1.0, softcap:float=0.0, chunks:int=64, dev_stride:int=0, T_pad:int=1) -> UOp:
+def logits_head_shard(local_vocab:int, vocab_size:int, ndev:int, *, scale:float=1.0, softcap:float=0.0, chunks:int=64, dev_stride:int=0, T_pad:int=1, per_tok_temp:bool=False) -> UOp:
   poi, pov = _p(0, (T_pad, 1), dtypes.int32), _p(1, (T_pad, 1), dtypes.float32)
-  pl, pt = _p(2, (T_pad, local_vocab), dtypes.float32), _p(3, (1,), dtypes.float32)
+  pl, pt = _p(2, (T_pad, local_vocab), dtypes.float32), _p(3, (T_pad if per_tok_temp else 1,), dtypes.float32)
   psd, pcnt = _p(4, (2,), dtypes.uint32), _p(5, (2,), dtypes.uint32)
   pv, pi = UOp.alloc((T_pad, chunks), dtypes.float32, slot=0), UOp.alloc((T_pad, chunks), dtypes.int32, slot=1)
-  kp = _logits_head_partial(local_vocab, vocab_size, scale=scale, softcap=softcap, chunks=chunks, ndev=ndev, dev_stride=dev_stride, T_pad=T_pad)
+  kp = _logits_head_partial(local_vocab, vocab_size, scale=scale, softcap=softcap, chunks=chunks, ndev=ndev, dev_stride=dev_stride, T_pad=T_pad, per_tok_temp=per_tok_temp)
   kc = _argmax_kernel(poi, pov, _p(2, (T_pad, chunks), dtypes.float32), _p(3, (T_pad, chunks), dtypes.int32),
                       UOp.const(chunks, dtypes.weakint), 1, chunks // 32)
   cp = kp.call(pi, pv, pl, pt, psd, pcnt)
@@ -972,7 +972,7 @@ def gfx900_q8_lds_gemv(out_features:int, in_features:int, raw_bytes:int, T_pad:i
 def gfx900_q8_qkvg_ba(out_qkvg:int, H_v:int, in_features:int, rb_q:int, rb_ba:int, T_pad:int=1) -> UOp:
   # Fused Q8_0 attn_qkv_gate (out_qkvg x 2048) + ssm_beta_alpha (2*H_v x 2048) + gdn_ba_act (beta=sigmoid, alpha=exp(sa*softplus(a+dtb))):
   # Eliminates 60 kernel launches + 60 PM4 barriers across 30 GDN layers; 8 waves/WG, VGPR=28, 32-40w/CU, 0 B spills!
-  assert in_features == 2048 and 1 <= T_pad <= 3 and out_qkvg >= 64 and H_v >= 1
+  assert in_features == 2048 and 1 <= T_pad <= 4 and out_qkvg >= 64 and H_v >= 1
   qkvg_out = _p(0, (1, T_pad, out_qkvg), dtypes.float32)
   beta_out = _p(1, (1, H_v, T_pad), dtypes.float32)
   alpha_out = _p(2, (1, H_v, T_pad, 1), dtypes.float32)
@@ -1184,7 +1184,7 @@ def gfx900_dual_quant_gemv(out_features:int, in_features:int, qt0:int, raw_bytes
                            do_swiglu:bool, T_pad:int=1) -> UOp:
   # Vega 10 Wave64 LDS-staged SADDR dual Q8_0/Q6_K decode GEMV (VDR=4 1-step for Q6_K K=2048!), weight-reusing for T_pad in (1, 2, 3)!
   from slopkernels.src.amd_gguf import Q8_0, Q6_K
-  assert qt0 == qt1 and qt0 in (Q8_0, Q6_K) and in_features == 2048 and out_features % 2 == 0 and 1 <= T_pad <= 3
+  assert qt0 == qt1 and qt0 in (Q8_0, Q6_K) and in_features == 2048 and out_features % 2 == 0 and 1 <= T_pad <= 4
   s0 = 1 if do_swiglu else 2
   out0 = _p(0, (1, T_pad, out_features), dtypes.float32)
   out1 = None if do_swiglu else _p(1, (1, T_pad, out_features), dtypes.float32)
@@ -1389,7 +1389,7 @@ def gfx900_dual_quant_gemv(out_features:int, in_features:int, qt0:int, raw_bytes
 def gfx900_moe_dual_swiglu(num_experts:int, topk:int, out_features:int, in_features:int, qt:int, raw_bytes:int, T_pad:int=1, *, ndev:int=1, soa:bool=False) -> UOp:
   # Vega 10 VDR=4 Q6_K / Q8_0 fused MoE gate + up + SwiGLU: per-token WG assignment -> ALWAYS 4 KiB LDS (5 WGs/CU!) for T_pad=1..3!
   from slopkernels.src.amd_gguf import Q6_K, Q8_0
-  assert qt in (Q6_K, Q8_0) and in_features == 2048 and out_features % 4 == 0 and 1 <= T_pad <= 3
+  assert qt in (Q6_K, Q8_0) and in_features == 2048 and out_features % 4 == 0 and 1 <= T_pad <= 4
   out = _p(0, (1, T_pad, topk, out_features), dtypes.float32)
   raw_g, raw_u = _p(1, (raw_bytes,), dtypes.uint8), _p(2, (raw_bytes,), dtypes.uint8)
   sel, x = _p(3, (1, T_pad, topk), dtypes.int32), _p(4, (1, T_pad, in_features), dtypes.float32)
@@ -1516,7 +1516,7 @@ def gfx900_moe_down_fused(num_experts:int, topk:int, out_features:int, in_featur
   # Fused Q6_K / Q8_0 MoE down + probs weighted sum -> (1, T_pad, 1, out_features):
   # Per-token WG assignment -> ALWAYS 8 KiB LDS (8 WGs/CU, 4x higher occupancy at T=3!) + EP local-only x_mid staging!
   from slopkernels.src.amd_gguf import Q6_K, Q8_0
-  assert qt in (Q6_K, Q8_0) and in_features == 512 and out_features % 8 == 0 and 1 <= T_pad <= 3
+  assert qt in (Q6_K, Q8_0) and in_features == 512 and out_features % 8 == 0 and 1 <= T_pad <= 4
   out = _p(0, (1, T_pad, 1, out_features), dtypes.float32)
   raw = _p(1, (raw_bytes,), dtypes.uint8)
   sel, probs = _p(2, (1, T_pad, topk), dtypes.int32), _p(3, (1, T_pad, topk), dtypes.float32)
@@ -2917,7 +2917,7 @@ def gfx900_vit_flash_attn(H:int, D_h:int, P_pad:int, out_dt:DType=dtypes.half) -
   return tok_r[0].store(_g9_nat(src, q[0,0,0,0], k[0,0,0,0], v[0,0,0,0], out[0,0,0], bid, tid, vp_v)).end(tid, bid).sink(
     arg=_nat_ki("gfx900_vit_flash_attn", (0,)))
 
-def _p2p_ar_layout(D:int, ndev:int, max_T:int=3) -> tuple[int, int, int]:
+def _p2p_ar_layout(D:int, ndev:int, max_T:int=4) -> tuple[int, int, int]:
   # 4-slot ring in 256KB GTT-uncached mailbox: fixed max_T=3 layout so T_pad=1/2/3 share the exact same ring & epoch counter!
   # Each slot has ndev*max_T*(D/2) u32 FP16 data + ndev*16 u32 cacheline-separated flags.
   flags_off_u32 = ndev * max_T * (D // 2)
@@ -3013,8 +3013,8 @@ def _p2p_ar_read_peers_1tok(ndev:int, dev_u32:int, tok_off_expr:str) -> str:
 def gfx900_p2p_ar_f32(D:int, ndev:int, T_pad:int=1) -> UOp:
   # 1-wave64 zero-SDMA, zero-atomic direct GTT-uncached mailbox FP16-wire allreduce for D=2048, T_pad in (1, 2, 3).
   # Streaming per-_t loop for T_pad >= 2 keeps VGPRs ~80 (vs 217!) with ONE single PCIe barrier & overlapped peer reads!
-  assert D == 2048 and ndev >= 2 and 1 <= T_pad <= 3
-  max_T = 3
+  assert D == 2048 and ndev >= 2 and 1 <= T_pad <= 4
+  max_T = 4
   flags_off_u32, slot_stride_u32, state_off_u32 = _p2p_ar_layout(D, ndev, max_T)
   tok_u32 = D // 2
   dev_u32 = max_T * tok_u32
@@ -3099,8 +3099,8 @@ def gfx900_p2p_ar_f32(D:int, ndev:int, T_pad:int=1) -> UOp:
 def gfx900_p2p_ar_moe_shexp(D:int, ndev:int, wsg_dt:DType, T_pad:int=1) -> UOp:
   # Fused 1-wave64 sg=sigmoid(h.w_sg) + (x_down + shexp*sg) + direct GTT-uncached mailbox FP16-wire allreduce for T_pad in (1, 2, 3)!
   # Streaming per-_t loop for T_pad >= 2 keeps VGPRs ~85 (vs 201!) with ONE single PCIe barrier & overlapped peer reads!
-  assert D == 2048 and ndev >= 2 and wsg_dt in (dtypes.float32, dtypes.half) and 1 <= T_pad <= 3
-  max_T = 3
+  assert D == 2048 and ndev >= 2 and wsg_dt in (dtypes.float32, dtypes.half) and 1 <= T_pad <= 4
+  max_T = 4
   flags_off_u32, slot_stride_u32, state_off_u32 = _p2p_ar_layout(D, ndev, max_T)
   tok_u32 = D // 2
   dev_u32 = max_T * tok_u32

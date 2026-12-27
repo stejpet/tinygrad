@@ -309,6 +309,15 @@ class PLEConfig:
       ids.append([hashes[j*(n-1)//len(self.vocab_sizes)] % v + o for j,(v,o) in enumerate(zip(self.vocab_sizes, offsets))])
     table.write(start_pos, ids, max_context+chunk_size)
 
+  def write_batch_rows(self, table:GGUFPackedTable, slot_ids:tuple[int, ...], histories:list[list[int]], start_poses:list[int], B_pad:int):
+    n, offsets = len(self.multipliers), list(itertools.accumulate(self.vocab_sizes, initial=self.offset))
+    for bi in range(len(slot_ids)):
+      tokens, p = histories[bi], start_poses[bi]
+      ctx = [self.pad if p < i or self.cut_at_pad and self.pad in tokens[p-i:p] else tokens[p-i] for i in range(n)]
+      if self.token_map: ctx = [self.token_map[c] for c in ctx]
+      hashes = list(itertools.accumulate((c*m for c,m in zip(ctx, self.multipliers)), lambda a,b: a^b))[1:]
+      table.write(bi, [[hashes[j*(n-1)//len(self.vocab_sizes)] % v + o for j,(v,o) in enumerate(zip(self.vocab_sizes, offsets))]], 4)
+
 @dataclass(frozen=True)
 class IndexerCandsConfig:  # later indexers search only the top blocks of source_layer
   source_layer: int
@@ -1195,6 +1204,16 @@ def make_ple_writes(kv:dict, ple_entry:tuple[Tensor, tuple[int, ...], int]|None,
   for i, rows in zip(ple.layers, slot_caches[-len(ple.layers):]):
     (table := GGUFPackedTable(ple_entry)).rows = rows
     out_pw.append(functools.partial(unwrap(ple.layer(i)).write_rows, table, max_context))
+  return out_pw
+
+def make_batch_ple_writes(kv:dict, ple_entry:tuple[Tensor, tuple[int, ...], int]|None, rows_list:list[Tensor]) -> list[Callable]:
+  """Builds batched per-layer embedding write callbacks bound to the 4-row batch PLE buffers."""
+  if ple_entry is None or not rows_list: return []
+  ple = PLEConfig.from_kv(kv, ple_entry[1][1])
+  out_pw: list[Callable] = []
+  for i, rows in zip(ple.layers, rows_list):
+    (table := GGUFPackedTable(ple_entry)).rows = rows
+    out_pw.append(functools.partial(unwrap(ple.layer(i)).write_batch_rows, table))
   return out_pw
 
 def load_gguf_weights(kv:dict, entries:dict[str, tuple[Tensor, tuple[int, ...], int]], *, shard:int=1,

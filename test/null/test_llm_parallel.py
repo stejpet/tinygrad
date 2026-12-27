@@ -1,5 +1,5 @@
 from __future__ import annotations
-import io, json, sys, threading, time, unittest
+import io, os, json, sys, threading, time, unittest
 from contextlib import redirect_stdout
 from unittest.mock import Mock, patch
 import numpy as np
@@ -368,13 +368,15 @@ class TestQwen4ParallelNullGfx900(unittest.TestCase):
       runner = qwen4_mod.build(kv, weights, max_context=ctx, chunk_sizes=(64,), ple_entry=ple_entry, loras=lmap, n_slots=2)
       self.assertEqual(runner.n_slots, 2)
       self.assertEqual(len(runner.slot_runners), 2)
-      self.assertIn((0, 1), runner.batch_decode_jits)
-      # Slot 0 and Slot 1 must own independent cache buffers
-      s0_bufs = {u.storage_base for u in runner.slot_runners[0].caches}
-      s1_bufs = {u.storage_base for u in runner.slot_runners[1].caches}
-      self.assertTrue(s0_bufs.isdisjoint(s1_bufs))
+      self.assertIsNotNone(runner.page_manager)
+      self.assertEqual(sorted(runner.static_batch_jits.keys()), [1, 2])
+      self.assertEqual(runner.batch_decode_jits, {})
+      # Slot 0 and Slot 1 must own independent recurrent state views while sharing the unified paged KV pool
+      s0_rec = {t.uop.storage_base for t in runner.slot_runners[0]._get_recurrent_states()}
+      s1_rec = {t.uop.storage_base for t in runner.slot_runners[1]._get_recurrent_states()}
+      self.assertTrue(s0_rec.isdisjoint(s1_rec))
 
-      # Capture DEBUG=2 kernel names on first execution of batch_decode_jit
+      # Capture DEBUG=2 kernel names on first execution of static_batch_jits[2]
       buf = io.StringIO()
       with Context(DEBUG=2), redirect_stdout(buf):
         outs = runner.decode_batch((0, 1), [1, 2], [5, 17], [[1] * 6, [2] * 18], [0.0, 0.7])
@@ -383,7 +385,7 @@ class TestQwen4ParallelNullGfx900(unittest.TestCase):
       self.assertEqual(outs[0].shape, (2, 512))
       self.assertEqual(outs[1].shape, (2, 512))
 
-      # Verify weight-reusing T_pad=2 gfx900 kernels and per-slot stateful KV_Q8/GDN/TOPK kernels
+      # Verify weight-reusing T_pad=2 gfx900 kernels AND single-launch stacked GDN/PLE + paged QSA kernels (no per-slot Python loops!)
       for required in (
         "gfx900_q8_lds_gemv_t2",
         "gfx900_dense_gemv_f32_t2",
@@ -394,27 +396,38 @@ class TestQwen4ParallelNullGfx900(unittest.TestCase):
         "gfx900_moe_down_fused_q14_t2",
         "gfx900_qk_norm_rope_kv_q8",
         "gfx900_qsa_flash_decode_q8",
+        "qwen4_gdn_conv_qknorm",
+        "qwen4_gdn_gated_delta_b2",
+        "qwen4_ple_conv_b2",
         "logits_top_cands",
       ):
-        self.assertIn(required, log, f"expected kernel {required} in batch_decode_jit")
+        self.assertIn(required, log, f"expected kernel {required} in static_batch_jits[2]")
       self.assertNotIn("gfx900_gemv_quant", log)
       self.assertNotIn("amd_gemv_quant", log)
-      self.assertEqual(log.count("logits_top_cands"), 2)
-      self.assertEqual(log.count("gfx900_qk_norm_rope_kv_q8"), 2)
-      self.assertEqual(log.count("gfx900_qsa_flash_decode_q8"), 2)
-      self.assertEqual(log.count("qwen4_gdn_conv_qknorm"), 2)
-      self.assertEqual(log.count("gated_delta_scalar"), 2)
+      self.assertNotIn("gated_delta_scalar", log)
+      self.assertEqual(log.count("logits_top_cands"), 1)
+      self.assertEqual(log.count("gfx900_qk_norm_rope_kv_q8"), 1)
+      self.assertEqual(log.count("gfx900_qsa_flash_decode_q8"), 1)
+      self.assertEqual(log.count("qwen4_gdn_conv_qknorm"), 1)
+      self.assertEqual(log.count("qwen4_gdn_gated_delta_b2"), 1)
+      self.assertEqual(log.count("qwen4_ple_conv_b2"), 1)
 
-      # Run twice more to verify TinyJit captures HCQ graph taking both start_pos_0 and start_pos_1
+      # Run twice more to verify TinyJit captures static bucket B=2 graph
       for step in range(2):
         outs2 = runner.decode_batch((0, 1), [3 + step, 4 + step], [6 + step, 18 + step],
                                     [[1] * (7 + step), [2] * (19 + step)], [0.0, 0.7])
         self.assertEqual(len(outs2), 2)
-      bj = runner.batch_decode_jits[(0, 1)]
-      self.assertIsNotNone(bj.captured)
-      cap_str = str(bj.captured)
-      self.assertIn("start_pos_0", cap_str)
-      self.assertIn("start_pos_1", cap_str)
+      sb2 = runner.static_batch_jits[2]
+      self.assertIsNotNone(sb2.captured)
+
+      # Also verify PAGED_KV=0 kill-switch cleanly falls back to legacy unpaged per-slot KV & batch_decode_jits
+      with Context(PAGED_KV=0):
+        r_unpaged = qwen4_mod.build(kv, weights, max_context=ctx, chunk_sizes=(64,), ple_entry=ple_entry, loras=lmap, n_slots=2)
+        self.assertIsNone(r_unpaged.page_manager)
+        self.assertEqual(r_unpaged.static_batch_jits, {})
+        self.assertIn((0, 1), r_unpaged.batch_decode_jits)
+        outs_u = r_unpaged.decode_batch((0, 1), [1, 2], [5, 17], [[1] * 6, [2] * 18], [0.0, 0.7])
+        self.assertEqual(len(outs_u), 2)
 
   def test_qwen4_n_slots2_pipeline2_and_n_slots1_untouched(self):
     with Context(DEV="NULL:HIP:gfx900", SLOP=2, KV_Q8=1, TOPK_SAMPLE=1), patch("tinygrad.llm.ops.amd_target", return_value=(9, 0, 0)):
@@ -423,31 +436,38 @@ class TestQwen4ParallelNullGfx900(unittest.TestCase):
         return "NULL:1" if name.startswith(("blk.1.", "output")) else "NULL:0"
       kv, entries, ple_entry = _make_full_gfx900_qwen4_entries(pipe_dev, ctx=ctx, V=V)
       weights = {k: ggml_data_to_tensor(d.flatten(), prod(sh), typ).reshape(sh) for k, (d, sh, typ) in entries.items()}
-      # n_slots=1 fast path untouched
+      # n_slots=1 fast path untouched (PAGED_KV auto-off when n_slots == 1)
       r1 = qwen4_mod.build(kv, weights, max_context=ctx, chunk_sizes=(64,), ple_entry=ple_entry, n_slots=1)
       self.assertEqual(r1.n_slots, 1)
       self.assertIsNone(r1._slot_runners)
+      self.assertIsNone(r1.page_manager)
+      self.assertEqual(r1.static_batch_jits, {})
       self.assertEqual(r1.batch_decode_jits, {})
-      # n_slots=2 with 2-stage pipeline
+      # n_slots=2 with 2-stage pipeline uses paged KV + static buckets {1, 2}
       r2 = qwen4_mod.build(kv, weights, max_context=ctx, chunk_sizes=(64,), ple_entry=ple_entry, n_slots=2)
       self.assertEqual(r2.n_slots, 2)
       self.assertEqual(r2._pipe_stages, 2)
+      self.assertIsNotNone(r2.page_manager)
+      self.assertEqual(sorted(r2.static_batch_jits.keys()), [1, 2])
       outs = r2.decode_batch((0, 1), [1, 2], [3, 9], [[1] * 4, [2] * 10], [0.0, 0.5])
       self.assertEqual(len(outs), 2)
       self.assertEqual(outs[0].shape, (2, 512))
       self.assertEqual(outs[1].shape, (2, 512))
-      # Verify warmup() warms both single-slot and batch_decode_jit and clears slot caches
+      # Verify warmup() warms single-slot and static_batch_jits {1, 2} and frees dummy pages
       r2.warmup(1)
-      self.assertIsNotNone(r2.batch_decode_jits[(0, 1)].captured)
+      self.assertIsNotNone(r2.static_batch_jits[1].captured)
+      self.assertIsNotNone(r2.static_batch_jits[2].captured)
+      self.assertEqual(r2.page_manager.num_used_pages, 0)
       for sr in r2.slot_runners:
         self.assertEqual(sr._cached_tokens, [])
         self.assertEqual(sr._checkpoints, [])
-      # Verify Transformer.from_gguf(..., n_slots=2) wires n_slots through load_model
+      # Verify Transformer.from_gguf(..., n_slots=2) wires n_slots + paged KV through load_model
       kv_s, entries_s, _ = _make_full_gfx900_qwen4_entries(lambda _: "NULL", ctx=ctx, V=V)
       m2, _ = Transformer.from_gguf((kv_s, dict(entries_s)), max_context=ctx, n_slots=2)
       self.assertIsInstance(m2, LLMRunner)
       self.assertEqual(m2.n_slots, 2)
-      self.assertIn((0, 1), m2.batch_decode_jits)
+      self.assertIsNotNone(m2.page_manager)
+      self.assertEqual(sorted(m2.static_batch_jits.keys()), [1, 2])
 
 
 class TestLLMServerParallelHTTP(unittest.TestCase):
@@ -832,3 +852,204 @@ class TestSchedulerITLPacingAndDynamicMTP(unittest.TestCase):
 
 if __name__ == "__main__":
   unittest.main()
+
+
+class TestPhase1BStaticBucketsAndB2b(unittest.TestCase):
+  def test_qwen4_b2b_shard3_parallel4_static_buckets_mtp_and_b2b_max_cs(self):
+    """Verifies B2b (--shard 3 --parallel 4 --kv_quant q8_0 --mtp 2) builds unified paged KV, stacked GDN, B=1..4 static buckets, and B2B_MAX_CS=64 default."""
+    devs = ("NULL:0", "NULL:1", "NULL:2")
+    with Context(DEV="NULL:HIP:gfx900", SLOP=2, KV_Q8=1, TOPK_SAMPLE=1), patch("tinygrad.llm.ops.amd_target", return_value=(9, 0, 0)):
+      D, C_hc, R_hc, H, H_kv, D_h, V, ctx = 2048, 4, 256, 16, 2, 256, 4096, 2048
+      H_e, H_sh, E, I_h, I_d = 512, 512, 18, 4, 128
+      H_k, H_v, D_k, D_v, K_c = 12, 36, 128, 128, 4
+      qd, vd = H_k * D_k, H_v * D_v
+      conv_ch = 2 * qd + vd
+      ple_mults, ple_vs, ple_hd, ple_k = [17, 31, 53], [19, 23, 29, 31], 128, 4
+      kv = {
+        "general.architecture": "qwen4exp", "qwen4exp.block_count": 3, "qwen4exp.embedding_length": D,
+        "qwen4exp.expert_feed_forward_length": H_e, "qwen4exp.expert_shared_feed_forward_length": H_sh,
+        "qwen4exp.expert_count": E, "qwen4exp.expert_used_count": 4,
+        "qwen4exp.attention.head_count": H, "qwen4exp.attention.head_count_kv": H_kv, "qwen4exp.attention.key_length": D_h,
+        "qwen4exp.rope.dimension_count": 64, "qwen4exp.rope.freq_base": 10000.0,
+        "qwen4exp.vocab_size": V, "qwen4exp.context_length": ctx, "qwen4exp.attention.layer_norm_rms_epsilon": 1e-6,
+        "qwen4exp.attention.recurrent_layers": [True, False], "qwen4exp.attention.compress_ratios": [0, 4],
+        "qwen4exp.ssm.conv_kernel": K_c, "qwen4exp.ssm.group_count": H_k, "qwen4exp.ssm.state_size": D_k,
+        "qwen4exp.ssm.time_step_rank": H_v, "qwen4exp.ssm.inner_size": vd,
+        "qwen4exp.hyper_connection.count": C_hc, "qwen4exp.hyper_connection.low_rank": R_hc,
+        "qwen4exp.attention.indexer.head_count": I_h, "qwen4exp.attention.indexer.key_length": I_d,
+        "qwen4exp.attention.indexer.top_k": 256, "tokenizer.ggml.tokens": [str(i) for i in range(V)],
+        "qwen4exp.ple.layers": [1], "qwen4exp.ple.layer_multipliers": ple_mults,
+        "qwen4exp.ple.head_vocab_sizes": ple_vs, "qwen4exp.ple.eos_token_id": 0, "qwen4exp.ple.conv_kernel": ple_k,
+        "qwen4exp.nextn_predict_layers": 1,
+      }
+      from tinygrad.llm.model import load_gguf_weights
+      entries: dict[str, tuple[Tensor, tuple[int, ...], int]] = {}
+      def add_q8(name:str, shape:tuple[int, ...], ax:int|None=None):
+        entries[name] = (Tensor.empty((prod(shape) // 32) * 34, dtype=dtypes.uint8, device="NULL").realize(), shape, 8)
+      def add_q6k(name:str, shape:tuple[int, ...], ax:int|None=None):
+        entries[name] = (Tensor.empty((prod(shape) // 256) * 210, dtype=dtypes.uint8, device="NULL").realize(), shape, 14)
+      def add_f(name:str, shape:tuple[int, ...], bf16:bool=False, ax:int|None=None):
+        dt = dtypes.bfloat16 if bf16 else dtypes.float32
+        entries[name] = (Tensor.empty(prod(shape) * dt.itemsize, dtype=dtypes.uint8, device="NULL").realize(), shape, 30 if bf16 else 0)
+
+      add_q8("token_embd.weight", (V, D))
+      add_q8("output.weight", (V, D))
+      add_f("output_hc_norm.weight", (C_hc * D,))
+      add_q8("output_hc_down.weight", (R_hc, C_hc * D))
+      add_q8("output_hc_up.weight", (C_hc * D, R_hc))
+      add_f("nextn.enorm.weight", (D,))
+      add_f("nextn.hnorm.weight", (C_hc * D,))
+      ple_entry = (Tensor.empty((sum(ple_vs) * ple_hd // 32) * 34, dtype=dtypes.uint8, device="CPU").realize(), (sum(ple_vs), ple_hd), 8)
+      for i in (0, 1, 2):
+        p = f"blk.{i}."
+        if i == 2:
+          add_f(p + "nextn.eh_proj.weight", (D, 2 * D))
+          add_f(p + "nextn.shared_head_norm.weight", (C_hc * D,))
+        else:
+          add_f(p + "hc_attn_norm.weight", (C_hc * D,))
+        add_q8(p + "hc_attn_down_inject.weight", (R_hc + C_hc, C_hc * D))
+        add_q8(p + "hc_attn_up.weight", (C_hc * D, R_hc))
+        add_f(p + "hc_ffn_norm.weight", (C_hc * D,))
+        add_q8(p + "hc_ffn_down_inject.weight", (R_hc + C_hc, C_hc * D))
+        add_q8(p + "hc_ffn_up.weight", (C_hc * D, R_hc))
+        add_f(p + "ffn_gate_inp.weight", (E, D))
+        add_q6k(p + "ffn_gate_exps.weight", (E, H_e, D), ax=0)
+        add_q6k(p + "ffn_up_exps.weight", (E, H_e, D), ax=0)
+        add_q6k(p + "ffn_down_exps.weight", (E, D, H_e), ax=0)
+        add_q8(p + "ffn_gate_shexp.weight", (H_sh, D))
+        add_q8(p + "ffn_up_shexp.weight", (H_sh, D))
+        add_q8(p + "ffn_down_shexp.weight", (D, H_sh))
+        add_f(p + "ffn_gate_inp_shexp.weight", (D,))
+        if i == 0:
+          add_q8(p + "attn_qkv_gate.weight", (conv_ch + vd, D), ax=0)
+          add_q8(p + "ssm_beta_alpha.weight", (2 * H_v, D), ax=0)
+          add_f(p + "ssm_dt.bias", (H_v,), ax=0)
+          add_f(p + "ssm_a", (H_v,), ax=0)
+          add_f(p + "ssm_conv1d.weight", (conv_ch, K_c), ax=0)
+          add_f(p + "ssm_norm.weight", (D_v,))
+          add_q8(p + "ssm_out.weight", (D, vd), ax=1)
+        else:
+          if i == 1:
+            ple_in = len(ple_vs) * ple_hd
+            add_f(p + "ple_key.weight", (C_hc * D, ple_in), bf16=True)
+            add_f(p + "ple_value.weight", (D, ple_in), bf16=True)
+            for k in ("ple_norm_key", "ple_norm_query", "ple_norm_conv"): add_f(p + k + ".weight", (C_hc * D,))
+            add_f(p + "ple_conv1d.weight", (C_hc * D, ple_k))
+          add_q8(p + "attn_q.weight", (2 * H * D_h, D))
+          for k in ("attn_k", "attn_v"): add_q8(p + k + ".weight", (H_kv * D_h, D))
+          add_q8(p + "attn_output.weight", (D, H * D_h))
+          for k in ("attn_q_norm", "attn_k_norm"): add_f(p + k + ".weight", (D_h,))
+          add_f(p + "indexer.q_proj.weight", (I_h * I_d, D), bf16=True)
+          add_f(p + "indexer.k_proj.weight", (I_d, D), bf16=True)
+          for k in ("indexer.q_norm", "indexer.k_norm"): add_f(p + k + ".weight", (I_d,))
+
+      weights, _, _, _ = load_gguf_weights(kv, entries, shard=3, keep_mtp=True)
+      # Default B2B_MAX_CS=64 caps sharded B2b prefill chunk at 64
+      runner = qwen4_mod.build(kv, weights, max_context=ctx, ple_entry=ple_entry, mtp=2, n_slots=4)
+      self.assertEqual(runner.n_slots, 4)
+      self.assertTrue(runner.is_sharded)
+      self.assertEqual(runner.prefill_chunk, 64)
+      self.assertEqual(runner._buckets, [64])
+      self.assertIsNotNone(runner.page_manager)
+      self.assertEqual(runner.page_manager.num_pages, ctx // 64)
+      self.assertEqual(sorted(runner.static_batch_jits.keys()), [1, 2, 3, 4])
+      self.assertIsNotNone(runner.slot_runners[0].mtp)
+      for s in (1, 2, 3): self.assertIsNone(runner.slot_runners[s].mtp)
+
+      # Verify ALL 4 static buckets B=1, 2, 3, 4 compile, execute, and capture cleanly (including B=4 t4 kernels!)
+      for B in (1, 2, 3, 4):
+        sids = tuple(range(B))
+        buf = io.StringIO()
+        with Context(DEBUG=2), redirect_stdout(buf):
+          outs = runner.decode_batch(sids, [1 + j for j in range(B)], [5 + j * 11 for j in range(B)],
+                                     [[1] * (6 + j * 11) for j in range(B)], [0.0 if j == 0 else 0.7 for j in range(B)])
+        log = buf.getvalue()
+        self.assertEqual(len(outs), B)
+        if B == 4:
+          for req_k in ("gfx900_q8_qkvg_ba_t4", "gfx900_dual_quant_gemv_t4", "gfx900_hc_up_mix_q8_t4",
+                        "gfx900_moe_dual_swiglu_q14_t4", "gfx900_moe_down_fused_q14_t4",
+                        "qwen4_gdn_gated_delta_b4", "qwen4_ple_conv_b4"):
+            self.assertIn(req_k, log, f"missing B=4 kernel {req_k}")
+        for step in range(2):
+          runner.decode_batch(sids, [2 + j + step for j in range(B)], [6 + j * 11 + step for j in range(B)],
+                              [[1] * (7 + j * 11 + step) for j in range(B)], [0.0] * B)
+        self.assertIsNotNone(runner.static_batch_jits[B].captured)
+
+      # Verify B2B_MAX_CS=256 override enables cs=256 cleanly
+      with Context(B2B_MAX_CS=256):
+        r256 = qwen4_mod.build(kv, weights, max_context=ctx, ple_entry=ple_entry, mtp=2, n_slots=4)
+        self.assertEqual(r256.prefill_chunk, 256)
+        self.assertEqual(r256._buckets, [64, 256])
+
+      # Verify single-slot B2b stays 100% unpaged & untouched
+      r1 = qwen4_mod.build(kv, weights, max_context=ctx, ple_entry=ple_entry, mtp=2, n_slots=1)
+      self.assertIsNone(r1.page_manager)
+      self.assertEqual(r1.static_batch_jits, {})
+      self.assertIsNotNone(r1.mtp)
+
+  def test_runner_adapter_page_watermark_and_idle_eviction(self):
+    """Verifies RunnerAdapter evicts idle cached slot pages under tight KV pool budget and defers admission when active slots exhaust watermark."""
+    from tinygrad.llm.kv_pool import PageManager
+    with Context(DEV="CPU"):
+      runner2 = _make_cpu_stateful_runner(n_slots=3)
+      pm = PageManager(num_pages=4, page_size=4, max_pages_per_seq=4)
+      runner2.page_manager = pm
+      runner2.max_pages = 4
+      for idx, sr in enumerate(runner2.slot_runners):
+        sr.page_manager = pm
+        sr.max_pages = 4
+        sr._slot_idx = idx
+      adapter = RunnerAdapter(runner2)
+
+      # Attach & finish req1 on slot 0 (needs 2 pages = 8 tokens), release with keep=True (pages stay cached!)
+      r1 = SchedulerRequest(list(range(8)), max_tokens=2)
+      self.assertTrue(adapter.attach(r1))
+      adapter.prefill(r1, 8)
+      adapter.release(r1, keep=True)
+      self.assertEqual(pm.num_used_pages, 2)
+
+      # Attach req2 (needs 3 pages = 12 tokens): pool only has 2 free -> must evict idle slot 0's 2 pages and admit!
+      r2 = SchedulerRequest([50 + i for i in range(12)], max_tokens=2)
+      self.assertTrue(adapter.attach(r2))
+      adapter.prefill(r2, 12)
+      self.assertEqual(pm.num_used_pages, 3)
+
+      # With req2 active (3 pages used, 1 free, watermark=1), req3 (needs 1 page) cannot fit -> deferred cleanly!
+      r3 = SchedulerRequest([90, 91, 92, 93], max_tokens=2)
+      self.assertFalse(adapter.attach(r3))
+
+      # Release req2 with keep=False -> immediately frees its 3 pages -> req3 is now admitted!
+      adapter.release(r2, keep=False)
+      self.assertEqual(pm.num_used_pages, 0)
+      self.assertTrue(adapter.attach(r3))
+      adapter.release(r3, keep=False)
+
+  def test_qwen4_paged_kv_export_load_roundtrip_null_gfx900(self):
+    """Verifies export_llm_jit + load_llm_jit preserves paged KV, zero-copy stacked state views, and static_batch_jits {1, 2}."""
+    import tempfile
+    from tinygrad.llm.cli import export_llm_jit, load_llm_jit
+    with Context(DEV="NULL:HIP:gfx900", SLOP=2, KV_Q8=1, TOPK_SAMPLE=1), patch("tinygrad.llm.ops.amd_target", return_value=(9, 0, 0)):
+      D, H, H_kv, D_h, V, ctx = 2048, 16, 2, 256, 4096, 512
+      kv, entries, ple_entry = _make_full_gfx900_qwen4_entries(lambda _: "NULL", ctx=ctx, V=V)
+      weights = {k: ggml_data_to_tensor(d.flatten(), prod(sh), typ).reshape(sh) for k, (d, sh, typ) in entries.items()}
+      r = qwen4_mod.build(kv, weights, max_context=ctx, chunk_sizes=(64,), ple_entry=ple_entry, n_slots=2)
+      r.warmup(1)
+      self.assertIsNotNone(r.static_batch_jits[1].captured)
+      self.assertIsNotNone(r.static_batch_jits[2].captured)
+      with tempfile.NamedTemporaryFile(suffix=".safetensors", delete=False) as tf:
+        fn = tf.name
+      try:
+        export_llm_jit(r, fn, {}, arch="qwen4exp")
+        # Pass entries with ple_entry included for load_llm_jit
+        load_entries = {**entries, "per_layer_token_embd.weight": ple_entry}
+        loaded, loaded_ctx = load_llm_jit(fn, kv, load_entries, {})
+        self.assertEqual(loaded_ctx, ctx)
+        self.assertEqual(loaded.n_slots, 2)
+        self.assertIsNotNone(loaded.page_manager)
+        self.assertEqual(sorted(loaded.static_batch_jits.keys()), [1, 2])
+        # Verify reloaded static_batch_jits execute cleanly
+        outs = loaded.decode_batch((0, 1), [1, 2], [3, 9], [[1] * 4, [2] * 10], [0.0, 0.5])
+        self.assertEqual(len(outs), 2)
+        self.assertEqual(outs[0].shape, (2, 512))
+      finally:
+        if os.path.exists(fn): os.unlink(fn)

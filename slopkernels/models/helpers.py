@@ -6,6 +6,8 @@ from tinygrad.helpers import ContextVar, getenv, round_up
 
 TOPK_SAMPLE = ContextVar("TOPK_SAMPLE", 0)
 KV_Q8 = ContextVar("KV_Q8", 0)
+PAGED_KV = ContextVar("PAGED_KV", -1)
+B2B_MAX_CS = ContextVar("B2B_MAX_CS", 64)
 from tinygrad.llm import ops
 from tinygrad.llm.gguf import find_packed
 from tinygrad.llm.lora import apply_lora
@@ -92,11 +94,13 @@ def sample(lg:Tensor, temperature:Tensor, vocab_size:int, scale:float=1.0, softc
 def sample_batch(lg:Tensor, temperature:Tensor, vocab_size:int, scale:float=1.0, softcap:float=0.0, dev_stride:int=0) -> Tensor:
   lg2 = lg.reshape(int(lg.shape[1]), int(lg.shape[2])) if lg.ndim == 3 else lg
   T_ver = int(lg2.shape[0])
+  per_tok_t = (int(temperature.numel()) == T_ver and T_ver > 1)
   if T_ver == 1:
-    o = sample(lg2, temperature, vocab_size, scale=scale, softcap=softcap, dev_stride=dev_stride)
+    o = sample(lg2, temperature.reshape(1), vocab_size, scale=scale, softcap=softcap, dev_stride=dev_stride)
     return o if o.dtype == dtypes.int32 else o.unsqueeze(0)
   dev0 = lg2.device[0] if isinstance(lg2.device, tuple) else lg2.device
   out_spec = BufferSpec(host=True, uncached=True, cpu_access=True) if isinstance(dev0, str) and dev0.startswith("AMD") else None
+  t_shape = (T_ver,) if per_tok_t else (1,)
   if getenv("GFX900_BATCH_SAMPLE", 1):
     if isinstance(lg2.device, tuple) and lg2.uop.axis == 1:
       ndev, v_loc = len(lg2.device), int(lg2.uop.max_shard_shape[1])
@@ -111,10 +115,10 @@ def sample_batch(lg:Tensor, temperature:Tensor, vocab_size:int, scale:float=1.0,
           seed, cnt = Tensor._next_counter(dev0, 1)
           chunks_loc = 64 if v_loc >= 4096 else 32
           ks = K.logits_head_shard(v_loc, vocab_size, ndev, scale=scale, softcap=softcap, chunks=chunks_loc,
-                                   dev_stride=dev_stride, T_pad=T_ver)
+                                   dev_stride=dev_stride, T_pad=T_ver, per_tok_temp=per_tok_t)
           li, lv = ops.run_uop(ks, (UOp.alloc((T_ver, 1), dtypes.int32, device=lg2.device, axis=0),
                                     UOp.alloc((T_ver, 1), dtypes.float32, device=lg2.device, axis=0)),
-                               lg2, temperature.to(lg2.device).float().reshape(1), seed.to(lg2.device), cnt.to(lg2.device))
+                               lg2, temperature.to(lg2.device).float().reshape(t_shape), seed.to(lg2.device), cnt.to(lg2.device))
           return ops.run_uop(K.logits_head_merge(ndev, T_pad=T_ver),
                              (UOp.alloc((1, T_ver), dtypes.int32, device=dev0, spec=out_spec),),
                              lv.to(dev0).reshape(ndev, T_ver), li.to(dev0).reshape(ndev, T_ver))[0]
@@ -124,10 +128,12 @@ def sample_batch(lg:Tensor, temperature:Tensor, vocab_size:int, scale:float=1.0,
         return ops.run_uop(k, (UOp.alloc((T_ver, 2, 512), dtypes.uint32, device=lg2.device, spec=out_spec),), lg2)[0]
       if not TOPK_SAMPLE.value:
         seed, cnt = Tensor._next_counter(lg2.device, 1)
-        k = K.logits_head(int(lg2.shape[1]), vocab_size, scale=scale, softcap=softcap, chunks=128 if vocab_size >= 4096 else 32, T_pad=T_ver)
+        k = K.logits_head(int(lg2.shape[1]), vocab_size, scale=scale, softcap=softcap, chunks=128 if vocab_size >= 4096 else 32,
+                          T_pad=T_ver, per_tok_temp=per_tok_t)
         return ops.run_uop(k, (UOp.alloc((T_ver, 1), dtypes.int32, device=lg2.device, spec=out_spec),),
-                           lg2, temperature.to(lg2.device).float().reshape(1), seed, cnt)[0].reshape(1, T_ver)
-  outs = [sample(lg2[ti:ti+1].contiguous(), temperature, vocab_size, scale=scale, softcap=softcap, dev_stride=dev_stride) for ti in range(T_ver)]
+                           lg2, temperature.to(lg2.device).float().reshape(t_shape), seed, cnt)[0].reshape(1, T_ver)
+  outs = [sample(lg2[ti:ti+1].contiguous(), temperature[ti:ti+1] if per_tok_t else temperature, vocab_size,
+                 scale=scale, softcap=softcap, dev_stride=dev_stride) for ti in range(T_ver)]
   if outs[0].dtype == dtypes.int32:
     return Tensor.cat(*(o.contiguous() for o in outs), dim=1).contiguous()
   return Tensor.stack(*(o.contiguous() for o in outs), dim=0).contiguous()
