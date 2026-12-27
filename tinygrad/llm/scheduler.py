@@ -39,9 +39,9 @@ class ModelAdapter(Protocol):
   def release(self, req:Request, *, keep:bool) -> None: ...  # exactly once per attach; finalizes to emitted tokens
 
 class Scheduler:
-  def __init__(self, adapter:ModelAdapter, prefill_chunk:int=2048, is_end:Callable[[int], bool]|None=None):
+  def __init__(self, adapter:ModelAdapter, prefill_chunk:int=2048, is_end:Callable[[int], bool]|None=None, prefill_zero:bool=False):
     if prefill_chunk <= 0: raise ValueError("prefill_chunk must be positive")
-    self.adapter, self.prefill_chunk, self.is_end = adapter, prefill_chunk, is_end or (lambda _: False)
+    self.adapter, self.prefill_chunk, self.is_end, self.prefill_zero = adapter, prefill_chunk, is_end or (lambda _: False), prefill_zero
     self.waiting: queue.Queue[Request] = queue.Queue()
     self.pending: list[Request] = []
     self.filling: list[Request] = []
@@ -55,7 +55,7 @@ class Scheduler:
     if req.done: return
     if not req.ids:
       self._finish(req, keep=False, error=ValueError("prompt must contain at least one token"))
-    elif req.max_tokens is not None and len(req.generated) >= req.max_tokens:
+    elif req.max_tokens is not None and len(req.generated) >= req.max_tokens and not (self.prefill_zero and req.max_tokens == 0):
       self._finish(req, keep=False, reason="length")
     elif len(req.ids) + len(req.generated) >= self.adapter.max_context:
       self._finish(req, keep=False, reason="length")
@@ -147,10 +147,14 @@ class Scheduler:
           self._finish(req, keep=False, error=RuntimeError(f"prefill advanced to {result.n}, expected {end}"))
         else:
           req.n = result.n
-          self._emit(req, result.tokens)
-          if not req.done:
-            if end == target: self.decoding.append(req)
+          if req.max_tokens == 0:
+            if end == target: self._finish(req, keep=True, reason="length")
             else: self.filling.append(req)
+          else:
+            self._emit(req, result.tokens)
+            if not req.done:
+              if end == target: self.decoding.append(req)
+              else: self.filling.append(req)
       changed = True
 
     changed |= self._cancel_disconnected()

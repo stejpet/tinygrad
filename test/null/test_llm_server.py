@@ -864,5 +864,262 @@ class TestOpenAIParityP0(unittest.TestCase):
       self.assertEqual(r.status_code, 500)
       self.assertEqual(r.json()["error"]["type"], "server_error")
 
+
+class TestOpenAIParityP1(unittest.TestCase):
+  """Tests for P1 OpenAI / llama-server parity features."""
+
+  @classmethod
+  def setUpClass(cls):
+    cls.mock_tok = Mock()
+    cls.mock_tok.encode = Mock(return_value=[200, 201, 202])
+    cls.mock_tok.decode = Mock(return_value="Hello")
+    cls.mock_tok.stream_decoder = Mock(return_value=lambda tid=None: "Hello" if tid is not None else "")
+    cls.mock_tok._special_tokens = {}
+    cls.mock_tok.chat_template = None
+    cls.mock_tok.preset = "llama3"
+    cls.mock_tok.bos_id, cls.mock_tok.eos_id, cls.mock_tok.eot_id = 1, 999, None
+    cls.mock_tok.is_end = Mock(side_effect=lambda tid: tid == 999)
+
+    cls.mock_model = Mock()
+    cls.mock_model.max_context = 128
+    cls.mock_model.generate = Mock(side_effect=lambda ids, **kwargs: iter([300, 301, 999]))
+    cls.mock_model.get_start_pos = Mock(return_value=0)
+    cls.mock_model.mtp_stats = None
+
+    from tinygrad.llm.cli import FallbackTemplate
+    from tinygrad.llm.serve import LLMServer
+    cls.server = LLMServer(('127.0.0.1', 0), cls.mock_model, "p1-model", cls.mock_tok, FallbackTemplate(cls.mock_tok))
+    cls.port = cls.server.server_address[1]
+    cls.server_thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+    cls.server_thread.start()
+    time.sleep(0.1)
+
+  @classmethod
+  def tearDownClass(cls):
+    cls.server.shutdown()
+    cls.server.server_close()
+
+  def set_output(self, text:str):
+    pieces = dict(enumerate(text, 1))
+    self.mock_tok.stream_decoder = Mock(return_value=lambda tid=None: pieces[tid] if tid is not None else "")
+    self.mock_model.generate = Mock(side_effect=lambda ids, **kwargs: iter([*pieces, 999]))
+
+  def test_p1_1_timings_and_mtp_stats(self):
+    import requests as req_lib
+    base = f"http://127.0.0.1:{self.port}"
+    self.set_output("abc")
+    with patch.object(self.mock_model, "get_start_pos", return_value=1),          patch.object(self.mock_model, "mtp_stats", {"drafts": 10, "accepted": 7}):
+      r = req_lib.post(f"{base}/v1/chat/completions", json={"model": "p1-model", "messages": [{"role": "user", "content": "hi"}]})
+    data = r.json()
+    self.assertEqual(r.status_code, 200)
+    t = data["timings"]
+    self.assertEqual((t["cache_n"], t["prompt_n"], t["predicted_n"]), (1, 2, 3))
+    self.assertEqual((t["draft_n"], t["draft_n_accepted"]), (10, 7))
+    for k in ("prompt_ms", "predicted_ms", "prompt_per_second", "predicted_per_second"):
+      self.assertIn(k, t)
+    # Streaming with timings_per_token=True
+    self.set_output("ab")
+    r_s = req_lib.post(f"{base}/v1/chat/completions", json={
+      "model": "p1-model", "messages": [{"role": "user", "content": "hi"}], "stream": True, "timings_per_token": True,
+    })
+    events = [json.loads(line[6:]) for line in r_s.text.splitlines() if line.startswith("data: ") and line != "data: [DONE]"]
+    self.assertGreaterEqual(len(events), 3)
+    self.assertTrue(all("timings" in ev for ev in events))
+
+  def test_p1_2_length_max_tokens_zero_n_predict_and_parallel_zero(self):
+    import requests as req_lib
+    from tinygrad.llm.serve import LLMServer
+    from tinygrad.llm.scheduler import StepResult
+    from tinygrad.llm.cli import FallbackTemplate
+    base = f"http://127.0.0.1:{self.port}"
+
+    # 1. Single-slot hitting max_context sets finish_reason="length"
+    with (patch.object(self.mock_model, "max_context", 5),
+          patch.object(self.mock_model, "generate", side_effect=lambda ids, **kwargs: iter([300, 301])),
+          patch.object(self.mock_tok, "stream_decoder", return_value=lambda tid=None: "x" if tid is not None else "")):
+      r = req_lib.post(f"{base}/v1/chat/completions", json={"model": "p1-model", "messages": [{"role": "user", "content": "hi"}]})
+      self.assertEqual(r.json()["choices"][0]["finish_reason"], "length")
+
+    # 2. Single-slot max_tokens=0 evaluates prompt into KV cache and emits 0 tokens
+    called = []
+    def gen_zero(ids, **kwargs):
+      called.append(list(ids))
+      yield 300
+    with patch.object(self.mock_model, "generate", side_effect=gen_zero):
+      r = req_lib.post(f"{base}/v1/chat/completions", json={
+        "model": "p1-model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 0,
+      })
+    d = r.json()
+    self.assertEqual(len(called), 1)
+    self.assertIsNone(d["choices"][0]["message"]["content"])
+    self.assertEqual(d["choices"][0]["finish_reason"], "length")
+    self.assertEqual(d["usage"]["completion_tokens"], 0)
+
+    # 3. n_predict alias & default_max_tokens
+    self.set_output("abcdef")
+    r_np = req_lib.post(f"{base}/v1/chat/completions", json={
+      "model": "p1-model", "messages": [{"role": "user", "content": "hi"}], "n_predict": 2,
+    })
+    self.assertEqual(r_np.json()["choices"][0]["message"]["content"], "ab")
+    self.assertEqual(r_np.json()["choices"][0]["finish_reason"], "length")
+    self.set_output("abcdef")
+    with patch.object(self.server, "default_max_tokens", 3):
+      r_def = req_lib.post(f"{base}/v1/chat/completions", json={"model": "p1-model", "messages": [{"role": "user", "content": "hi"}]})
+      self.assertEqual(r_def.json()["choices"][0]["message"]["content"], "abc")
+      self.assertEqual(r_def.json()["choices"][0]["finish_reason"], "length")
+
+    # 4. Parallel mode max_tokens=0 prefills into KV cache and emits 0 tokens
+    events: list[tuple] = []
+    class FakeAdapter:
+      max_context = 64
+      n_slots = 2
+      def attach(self, req):
+        req.n = 0
+        req.state = Mock(slot=0)
+        events.append(("attach", list(req.ids)))
+        return True
+      def prefill(self, req, end, *, replay=False):
+        events.append(("prefill", end))
+        return StepResult(tokens=[300], n=end)
+      def decode(self, reqs): raise AssertionError("decode must not run for max_tokens=0")
+      def release(self, req, *, keep):
+        events.append(("release", keep, req.n))
+        req.state = None
+    p_srv = LLMServer(("127.0.0.1", 0), FakeAdapter(), "par-model", self.mock_tok, FallbackTemplate(self.mock_tok), n_slots=2)
+    t = threading.Thread(target=p_srv.serve_forever, daemon=True)
+    t.start()
+    time.sleep(0.05)
+    try:
+      rp = req_lib.post(f"http://127.0.0.1:{p_srv.server_address[1]}/v1/chat/completions", json={
+        "model": "par-model", "messages": [{"role": "user", "content": "warm cache"}], "max_tokens": 0,
+      })
+      dp = rp.json()
+      self.assertEqual(rp.status_code, 200)
+      self.assertIsNone(dp["choices"][0]["message"]["content"])
+      self.assertEqual(dp["choices"][0]["finish_reason"], "length")
+      self.assertEqual(dp["usage"]["completion_tokens"], 0)
+      self.assertEqual(events, [("attach", [200, 201, 202]), ("prefill", 3), ("release", True, 3)])
+    finally:
+      p_srv.shutdown()
+      p_srv.server_close()
+
+  def test_p1_3_text_completions(self):
+    import requests as req_lib
+    base = f"http://127.0.0.1:{self.port}"
+    self.set_output(" world!")
+    r = req_lib.post(f"{base}/v1/completions", json={"model": "p1-model", "prompt": "Hello"})
+    self.assertEqual(r.status_code, 200)
+    d = r.json()
+    self.assertTrue(d["id"].startswith("cmpl-"))
+    self.assertEqual(d["object"], "text_completion")
+    self.assertEqual(d["choices"][0]["text"], " world!")
+    self.assertIsNone(d["choices"][0]["logprobs"])
+    self.assertEqual(d["choices"][0]["finish_reason"], "stop")
+    self.assertIn("timings", d)
+    self.assertIn("system_fingerprint", d)
+
+    # Streaming on /completions alias with token-id prompt
+    self.set_output("ok")
+    rs = req_lib.post(f"{base}/completions", json={"model": "p1-model", "prompt": [10, 11], "stream": True})
+    self.assertEqual(rs.status_code, 200)
+    self.assertIn("data: [DONE]", rs.text)
+    chunks = [json.loads(l[6:]) for l in rs.text.splitlines() if l.startswith("data: ") and l != "data: [DONE]"]
+    self.assertEqual("".join(c["choices"][0]["text"] for c in chunks if c["choices"]), "ok")
+    self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
+
+  def test_p1_4_props_slots_tokenize_detokenize(self):
+    import requests as req_lib
+    base = f"http://127.0.0.1:{self.port}"
+    props = req_lib.get(f"{base}/props").json()
+    self.assertEqual(props["model_alias"], "p1-model")
+    self.assertEqual(props["total_slots"], 1)
+    self.assertEqual(props["modalities"], {"vision": False, "audio": False})
+    self.assertEqual(props["n_ctx"], 128)
+    self.assertIn("default_generation_settings", props)
+
+    # Check /slots idle and busy
+    self.assertEqual(req_lib.get(f"{base}/slots").json(), [{"id": 0, "is_processing": False, "n_ctx": 128}])
+    entered, release = threading.Event(), threading.Event()
+    def busy_gen(ids, **kwargs):
+      entered.set()
+      release.wait(3)
+      yield 999
+    with patch.object(self.mock_model, "generate", side_effect=busy_gen):
+      th = threading.Thread(target=lambda: req_lib.post(f"{base}/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]}))
+      th.start()
+      try:
+        self.assertTrue(entered.wait(2))
+        self.assertTrue(req_lib.get(f"{base}/slots").json()[0]["is_processing"])
+      finally:
+        release.set()
+        th.join(3)
+    self.assertFalse(req_lib.get(f"{base}/slots").json()[0]["is_processing"])
+
+    # /tokenize and /detokenize
+    self.assertEqual(req_lib.post(f"{base}/tokenize", json={"content": "hello"}).json(), {"tokens": [200, 201, 202]})
+    self.assertEqual(req_lib.post(f"{base}/detokenize", json={"tokens": [200, 201]}).json(), {"content": "Hello"})
+    self.assertEqual(req_lib.post(f"{base}/tokenize", json={"content": 123}).status_code, 400)
+    self.assertEqual(req_lib.post(f"{base}/detokenize", json={"tokens": ["bad"]}).status_code, 400)
+
+  def test_p1_5_auth_head_reasoning_format_n_and_template_flags(self):
+    import requests as req_lib
+    base = f"http://127.0.0.1:{self.port}"
+
+    # HEAD /health and /v1/health
+    for ep in ("/health", "/v1/health"):
+      rh = req_lib.head(f"{base}{ep}")
+      self.assertEqual(rh.status_code, 200)
+      self.assertEqual(rh.content, b"")
+    self.assertEqual(req_lib.head(f"{base}/nope").status_code, 404)
+
+    # X-Api-Key and case-insensitive Bearer auth
+    with patch.object(self.server, "api_key", "secret123"):
+      self.assertEqual(req_lib.get(f"{base}/v1/models").status_code, 401)
+      self.assertEqual(req_lib.get(f"{base}/v1/models", headers={"X-Api-Key": "secret123"}).status_code, 200)
+      self.assertEqual(req_lib.get(f"{base}/v1/models", headers={"Authorization": "bearer secret123"}).status_code, 200)
+      self.assertEqual(req_lib.get(f"{base}/v1/models", headers={"X-Api-Key": "wrong"}).status_code, 401)
+
+    # reasoning_format="none" skips think splitting
+    self.set_output("<think>secret</think>answer")
+    r_none = req_lib.post(f"{base}/v1/chat/completions", json={
+      "messages": [{"role": "user", "content": "hi"}], "reasoning_format": "none",
+    }).json()
+    self.assertEqual(r_none["choices"][0]["message"]["content"], "<think>secret</think>answer")
+    self.assertNotIn("reasoning_content", r_none["choices"][0]["message"])
+
+    # Default reasoning reports completion_tokens_details.reasoning_tokens, logprobs=None, system_fingerprint
+    self.set_output("<think>plan</think>answer")
+    r_think = req_lib.post(f"{base}/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]}).json()
+    self.assertEqual(r_think["choices"][0]["message"]["reasoning_content"], "plan")
+    self.assertEqual(r_think["choices"][0]["message"]["content"], "answer")
+    self.assertIsNone(r_think["choices"][0]["logprobs"])
+    self.assertIn("system_fingerprint", r_think)
+    self.assertGreater(r_think["usage"]["completion_tokens_details"]["reasoning_tokens"], 0)
+
+    # n != 1 -> 400
+    self.assertEqual(req_lib.post(f"{base}/v1/chat/completions", json={
+      "messages": [{"role": "user", "content": "hi"}], "n": 2,
+    }).status_code, 400)
+
+    # response_format, add_generation_prompt, continue_final_message passthrough
+    seen_kwargs: list[dict] = []
+    def spy_render(messages, tools=None, **kwargs):
+      seen_kwargs.append(dict(kwargs))
+      return "prompt"
+    with patch.object(self.server.template, "render", side_effect=spy_render):
+      self.set_output("ok")
+      r_rf = req_lib.post(f"{base}/v1/chat/completions", json={
+        "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "pre"}],
+        "response_format": {"type": "json_object"}, "continue_final_message": True,
+      })
+      self.assertEqual(r_rf.status_code, 200)
+      self.assertEqual(seen_kwargs[-1]["response_format"], {"type": "json_object"})
+      self.assertIs(seen_kwargs[-1]["add_generation_prompt"], False)
+      self.assertIs(seen_kwargs[-1]["continue_final_message"], True)
+    # Conflicting continue_final_message=True + add_generation_prompt=True -> 400
+    self.assertEqual(req_lib.post(f"{base}/v1/chat/completions", json={
+      "messages": [{"role": "user", "content": "hi"}], "continue_final_message": True, "add_generation_prompt": True,
+    }).status_code, 400)
+
 if __name__ == '__main__':
   unittest.main()

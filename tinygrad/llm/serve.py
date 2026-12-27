@@ -133,13 +133,13 @@ class StreamRouter:
              # Muse-Glimmer: recipient header selects self (reasoning), commentary/user (content), or tool name (ATEM call)
              ("<|start|>assistant to=self<|message|>", "<|eom|>", "<|start|>assistant", "<|eom|>",
               r"(<atem:function_calls>.*?(?:</atem:function_calls>|$))", "<|eom|>"))
-  def __init__(self, special_tokens:dict[str, int], reasoning:bool=False, enable_tools:bool=True):
+  def __init__(self, special_tokens:dict[str, int], reasoning:bool=False, enable_tools:bool=True, parse_reasoning:bool=True):
     self.think, self.end_think, self.start_content, self.end_content, self.call = next((f for f in self.FORMATS if f[-1] in special_tokens),
                                                                                        self.FORMATS[0])[:-1]
     self.call_closed = self.call.replace("|$)", ")")
-    self.enable_tools = enable_tools
+    self.enable_tools, self.parse_reasoning = enable_tools, parse_reasoning
     self.buf = ""
-    self.mode = "reasoning" if reasoning else "undecided"  # output inside a think block is sent as reasoning_content
+    self.mode = "content" if not parse_reasoning else ("reasoning" if reasoning else "undecided")
   def split(self, tag:str, final:bool) -> tuple[str, bool]:
     # split buf on the first full tag, holding back a partial tag at the end unless final
     if tag in self.buf:
@@ -199,6 +199,25 @@ class StreamRouter:
       self.buf = self.buf[m.end():]
     return calls
 
+def _make_stop_filter(stops:list[str]):
+  stop_buf, stopped = "", False
+  def filter_stop(piece:str, final:bool=False) -> tuple[str, bool]:
+    nonlocal stop_buf, stopped
+    if not stops: return piece, False
+    if stopped: return "", True
+    stop_buf += piece
+    hit_pos = min((pos for s in stops if (pos := stop_buf.find(s)) != -1), default=-1)
+    if hit_pos != -1:
+      emit, stop_buf, stopped = stop_buf[:hit_pos], "", True
+      return emit, True
+    if final:
+      emit, stop_buf = stop_buf, ""
+      return emit, False
+    hold = max((i for s in stops for i in range(1, min(len(stop_buf), len(s) - 1) + 1) if s.startswith(stop_buf[-i:])), default=0)
+    emit, stop_buf = stop_buf[:len(stop_buf)-hold], stop_buf[len(stop_buf)-hold:]
+    return emit, False
+  return filter_stop
+
 class Request(SchedulerRequest):
   def __init__(self, ids:list[int], disconnected:typing.Callable[[], bool], max_tokens:int|None=None, temperature:float=0.0,
                top_k:int=0, top_p:float=1.0, min_p:float=0.0, stop:list[str]|None=None, log_prefix:str="",
@@ -207,6 +226,26 @@ class Request(SchedulerRequest):
     self.stop, self.log_prefix = stop or [], log_prefix
     self.image_specs = image_specs
     self.cached_tokens = 0
+    self.prompt_ms = 0.0
+    self.predicted_ms = 0.0
+    self.predicted_n = 0
+    self.draft_n = 0
+    self.draft_n_accepted = 0
+    self._submit_t = time.perf_counter()
+
+  def timings(self, n_out:int|None=None) -> dict[str, typing.Any]:
+    prompt_n = len(self.ids) - self.cached_tokens
+    pred_n = self.predicted_n if n_out is None else n_out
+    t: dict[str, typing.Any] = {
+      "cache_n": self.cached_tokens, "prompt_n": prompt_n, "prompt_ms": round(self.prompt_ms, 2),
+      "prompt_per_second": round(prompt_n / (self.prompt_ms / 1e3), 2) if self.prompt_ms > 0 and prompt_n > 0 else 0.0,
+      "predicted_n": pred_n, "predicted_ms": round(self.predicted_ms, 2),
+      "predicted_per_second": round(pred_n / (self.predicted_ms / 1e3), 2) if self.predicted_ms > 0 and pred_n > 0 else 0.0,
+    }
+    if self.draft_n > 0:
+      t["draft_n"] = self.draft_n
+      t["draft_n_accepted"] = self.draft_n_accepted
+    return t
 
 class Handler(VizHandler):
   server: LLMServer
@@ -225,8 +264,9 @@ class Handler(VizHandler):
     except (BrokenPipeError, ConnectionResetError): pass
   def _check_auth(self) -> bool:
     if not self.server.api_key: return True
-    auth = self.headers.get("Authorization", "")
-    if hmac.compare_digest(auth, f"Bearer {self.server.api_key}"): return True
+    parts = self.headers.get("Authorization", "").split(None, 1)
+    token = parts[1] if len(parts) == 2 and parts[0].lower() == "bearer" else self.headers.get("X-Api-Key", "")
+    if token and hmac.compare_digest(token, self.server.api_key): return True
     self._send_error(401, "Invalid API key", err_type="authentication_error", code="invalid_api_key")
     return False
   def _model_obj(self) -> dict[str, typing.Any]:
@@ -274,6 +314,18 @@ class Handler(VizHandler):
     self.send_header("Access-Control-Allow-Headers", self.headers.get("Access-Control-Request-Headers") or "*")
     self.send_header("Content-Length", "0")
     self.end_headers()
+  def do_HEAD(self):
+    path = self.path.split("?", 1)[0]
+    if path in ("/health", "/v1/health"):
+      data = json.dumps({"status":"ok"}).encode()
+      self.send_response(200)
+      self.send_header("Content-Type", "application/json")
+      self.send_header("Content-Length", str(len(data)))
+      self.end_headers()
+    else:
+      self.send_response(404)
+      self.send_header("Content-Length", "0")
+      self.end_headers()
   def do_GET(self):
     self._responded = False
     try: self._handle_get()
@@ -293,41 +345,76 @@ class Handler(VizHandler):
       mid = urllib.parse.unquote(path[len(prefix):])
       if mid == self.server.model_name: self.send_data(json.dumps(self._model_obj()).encode())
       else: self._send_error(404, f"The model '{mid}' does not exist", code="model_not_found")
+    elif path == "/props":
+      if not self._check_auth(): return
+      n_ctx = getattr(self.server.model, "max_context", 0)
+      self.send_data(json.dumps({
+        "default_generation_settings": {"n_ctx": n_ctx, "params": {
+          "temperature": self.server.default_temp, "top_p": self.server.default_top_p,
+          "top_k": self.server.default_top_k, "min_p": self.server.default_min_p,
+          "n_predict": self.server.default_max_tokens if self.server.default_max_tokens is not None else -1,
+        }},
+        "total_slots": self.server.n_slots, "model_alias": self.server.model_name,
+        "modalities": {"vision": self.server.mmproj is not None, "audio": False}, "n_ctx": n_ctx,
+      }).encode())
+    elif path == "/slots":
+      if not self._check_auth(): return
+      n_ctx = getattr(self.server.model, "max_context", 0)
+      self.send_data(json.dumps([{"id": i, "is_processing": self.server._slot_busy[i], "n_ctx": n_ctx}
+                                 for i in range(self.server.n_slots)]).encode())
     elif path.startswith("/assets/"): super().do_GET()
     elif path in ("/", "/index.html"): self.send_data((pathlib.Path(__file__).parent / "chat.html").read_bytes(), content_type="text/html")
     else: self._send_error(404, f"Unknown endpoint {path}", code="not_found")
+  def _parse_sampling(self, body:dict[str, typing.Any]):
+    if (n_raw := body.get("n")) is not None:
+      if isinstance(n_raw, bool) or not isinstance(n_raw, int) or n_raw != 1:
+        self._send_error(400, "Only n=1 is supported", param="n")
+        return None
+    try:
+      if body.get("max_completion_tokens") is not None: max_tokens_raw = body["max_completion_tokens"]
+      elif body.get("max_tokens") is not None: max_tokens_raw = body["max_tokens"]
+      elif body.get("n_predict") is not None: max_tokens_raw = None if body["n_predict"] == -1 else body["n_predict"]
+      else: max_tokens_raw = self.server.default_max_tokens
+      max_tokens = int(max_tokens_raw) if max_tokens_raw is not None else None
+      if max_tokens is not None and max_tokens < 0: raise ValueError("max_tokens must be nonnegative")
+      temperature = self.server.default_temp if body.get("temperature") is None else float(body["temperature"])
+      top_p = self.server.default_top_p if body.get("top_p") is None else float(body["top_p"])
+      top_k = self.server.default_top_k if body.get("top_k") is None else int(body["top_k"])
+      min_p = self.server.default_min_p if body.get("min_p") is None else float(body["min_p"])
+    except (TypeError, ValueError) as e:
+      self._send_error(400, f"Invalid request parameter: {e}")
+      return None
+    stop_raw = body.get("stop")
+    if stop_raw is None: stop: list[str] = []
+    elif isinstance(stop_raw, str): stop = [stop_raw] if stop_raw else []
+    elif isinstance(stop_raw, list) and all(isinstance(s, str) for s in stop_raw): stop = [s for s in stop_raw if s]
+    else:
+      self._send_error(400, "'stop' must be a string or list of strings", param="stop")
+      return None
+    return max_tokens, temperature, top_p, top_k, min_p, stop
   def run_model(self, req:Request, model_name:str, include_usage:bool=False, reasoning:bool=False, continuous_usage:bool=False,
-                tool_schemas:dict[str, dict]|None=None, enable_tools:bool=True, ping_interval:float|None=None):
+                tool_schemas:dict[str, dict]|None=None, enable_tools:bool=True, ping_interval:float|None=None,
+                parse_reasoning:bool=True, timings_per_token:bool=False):
     tok = self.server.tok
     prompt_tokens = len(req.ids)
-    tmpl = {"id":f"chatcmpl-{uuid.uuid4().hex[:24]}", "object":"chat.completion.chunk", "created":int(time.time()), "model":model_name}
+    tmpl = {"id":f"chatcmpl-{uuid.uuid4().hex[:24]}", "object":"chat.completion.chunk", "created":int(time.time()),
+            "model":model_name, "system_fingerprint":self.server.system_fingerprint}
     out: list[int] = []
+    reasoning_tokens = 0
     def usage():
-      return {"prompt_tokens": prompt_tokens, "completion_tokens": len(out), "total_tokens": prompt_tokens + len(out),
-              "prompt_tokens_details": {"cached_tokens": req.cached_tokens}}
+      u: dict[str, typing.Any] = {"prompt_tokens": prompt_tokens, "completion_tokens": len(out), "total_tokens": prompt_tokens + len(out),
+                                  "prompt_tokens_details": {"cached_tokens": req.cached_tokens}}
+      if reasoning_tokens > 0: u["completion_tokens_details"] = {"reasoning_tokens": reasoning_tokens}
+      return u
     def chunk(d:dict, finish_reason:str|None=None):
-      ret = {"choices": [{"index":0, "delta":d, "finish_reason":finish_reason}], **tmpl}
+      ret = {"choices": [{"index":0, "delta":d, "logprobs":None, "finish_reason":finish_reason}], **tmpl}
       if continuous_usage: ret["usage"] = usage()
+      if timings_per_token or finish_reason is not None: ret["timings"] = req.timings(len(out))
       return ret
     dec = tok.stream_decoder()
-    router = StreamRouter(tok._special_tokens, reasoning, enable_tools=enable_tools)
-    stops = req.stop
-    stop_buf, stopped = "", False
-    def filter_stop(piece:str, final:bool=False) -> str:
-      nonlocal stop_buf, stopped
-      if not stops: return piece
-      if stopped: return ""
-      stop_buf += piece
-      hit_pos = min((pos for s in stops if (pos := stop_buf.find(s)) != -1), default=-1)
-      if hit_pos != -1:
-        emit, stop_buf, stopped = stop_buf[:hit_pos], "", True
-        return emit
-      if final:
-        emit, stop_buf = stop_buf, ""
-        return emit
-      hold = max((i for s in stops for i in range(1, min(len(stop_buf), len(s) - 1) + 1) if s.startswith(stop_buf[-i:])), default=0)
-      emit, stop_buf = stop_buf[:len(stop_buf)-hold], stop_buf[len(stop_buf)-hold:]
-      return emit
+    router = StreamRouter(tok._special_tokens, reasoning, enable_tools=enable_tools, parse_reasoning=parse_reasoning)
+    filter_stop = _make_stop_filter(req.stop)
+    stopped = False
     tool_call_count = 0
     last_emit = time.monotonic()
     def emit_tool_calls(final:bool=False):
@@ -356,17 +443,19 @@ class Handler(VizHandler):
       else: next_id = req.out.get()
       if next_id is None: break
       out.append(next_id)
-      emitted = False
+      emitted, has_reasoning = False, False
       if not stopped:
-        piece = filter_stop(dec(next_id))
-        if piece or not stops:
+        piece, stopped = filter_stop(dec(next_id))
+        if piece or not req.stop:
           for field, delta in router.route(piece):
             emitted = True
+            if field == "reasoning_content": has_reasoning = True
             last_emit = time.monotonic()
             yield chunk({field:delta})
           for tc_chunk in emit_tool_calls(final=False):
             emitted = True
             yield tc_chunk
+      if has_reasoning or (not emitted and router.mode == "reasoning"): reasoning_tokens += 1
       if not emitted and ping_interval and ping_interval > 0 and time.monotonic() - last_emit >= ping_interval:
         yield ": keep-alive\n\n"
         last_emit = time.monotonic()
@@ -374,11 +463,57 @@ class Handler(VizHandler):
       yield {"error":{"message":f"{type(req.error).__name__}: {req.error}", "type":"server_error", "code":"generation_failed"}}
       return
     finish_reason = req.finish_reason
-    for field, delta in router.route(filter_stop(dec(), final=True), final=True): yield chunk({field:delta})
+    tail, _ = filter_stop(dec(), final=True)
+    for field, delta in router.route(tail, final=True): yield chunk({field:delta})
     yield from emit_tool_calls(final=True)
     if tool_call_count and finish_reason == "stop": finish_reason = "tool_calls"
     yield chunk({}, finish_reason)
-    if include_usage: yield {"choices": [], "usage": usage(), **tmpl}
+    if include_usage: yield {"choices": [], "usage": usage(), "timings": req.timings(len(out)), **tmpl}
+  def run_completion(self, req:Request, model_name:str, include_usage:bool=False, continuous_usage:bool=False,
+                     ping_interval:float|None=None, timings_per_token:bool=False):
+    tok = self.server.tok
+    prompt_tokens = len(req.ids)
+    tmpl = {"id":f"cmpl-{uuid.uuid4().hex[:24]}", "object":"text_completion", "created":int(time.time()),
+            "model":model_name, "system_fingerprint":self.server.system_fingerprint}
+    out: list[int] = []
+    def usage():
+      return {"prompt_tokens": prompt_tokens, "completion_tokens": len(out), "total_tokens": prompt_tokens + len(out),
+              "prompt_tokens_details": {"cached_tokens": req.cached_tokens}}
+    def chunk(text:str, finish_reason:str|None=None):
+      ret = {"choices": [{"index":0, "text":text, "logprobs":None, "finish_reason":finish_reason}], **tmpl}
+      if continuous_usage: ret["usage"] = usage()
+      if timings_per_token or finish_reason is not None: ret["timings"] = req.timings(len(out))
+      return ret
+    dec, filter_stop, stopped = tok.stream_decoder(), _make_stop_filter(req.stop), False
+    self.server.waiting.put(req)
+    last_emit = time.monotonic()
+    while True:
+      if ping_interval and ping_interval > 0:
+        try: next_id = req.out.get(timeout=ping_interval)
+        except queue.Empty:
+          yield ": keep-alive\n\n"
+          last_emit = time.monotonic()
+          continue
+      else: next_id = req.out.get()
+      if next_id is None: break
+      out.append(next_id)
+      emitted = False
+      if not stopped:
+        piece, stopped = filter_stop(dec(next_id))
+        if piece:
+          emitted = True
+          last_emit = time.monotonic()
+          yield chunk(piece)
+      if not emitted and ping_interval and ping_interval > 0 and time.monotonic() - last_emit >= ping_interval:
+        yield ": keep-alive\n\n"
+        last_emit = time.monotonic()
+    if req.error is not None:
+      yield {"error":{"message":f"{type(req.error).__name__}: {req.error}", "type":"server_error", "code":"generation_failed"}}
+      return
+    tail, _ = filter_stop(dec(), final=True)
+    if tail: yield chunk(tail)
+    yield chunk("", req.finish_reason)
+    if include_usage: yield {"choices": [], "usage": usage(), "timings": req.timings(len(out)), **tmpl}
   def do_POST(self):
     self._responded = False
     try: self._handle_post()
@@ -390,7 +525,7 @@ class Handler(VizHandler):
     request_st = time.perf_counter()
     path = self.path.split("?", 1)[0]
     log_prefix = f"{path}  {colored('--', 'BLACK')}  "
-    if path not in ("/v1/chat/completions", "/chat/completions"):
+    if path not in ("/v1/chat/completions", "/chat/completions", "/v1/completions", "/completions", "/tokenize", "/detokenize"):
       return self._send_error(404, f"Unknown endpoint {path}", code="not_found")
     if not self._check_auth(): return
     try:
@@ -400,6 +535,53 @@ class Handler(VizHandler):
     except Exception as e:
       return self._send_error(400, f"Invalid JSON request body: {e}")
     if DEBUG >= 1: print(json.dumps(body, indent=2))
+    if path == "/tokenize":
+      if not isinstance(content := body.get("content"), str):
+        return self._send_error(400, "'content' must be a string", param="content")
+      return self.send_data(json.dumps({"tokens": self.server.tok.encode(content)}).encode())
+    if path == "/detokenize":
+      tokens = body.get("tokens")
+      if not isinstance(tokens, list) or not all(isinstance(t, int) and not isinstance(t, bool) for t in tokens):
+        return self._send_error(400, "'tokens' must be a list of integers", param="tokens")
+      return self.send_data(json.dumps({"content": self.server.tok.decode(tokens)}).encode())
+    if path in ("/v1/completions", "/completions"):
+      prompt = body.get("prompt")
+      if isinstance(prompt, str): ids = self.server.tok.encode(prompt)
+      elif isinstance(prompt, list) and prompt and all(isinstance(t, int) and not isinstance(t, bool) for t in prompt): ids = list(prompt)
+      elif isinstance(prompt, list) and len(prompt) == 1 and isinstance(prompt[0], str): ids = self.server.tok.encode(prompt[0])
+      else: return self._send_error(400, "'prompt' must be a string, single-element string list, or token id list", param="prompt")
+      if not ids: return self._send_error(400, "'prompt' must not be empty", param="prompt")
+      if (params := self._parse_sampling(body)) is None: return
+      max_tokens, temperature, top_p, top_k, min_p, stop = params
+      log_prefix += f"prep:{(time.perf_counter()-request_st)*1e3:5.0f} ms  {colored('--', 'BLACK')}  "
+      if len(ids) >= self.server.model.max_context:
+        stderr_log(log_prefix + f"{colored('context length exceeded', 'red')}  in:{len(ids):5d}  max:{self.server.model.max_context:5d}\n")
+        return self._send_error(400, f"prompt has {len(ids)} tokens, but the model context is {self.server.model.max_context}",
+                                param="prompt", code="context_length_exceeded")
+      req = Request(ids, functools.partial(disconnected, self.connection), max_tokens=max_tokens, temperature=temperature,
+                    top_k=top_k, top_p=top_p, min_p=min_p, stop=stop, log_prefix=log_prefix)
+      stream_options = body.get("stream_options") or {}
+      include_usage = not body.get("stream") or stream_options.get("include_usage", False)
+      continuous_usage = include_usage and stream_options.get("continuous_usage_stats", False)
+      model_name = body.get("model") or self.server.model_name
+      chunks = self.run_completion(req, model_name, include_usage, continuous_usage=continuous_usage,
+                                   ping_interval=self.server.sse_ping_interval if body.get("stream") else None,
+                                   timings_per_token=bool(body.get("timings_per_token", False)))
+      if body.get("stream"): self.stream_json(chunks)
+      else:
+        texts, finish_reason = [], "stop"
+        for c in chunks:
+          if isinstance(c, str): continue
+          if "error" in c: return self.send_data(json.dumps(c).encode(), status_code=500)
+          if not c["choices"]: continue
+          ch = c["choices"][0]
+          if ch.get("text"): texts.append(ch["text"])
+          if ch.get("finish_reason"): finish_reason = ch["finish_reason"]
+        try:
+          self.send_data(json.dumps({**c, "object":"text_completion",
+            "choices":[{"index":0, "text":"".join(texts), "logprobs":None, "finish_reason":finish_reason}]}).encode())
+        except (BrokenPipeError, ConnectionResetError): pass
+      return
     messages = body.get("messages")
     if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
       return self._send_error(400, "'messages' must be a list of message objects", param="messages")
@@ -411,6 +593,12 @@ class Handler(VizHandler):
     if "preserve-thinking" in tmpl_kwargs: tmpl_kwargs["preserve_thinking"] = tmpl_kwargs.pop("preserve-thinking")
     if body.get("reasoning_effort") is not None: tmpl_kwargs["reasoning_effort"] = body["reasoning_effort"]
     if body.get("enable_thinking") is not None: tmpl_kwargs["enable_thinking"] = body["enable_thinking"]
+    continue_final = bool(body.get("continue_final_message", tmpl_kwargs.pop("continue_final_message", False)))
+    if continue_final and body.get("add_generation_prompt") is True:
+      return self._send_error(400, "Cannot set both continue_final_message=true and add_generation_prompt=true", param="continue_final_message")
+    add_gen_prompt = bool(body.get("add_generation_prompt", tmpl_kwargs.pop("add_generation_prompt", not continue_final)))
+    if continue_final and _accepts_kwarg(self.server.template.render, "continue_final_message"):
+      tmpl_kwargs["continue_final_message"] = True
     req_et = body.get("enable_thinking") if body.get("enable_thinking") is not None else (req_ctk.get("enable_thinking") if req_ctk else None)
     req_re = body.get("reasoning_effort") if body.get("reasoning_effort") is not None else (req_ctk.get("reasoning_effort") if req_ctk else None)
     re_val = tmpl_kwargs.get("reasoning_effort")
@@ -420,6 +608,9 @@ class Handler(VizHandler):
     elif tmpl_kwargs.get("enable_thinking") is False:
       if req_re is not None and req_et is None: tmpl_kwargs["enable_thinking"] = True
       else: tmpl_kwargs.pop("reasoning_effort", None)
+    if (resp_fmt := body.get("response_format")) is not None:
+      if not isinstance(resp_fmt, dict): return self._send_error(400, "'response_format' must be an object", param="response_format")
+      if _accepts_kwarg(self.server.template.render, "response_format"): tmpl_kwargs["response_format"] = resp_fmt
     tools = body.get("tools")
     if tools is not None and not isinstance(tools, list):
       return self._send_error(400, "'tools' must be a list", param="tools")
@@ -448,21 +639,8 @@ class Handler(VizHandler):
       return self._send_error(400, f"Invalid tool_choice: {tool_choice}", param="tool_choice")
     if tool_choice not in (None, "none") and _accepts_kwarg(self.server.template.render, "tool_choice"):
       tmpl_kwargs["tool_choice"] = tool_choice
-    try:
-      max_tokens_raw = body.get("max_completion_tokens") if body.get("max_completion_tokens") is not None else body.get("max_tokens")
-      max_tokens = int(max_tokens_raw) if max_tokens_raw is not None else None
-      if max_tokens is not None and max_tokens < 0: raise ValueError("max_tokens must be nonnegative")
-      temperature = self.server.default_temp if body.get("temperature") is None else float(body["temperature"])
-      top_p = self.server.default_top_p if body.get("top_p") is None else float(body["top_p"])
-      top_k = self.server.default_top_k if body.get("top_k") is None else int(body["top_k"])
-      min_p = self.server.default_min_p if body.get("min_p") is None else float(body["min_p"])
-    except (TypeError, ValueError) as e:
-      return self._send_error(400, f"Invalid request parameter: {e}")
-    stop_raw = body.get("stop")
-    if stop_raw is None: stop: list[str] = []
-    elif isinstance(stop_raw, str): stop = [stop_raw] if stop_raw else []
-    elif isinstance(stop_raw, list) and all(isinstance(s, str) for s in stop_raw): stop = [s for s in stop_raw if s]
-    else: return self._send_error(400, "'stop' must be a string or list of strings", param="stop")
+    if (params := self._parse_sampling(body)) is None: return
+    max_tokens, temperature, top_p, top_k, min_p, stop = params
     # render and tokenize (decode/preprocess any images on HTTP thread; GPU encode runs strictly on main inference thread)
     image_specs: list[tuple[int, typing.Any, int, int, str]]|None = None
     tmpl_src = getattr(self.server.template, "_source", None) or (ct if isinstance(ct := getattr(self.server.tok, "chat_template", None), str) else None)
@@ -479,11 +657,11 @@ class Handler(VizHandler):
           patches, gh, gw = preprocess_image(img, mmproj.cfg, mmproj.min_tokens, mmproj.max_tokens)
           pre_images.append((patches, gh, gw, sha))
       try:
-        rendered = self.server.template.render(messages=messages, tools=tools, add_generation_prompt=True, **tmpl_kwargs)
+        rendered = self.server.template.render(messages=messages, tools=tools, add_generation_prompt=add_gen_prompt, **tmpl_kwargs)
       except Exception:
         if tmpl_kwargs.get("reasoning_effort") == "medium":
           tmpl_kwargs["reasoning_effort"] = "high"
-          rendered = self.server.template.render(messages=messages, tools=tools, add_generation_prompt=True, **tmpl_kwargs)
+          rendered = self.server.template.render(messages=messages, tools=tools, add_generation_prompt=add_gen_prompt, **tmpl_kwargs)
         else: raise
       raw_ids: list[int] = self.server.tok.encode(rendered)
       if pre_images:
@@ -521,10 +699,12 @@ class Handler(VizHandler):
     include_usage = not body.get("stream") or stream_options.get("include_usage", False)
     continuous_usage = include_usage and stream_options.get("continuous_usage_stats", False)
     model_name = body.get("model") or self.server.model_name
+    parse_reasoning = body.get("reasoning_format") != "none"
     chunks = self.run_model(req, model_name, include_usage, continuous_usage=continuous_usage,
-                            reasoning=rendered.rstrip().endswith(tuple(f[0] for f in StreamRouter.FORMATS)),
+                            reasoning=parse_reasoning and rendered.rstrip().endswith(tuple(f[0] for f in StreamRouter.FORMATS)),
                             tool_schemas=_tool_schemas(tools), enable_tools=enable_tools,
-                            ping_interval=self.server.sse_ping_interval if body.get("stream") else None)
+                            ping_interval=self.server.sse_ping_interval if body.get("stream") else None,
+                            parse_reasoning=parse_reasoning, timings_per_token=bool(body.get("timings_per_token", False)))
     if body.get("stream"): self.stream_json(chunks)
     else:
       out, reasoning, tool_calls, finish_reason = [], [], [], "stop"
@@ -543,7 +723,7 @@ class Handler(VizHandler):
       if tool_calls: message["tool_calls"] = tool_calls
       try:
         self.send_data(json.dumps({**c, "object":"chat.completion",
-          "choices":[{"index":0, "message":message, "finish_reason":finish_reason}]}).encode())
+          "choices":[{"index":0, "message":message, "logprobs":None, "finish_reason":finish_reason}]}).encode())
       except (BrokenPipeError, ConnectionResetError): pass
 
 @dataclass
@@ -561,11 +741,12 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
   daemon_threads = True
   def __init__(self, server_address:tuple, model:Transformer|LLMRunner, model_name:str, tok:SimpleTokenizer, template:typing.Any,
                default_temp:float=0.0, default_top_p:float=1.0, default_top_k:int=0, default_min_p:float=0.0,
-               api_key:str|None=None, chat_template_kwargs:dict[str, typing.Any]|None=None,
+               default_max_tokens:int|None=None, api_key:str|None=None, chat_template_kwargs:dict[str, typing.Any]|None=None,
                n_slots:int|None=None, prefill_chunk:int=2048,
                mmproj:Qwen3VLVisionEncoder|None=None, image_pad_id:int|None=None):
     self.model, self.model_name, self.tok, self.template = model, model_name, tok, template
     self.default_temp, self.default_top_p, self.default_top_k, self.default_min_p = default_temp, default_top_p, default_top_k, default_min_p
+    self.default_max_tokens = default_max_tokens
     self.api_key = api_key
     self.chat_template_kwargs = dict(chat_template_kwargs or {})
     ms = getattr(model, "n_slots", 1)
@@ -576,7 +757,9 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     self.image_pad_id = (image_pad_id if image_pad_id is not None else
                          (getattr(tok, "_special_tokens", None) or getattr(tok, "special_tokens", None) or {}).get("<|image_pad|>", 248056))
     self.created = int(time.time())
+    self.system_fingerprint = f"fp_tinygrad_{self.created}"
     self.sse_ping_interval = float(os.environ.get("SSE_PING_INTERVAL", "15.0"))
+    self._slot_busy = [False] * self.n_slots
     self.waiting: queue.Queue[Request|None] = queue.Queue()
     super().__init__(server_address, Handler)
 
@@ -587,6 +770,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       self._serve_parallel()
       return
     while (req := self.waiting.get()) is not None:
+      self._slot_busy[0] = True
       try:
         if req.disconnected(): stderr_log(req.log_prefix + f"{colored('cancelled while queued', 'red')}\n")
         else:
@@ -594,11 +778,12 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       except Exception as e:
         traceback.print_exc()
         req.error = e
+      finally: self._slot_busy[0] = False
       req.out.put(None)
 
   def _serve_parallel(self):
     adapter = self.model if (hasattr(self.model, "attach") and hasattr(self.model, "decode")) else RunnerAdapter(self.model)
-    sched = Scheduler(adapter, prefill_chunk=self.prefill_chunk, is_end=self.tok.is_end)
+    sched = Scheduler(adapter, prefill_chunk=self.prefill_chunk, is_end=self.tok.is_end, prefill_zero=True)
     tracked: dict[Request, _ParallelReqMeta] = {}
     media_queue: list[Request] = []
     deferred_text: list[Request] = []
@@ -621,6 +806,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       sched.submit(req)
 
     def _run_media(req:Request) -> None:
+      self._slot_busy[0] = True
       try:
         if req.disconnected(): stderr_log(req.log_prefix + f"{colored('cancelled while queued', 'red')}\n")
         else:
@@ -628,16 +814,24 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       except Exception as e:
         traceback.print_exc()
         req.error = e
+      finally: self._slot_busy[0] = False
       req.out.put(None)
 
     def _check_tracked() -> None:
       now = time.perf_counter()
+      busy = set()
       for req, meta in list(tracked.items()):
         if meta.slot is None and req.state is not None and hasattr(req.state, "slot"):
           meta.slot = req.state.slot
           if meta.attach_t is None: meta.attach_t = now
         if meta.pt is None and (req.generated or req.done):
           meta.pt = now
+          pf_st = meta.attach_t if meta.attach_t is not None and meta.attach_t < now else meta.st
+          req.prompt_ms = (now - pf_st) * 1e3
+        if req.generated:
+          req.predicted_n = len(req.generated)
+          if meta.pt is not None: req.predicted_ms = (now - meta.pt) * 1e3
+        if not req.done and meta.slot is not None: busy.add(meta.slot)
         if not req.done and meta.stop_dec is not None and len(req.generated) > meta.stop_checked:
           for tid in req.generated[meta.stop_checked:]:
             meta.stop_tail += meta.stop_dec(tid)
@@ -663,6 +857,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
                      f"gen:{gen_tok_s:4.0f} tok/s  {colored('--', 'BLACK')}  "
                      f"out:{n:5d}  {colored('--', 'BLACK')}  {colored(total, 'red') if not finished else total}\n")
           if req.error is not None: traceback.print_exception(type(req.error), req.error, req.error.__traceback__)
+      for i in range(self.n_slots): self._slot_busy[i] = i in busy
       sched.pending = [r for r in sched.pending if not r.done]
       sched.filling = [r for r in sched.filling if not r.done]
       sched.decoding = [r for r in sched.decoding if not r.done]
@@ -741,11 +936,19 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     if images is not None: gen_kwargs["images"] = images
     try:
       for next_id in gen_model.generate(req.ids, **gen_kwargs):
-        if n == 0: stderr_log(f"prefill:{(prompt_tokens-cache_start_pos)/((pt:=time.perf_counter())-st):4.0f} tok/s  {colored('--', 'BLACK')}  ")
+        if n == 0:
+          pt = time.perf_counter()
+          req.prompt_ms = (pt - st) * 1e3
+          stderr_log(f"prefill:{(prompt_tokens-cache_start_pos)/max(pt-st, 1e-9):4.0f} tok/s  {colored('--', 'BLACK')}  ")
+        if req.max_tokens == 0:
+          req.finish_reason = "length"
+          break
         if self.tok.is_end(next_id): break
         if req.disconnected(): return
         yield next_id
         n += 1
+        req.predicted_n = n
+        req.predicted_ms = (time.perf_counter() - pt) * 1e3
         if stop_dec is not None:
           stop_tail += stop_dec(next_id)
           if any(s in stop_tail for s in req.stop): break
@@ -753,9 +956,18 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
         if req.max_tokens is not None and n >= req.max_tokens:
           req.finish_reason = "length"
           break
+      else:
+        if prompt_tokens + n == gen_model.max_context or (isinstance(gen_model, LLMRunner) and prompt_tokens + n >= gen_model.max_context):
+          req.finish_reason = "length"
       finished = not req.disconnected()
     finally:
       et = time.perf_counter()
+      if req.prompt_ms == 0.0: req.prompt_ms = (et - st) * 1e3
+      req.predicted_n = n
+      req.predicted_ms = (et - pt) * 1e3 if n > 0 else 0.0
+      mtp_stats = getattr(gen_model, "mtp_stats", None)
+      if isinstance(mtp_stats, dict) and mtp_stats.get("drafts", 0) > 0:
+        req.draft_n, req.draft_n_accepted = int(mtp_stats["drafts"]), int(mtp_stats.get("accepted", 0))
       total = f"total:{et-st:6.2f}s"
       stderr_log(f"gen:{n/(et-pt) if n > 1 else 0:4.0f} tok/s  {colored('--', 'BLACK')}  "
                  f"out:{n:5d}  {colored('--', 'BLACK')}  {colored(total, 'red') if not finished else total}\n")
