@@ -93,11 +93,13 @@ def linear_quant(packed:Tensor, x:Tensor, ggml_type:int, *, in_features:int, out
   out_f, in_f = out_features // groups, x_shard[-1]
   splits = in_features // in_f
   local_out = out_f // (ndev if ndev > 1 and w_axis == 0 and groups == 1 else 1)
+  tok_sh = groups == 1 and w_axis is None and x_axis is not None and x_axis < len(x_shape) - 1
   if (w_axis == 1) != (splits > 1) or (groups > 1 and (w_axis, x_axis) not in ((None, None), (0, len(x_shape) - 2))): return None
   x_in = xp.reshape(rows, groups, -1).permute(1, 0, 2).reshape(groups * rows, in_features) if groups > 1 else xp
-  out_axis = 0 if groups > 1 and x_axis is not None else None if w_axis is None else 1 - w_axis
+  out_axis = 0 if (groups > 1 and x_axis is not None) or tok_sh else None if w_axis is None else 1 - w_axis
   raw_bytes = int(prod(int(d) for d in packed.uop.max_shard_shape))
-  if groups == 1 and tokens % 16 == 0 and local_out % 16 == 0 and not (target[0] == 9 and target[1] < 4):
+  loc_tokens = tokens // ndev if tok_sh else tokens
+  if groups == 1 and loc_tokens % 16 == 0 and local_out % 16 == 0 and not (target[0] == 9 and target[1] < 4):
     arch = "cdna" if target[0] == 9 else "rdna4" if target[0] == 12 else "rdna3"
     out_shape = _shard_shape((splits * tokens, out_f), out_axis, ndev)
     x_f16 = x_in.half().reshape(out_shape[0], in_f).contiguous() if x_axis is None else x_in.half().contiguous()
@@ -106,7 +108,7 @@ def linear_quant(packed:Tensor, x:Tensor, ggml_type:int, *, in_features:int, out
     out = _run_kernel(f"{arch}_gemm_f16", out_shape, dev, packed, x_f16, _iq_lut(ggml_type, dev), vt,
                       axis=out_axis, qtype=ggml_type, m_blks=out_shape[0] // (mt * 16), m_tiles=mt, out_features=local_out, in_features=in_f,
                       raw_bytes=raw_bytes)
-  elif (groups == 1 and target == (9, 0, 0) and getenv("GFX900_GEMM", 1) and tokens % 16 == 0 and local_out >= 16
+  elif (groups == 1 and target == (9, 0, 0) and getenv("GFX900_GEMM", 1) and loc_tokens % 16 == 0 and local_out >= 16
         and ((ggml_type == 8 and in_f % 32 == 0) or (ggml_type == 14 and in_f % 256 == 0))):
     out_shape = _shard_shape((splits * tokens, out_f), out_axis, ndev)
     if x_in.dtype == dtypes.half and x_in.uop.has_buffer_identity(after_ok=True):

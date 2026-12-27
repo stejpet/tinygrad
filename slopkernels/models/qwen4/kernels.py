@@ -772,12 +772,19 @@ def qsa_scores_wmma(T_pad:int, H_i:int, D_i:int, N_p:int, kpool:int, K_pools:int
   return UOp.group(*sts).end(e_o, r_go, lane, wave_tot, nb, mb).sink(arg=KernelInfo(name="qwen4_qsa_scores_wmma", opts_to_apply=()))
 
 @functools.cache
-def qsa_indexer_topk(T_pad:int, N_p:int, kpool:int, K_pools:int, *, batched:bool=False) -> UOp:
+def qsa_indexer_topk(T_pad:int, N_p:int, kpool:int, K_pools:int, *, batched:bool=False, sel_group:int=1) -> UOp:
   assert 1 <= K_pools < 65536, f"qsa_indexer_topk requires 1 <= K_pools < 65536, got {K_pools}"
+  assert sel_group in (1, 2, 4) and (sel_group == 1 or (not batched and T_pad % sel_group == 0)), (
+    f"qsa_indexer_topk invalid sel_group={sel_group} for T_pad={T_pad} batched={batched}")
   # 3-pass 11-bit ILP-4 radix top-K (wave32 RDNA3/4) for fast 64k QSA pool selection.
+  # When sel_group > 1, launches T_pad // sel_group WGs, computes max finite score across each group of sel_group
+  # adjacent tokens over common completed pools p < (sp + t0 + 1) // kpool, and broadcasts top-K pool IDs to all rows in the group.
+  n_grp = T_pad // sel_group
   out_idx, scores = _p(0, (1, T_pad, K_pools), dtypes.int32), _p(1, (T_pad, N_p), dtypes.float32)
-  row, wave, lane = UOp.range(T_pad, 0, AxisType.GLOBAL), UOp.range(16, 1, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
+  row, wave, lane = UOp.range(n_grp, 0, AxisType.GLOBAL), UOp.range(16, 1, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
   tid = wave * 32 + lane
+  t0 = row * sel_group if sel_group > 1 else row
+  vt_t: UOp|None = None
   if batched:
     sp_max = _unbind(_v(2, "start_pos")).maximum(0)
     positions = _p(3, (T_pad,), dtypes.int32)
@@ -788,15 +795,21 @@ def qsa_indexer_topk(T_pad:int, N_p:int, kpool:int, K_pools:int, *, batched:bool
     vc_bound = (max_active_p > K_pools).where(max_active_p, 0)
   else:
     sp_t, vt_t = _unbind(_v(2, "start_pos")).maximum(0), _vtok(T_pad, 3)
-    active_p = ((sp_t + vt_t) // kpool).minimum(N_p)
-    n_cols = (active_p > K_pools).where(active_p, 0)
-    vc = (row < vt_t).where(n_cols, 0).cast(dtypes.weakint).minimum(N_p).maximum(0)
-    vc_bound = vc
+    if sel_group > 1:
+      n_comp_g = ((sp_t + t0 + 1) // kpool).minimum(N_p)
+      vc = ((t0 < vt_t) & (n_comp_g > K_pools)).where(n_comp_g, 0).cast(dtypes.weakint).minimum(N_p).maximum(0)
+      vc_bound = vc
+    else:
+      active_p = ((sp_t + vt_t) // kpool).minimum(N_p)
+      n_cols = (active_p > K_pools).where(active_p, 0)
+      vc = (row < vt_t).where(n_cols, 0).cast(dtypes.weakint).minimum(N_p).maximum(0)
+      vc_bound = vc
   k_u = UOp.const(K_pools, dtypes.uint32)
   need_sort, n_steps, n_steps1 = vc > K_pools, (vc_bound + 2047) // 2048, (vc_bound + 511) // 512
   hist, wsum, meta = (UOp.alloc(sh, dtypes.uint32, addrspace=AddrSpace.LOCAL) for sh in ((2048,), (16,), (2,)))
   sink_r, st = (UOp.alloc((n,), dtypes.uint32, addrspace=AddrSpace.REG) for n in (4, 3))
   out_1d, sc_1d = out_idx.base, scores.base
+  neg_inf = UOp.const(-math.inf, dtypes.float32)
   def u32(v:int) -> UOp: return UOp.const(v, dtypes.uint32)
   def atomic_add(ptr:UOp, val:UOp, en:UOp) -> UOp:
     return _nat("(({2}) ? __atomic_fetch_add(({0}), ({1}), __ATOMIC_RELAXED) : 0u)", dtypes.uint32, ptr, val, en, inline=False)
@@ -810,9 +823,20 @@ def qsa_indexer_topk(T_pad:int, N_p:int, kpool:int, K_pools:int, *, batched:bool
     u = u.eq(u32(0x80000000)).where(u32(0), u)
     key = (u >> 31).ne(u32(0)).where(u ^ u32(0xffffffff), u | u32(0x80000000))
     return key, in_b & u.ne(u32(0xff800000)) & ((u & u32(0x7fffffff)) <= u32(0x7f800000))
+  def load_score_u32(c:UOp) -> UOp:
+    if sel_group == 1: return sc_1d[(row * N_p + c).valid(c < vc)].load().bitcast(dtypes.uint32)
+    assert vt_t is not None
+    # Clamp ts to vt_t - 1 (all valid tokens in [t0, t0+sel_group-1] have valid scores for c < vc) -> eliminates per-sg predicate SGPRs!
+    vt_m1 = (vt_t - 1).maximum(0)
+    in_c = c < vc
+    mx = sc_1d[(t0.minimum(vt_m1) * N_p + c).valid(in_c)].load()
+    for sg in range(1, sel_group):
+      vs = sc_1d[((t0 + sg).minimum(vt_m1) * N_p + c).valid(in_c)].load()
+      mx = _fast_fmax(mx, vs)
+    return mx.bitcast(dtypes.uint32)
   def load_ilp4(step:UOp) -> list[tuple[UOp, UOp, UOp]]:
     cols = [tid + (step * 4 + j) * 512 for j in range(4)]
-    us = [sc_1d[(row * N_p + c).valid(c < vc)].load().bitcast(dtypes.uint32) for c in cols]
+    us = [load_score_u32(c) for c in cols]
     return [(cols[j], *to_kv(us[j], cols[j] < vc)) for j in range(4)]
 
   prev = UOp.group(st[0].store(need_sort.where(u32(0), u32(0x00800000))), st[1].store(need_sort.where(k_u, u32(0))),
@@ -858,13 +882,14 @@ def qsa_indexer_topk(T_pad:int, N_p:int, kpool:int, K_pools:int, *, batched:bool
   pos, off, gt_sts = sink_r.after(gb_st)[0].load(), u32(0), []
   for j, (col_e, _, _) in enumerate(egrp):
     p_j = pos + off
-    gt_sts.append(out_1d[(row * K_pools + p_j.cast(dtypes.weakint)).valid(is_gts[j] & (p_j < k_u))].store(col_e.cast(dtypes.int32)))
+    for sg in range(sel_group):
+      gt_sts.append(out_1d[((t0 + sg) * K_pools + p_j.cast(dtypes.weakint)).valid(is_gts[j] & (p_j < k_u))].store(col_e.cast(dtypes.int32)))
     if j < 3: off = off + is_gts[j].cast(dtypes.uint32)
   gt_done = UOp.group(*gt_sts).end(ce).barrier().end(r_gt)
 
   r_eq, ce_eq = UOp.range((p.eq(3) & rem_now.ne(u32(0))).cast(dtypes.weakint), 15), UOp.range(n_steps1, 17)
   col_q = tid + ce_eq * 512
-  key_q, valid_q = to_kv(sc_1d[(row * N_p + col_q).valid(col_q < vc)].load().bitcast(dtypes.uint32), col_q < vc)
+  key_q, valid_q = to_kv(load_score_u32(col_q), col_q < vc)
   is_eq = valid_q & key_q.eq(pref)
   eq_ex, eq_wtot = wscan(is_eq.cast(dtypes.uint32), 32)
   eq_s1 = wsum.after(gt_done, r_eq, ce_eq)[wave.valid(lane.eq(0))].store(eq_wtot).barrier()
@@ -872,18 +897,20 @@ def qsa_indexer_topk(T_pad:int, N_p:int, kpool:int, K_pools:int, *, batched:bool
   cur_eq = st.after(gt_done, r_eq, ce_eq)[2].load()
   ep_st = sink_r.after(eq_s1)[0].store(cur_eq + _ds_bpermute(wave.cast(dtypes.int32) << 2, eq_wex_all, inline=False) + eq_ex)
   eq_pos = sink_r.after(ep_st)[0].load()
-  eq_done = UOp.group(
-    out_1d[(row * K_pools + (k_u - rem_now + eq_pos).cast(dtypes.weakint)).valid(is_eq & (eq_pos < rem_now))].store(col_q.cast(dtypes.int32)),
-    st[2].store(cur_eq + eq_tot),
-  ).barrier().end(ce_eq, r_eq)
+  eq_sts = [out_1d[((t0 + sg) * K_pools + (k_u - rem_now + eq_pos).cast(dtypes.weakint)).valid(is_eq & (eq_pos < rem_now))].store(col_q.cast(dtypes.int32))
+            for sg in range(sel_group)]
+  eq_done = UOp.group(*eq_sts, st[2].store(cur_eq + eq_tot)).barrier().end(ce_eq, r_eq)
 
   em_done = UOp.group(p_rad, gt_done, eq_done).end(p)
   rem_fin = st.after(em_done)[1].load()
   cnt = (meta.after(em_done)[1].load() + st.after(em_done)[2].load().minimum(rem_fin)).cast(dtypes.weakint)
   ck = UOp.range((K_pools + 511) // 512, 16)
   j = tid + ck * 512
-  return out_1d.after(em_done)[(row * K_pools + j).valid((j >= cnt) & (j < K_pools))].store(UOp.const(-1, dtypes.int32)).end(
-    ck, lane, wave, row).sink(arg=KernelInfo(name="qwen4_qsa_topk", opts_to_apply=()))
+  out_after = out_1d.after(em_done)
+  fill_sts = [out_after[((t0 + sg) * K_pools + j).valid((j >= cnt) & (j < K_pools))].store(UOp.const(-1, dtypes.int32)) for sg in range(sel_group)]
+  kname = "qwen4_qsa_topk" + (f"_g{sel_group}" if sel_group > 1 else "")
+  return (fill_sts[0] if sel_group == 1 else UOp.group(*fill_sts)).end(
+    ck, lane, wave, row).sink(arg=KernelInfo(name=kname, opts_to_apply=()))
 
 @functools.cache
 def qsa_flash_partial(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:int, kpool:int, K_pools:int, N_p:int, C:int, split:bool) -> UOp:
@@ -2171,13 +2198,16 @@ def gfx900_qsa_flash_prefill_q8(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:int, k
 
 @functools.cache
 def gfx900_qsa_flash_sparse_prefill_q8(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:int, kpool:int, K_pools:int, N_p:int,
-                                       paged:bool=False, max_pages:int=4096) -> UOp:
+                                       paged:bool=False, max_pages:int=4096, sel_group:int=1) -> UOp:
   # Vega 10 Wave64 fast sparse QSA prefill (>2K context, split-tensor Q8_0 KV):
-  # - For 1 <= G <= 4 (e.g. B2b 3-way Q-head sharded G=3): 4-wave split-KV pool-batched register kernel:
-  #   ALL 4 waves active (0 idle waves!), 0 s_barriers in KV loop, 4-tok contiguous pool batching (1 sel+bt lookup / 4 toks),
-  #   Q held in VGPRs, scores/weights in SGPRs, 4.1 KiB LDS final 4-wave merge, 44 VGPRs (G=3, 5 WGs/CU = 20w/CU) / 53 VGPRs (G=4), 0 spills!
-  # - For 5 <= G <= 16 (e.g. unsharded G=8): 4-wave LDS-shared 16-tok K/V tile across all G Q heads (8x KV reuse), <=63 VGPRs, 0 spills.
+  # - When sel_group in (2, 4): 1 WG = 1 (h_kv, tok_group) -> sel_group x fewer WGs (256 WGs for H_kv=2,T=512,sg=4!) and
+  #   sel_group x less HBM2 KV traffic! All 4 waves share 16-tok K/V LDS tile (zero idle waves: sg=4 -> 1w/tok for G<=4;
+  #   sg=2 -> 2w/tok for G<=8) with exact per-token causal masking (slot_log <= sp + tok), <=64 VGPRs, 0 B spills, 0 flat ops.
+  # - When sel_group == 1 and 1 <= G <= 4: 4-wave split-KV pool-batched register kernel.
+  # - When sel_group == 1 and 5 <= G <= 16: 4-wave LDS-shared 16-tok K/V tile across all G Q heads.
   assert D_h == 256 and 1 <= G <= 16
+  assert sel_group in (1, 2, 4) and (sel_group == 1 or (T_pad % sel_group == 0 and ((sel_group == 4 and G <= 4) or (sel_group == 2 and G <= 8)))), (
+    f"invalid sel_group={sel_group} for G={G} T_pad={T_pad}")
   H = H_kv * G
   out = _p(0, (1, H, T_pad, D_h), dtypes.float32)
   q = _p(1, (1, H, T_pad, D_h), dtypes.half)
@@ -2186,11 +2216,195 @@ def gfx900_qsa_flash_sparse_prefill_q8(H_kv:int, G:int, D_h:int, T_pad:int, N_kv
   sel_pools = _p(4, (1, T_pad, K_pools), dtypes.int32)
   sp_v, vt_v = _v(5, "start_pos"), _vtok(T_pad, 6)
   block_tables = _p(7, (1, max_pages), dtypes.int32) if paged else None
-  bid, tid = UOp.range(H_kv * T_pad, 0, AxisType.GLOBAL), UOp.range(256, 1, AxisType.LOCAL)
   scale_l2 = math.log2(math.e) * (D_h ** -0.5)
   sp_cap = K_pools * kpool
   io = 1 if paged else 0
   bt_decl = "const int* _bt = (const int*)(@4@);" if paged else ""
+  if sel_group > 1:
+    n_grp = T_pad // sel_group
+    W_per_tok = 4 // sel_group
+    G_w = (G + W_per_tok - 1) // W_per_tok
+    Q_tot = sel_group * G
+    bid, tid = UOp.range(H_kv * n_grp, 0, AxisType.GLOBAL), UOp.range(256, 1, AxisType.LOCAL)
+    spf_xlate = (f"if (_ok) {{ int _lpg = _slot >> 6; if (_slot < 0 || _lpg >= {max_pages}) {{ _ok = 0; }} "
+                 f"else {{ _slot = (_bt[_lpg] << 6) | (_slot & 63); }} }}") if paged else ""
+    src = f"""({{ (void)(@{9 + io}@);
+      typedef decltype(__builtin_amdgcn_cvt_pkrtz(0.0f, 0.0f)) _h2;
+      typedef unsigned int _u4 __attribute__((ext_vector_type(4)));
+      const unsigned int* _q = (const unsigned int*)(@0@);
+      const unsigned int* _kv = (const unsigned int*)(@1@);
+      const unsigned short* _kvs = (const unsigned short*)(@2@);
+      const int* _sel = (const int*)(@3@);
+      {bt_decl}
+      float* _out = (float*)(@{4 + io}@);
+      int _bid = (int)(@{5 + io}@), _tid = (int)(@{6 + io}@), _sp = (int)(@{7 + io}@), _vtok = (int)(@{8 + io}@);
+      if (_sp < 0) _sp = 0;
+      if (_vtok > {T_pad}) _vtok = {T_pad};
+      int _grp = _bid % {n_grp}, _h_kv = _bid / {n_grp}, _t0 = _grp * {sel_group};
+      int _tok_base = (_t0 / 64) * 64;
+      int _max_tok = _tok_base + 63 < _vtok ? _tok_base + 63 : _vtok - 1;
+      int _max_comp = (_tok_base < _vtok) ? ((_sp + _max_tok + 1) / {max(kpool, 1)}) : 0;
+      _h2 _neg1152 = __builtin_bit_cast(_h2, 0xe480e480u);
+      if (_t0 < _vtok && _max_comp > {K_pools}) {{
+        __attribute__((shared)) unsigned int _ql[{Q_tot} * 128];
+        __attribute__((shared)) unsigned int _kvl[16 * 130];
+        __attribute__((shared)) unsigned int _pl[{Q_tot} * 16];
+        __attribute__((shared)) int _slot_lds[16];
+        __attribute__((shared)) float _ms[{Q_tot}];
+        __attribute__((shared)) float _lss[{Q_tot}];
+        if (_tid < {Q_tot}) {{ _ms[_tid] = -1e30f; _lss[_tid] = 0.0f; }}
+        int _qc = _tid & 31;
+        for (int _qg = _tid >> 5; _qg < {Q_tot}; _qg += 8) {{
+          int _qti = _qg / {G}, _qgi = _qg % {G};
+          int _qtok = _t0 + _qti;
+          int _qo = _qg * 128 + _qc * 4;
+          if (_qtok < _vtok) {{
+            _u4 _qv = *(const _u4*)(_q + ((long long)(_h_kv * {G} + _qgi) * {T_pad} + _qtok) * 128 + _qc * 4);
+            _ql[_qo+0]=_qv.x; _ql[_qo+1]=_qv.y; _ql[_qo+2]=_qv.z; _ql[_qo+3]=_qv.w;
+          }} else {{ _ql[_qo+0]=0u; _ql[_qo+1]=0u; _ql[_qo+2]=0u; _ql[_qo+3]=0u; }} }}
+        __builtin_amdgcn_s_barrier();
+        int _w = __builtin_amdgcn_readfirstlane(_tid >> 6), _l = _tid & 63, _lk = _l & 15, _ld = _l >> 4;
+        int _ti = _w / {W_per_tok}, _wh = _w % {W_per_tok};
+        int _tok = _t0 + _ti, _tok_ok = (_tok < _vtok), _qpos = _sp + _tok;
+        int _vr = _tid >> 4, _vc = _tid & 15, _vo = _vr * 130 + _vc * 8;
+        int _t_last = _t0 + {sel_group - 1};
+        if (_t_last >= _vtok) _t_last = _vtok - 1;
+        int _qpos_max = _sp + _t_last;
+        int _n_comp_g = (_sp + _t0 + 1) / {kpool};
+        int _use_sp = _n_comp_g > {K_pools};
+        int _n_tot = _use_sp ? ({sp_cap} + (_qpos_max + 1 - _n_comp_g * {kpool})) : (_qpos_max + 1);
+        const unsigned int* _kbase = _kv + (long long)_h_kv * {N_kv} * 64;
+        const unsigned int* _vbase = _kv + ((long long){H_kv} + _h_kv) * {N_kv} * 64;
+        const unsigned short* _ksbase = _kvs + (long long)_h_kv * {N_kv} * 8;
+        const unsigned short* _vsbase = _kvs + ((long long){H_kv} + _h_kv) * {N_kv} * 8;
+        const int* _sp_row = _sel + (long long)_t0 * {K_pools};
+        float _o[{G_w}][4];
+        _Pragma("unroll") for (int _gi = 0; _gi < {G_w}; ++_gi) {{
+          _o[_gi][0] = 0.0f; _o[_gi][1] = 0.0f; _o[_gi][2] = 0.0f; _o[_gi][3] = 0.0f; }}
+        _Pragma("unroll 1") for (int _jb = 0; _jb < _n_tot; _jb += 16) {{
+          int _j = _jb + _vr;
+          int _ok = (_j < _n_tot);
+          int _slot_log = _j;
+          if (_ok && _use_sp) {{
+            if (_j < {sp_cap}) {{
+              int _pi = _sp_row[_j / {kpool}];
+              if (_pi < 0 || _pi >= {N_p}) {{ _ok = 0; }}
+              else {{ _slot_log = _pi * {kpool} + (_j % {kpool}); }}
+            }} else {{ _slot_log = _n_comp_g * {kpool} + (_j - {sp_cap}); }} }}
+          if (_slot_log < 0 || _slot_log > _qpos_max) _ok = 0;
+          int _slot = _slot_log;
+          {spf_xlate}
+          if (_slot < 0 || _slot >= {N_kv}) _ok = 0;
+          if (_vc == 0) _slot_lds[_vr] = _ok ? _slot_log : -1;
+          if (_ok) {{
+            _u4 _ki = *(const _u4*)(_kbase + (long long)_slot * 64 + _vc * 4);
+            _Float16 _ksh = __builtin_bit_cast(_Float16, _ksbase[(long long)_slot * 8 + (_vc >> 1)]);
+            _h2 _ks2 = {{_ksh, _ksh}};
+            unsigned int _ww = _ki.x ^ 0x80808080u;
+            _kvl[_vo+0] = __builtin_bit_cast(unsigned int, (__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _ww, 0x05010500u)) + _neg1152) * _ks2);
+            _kvl[_vo+1] = __builtin_bit_cast(unsigned int, (__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _ww, 0x05030502u)) + _neg1152) * _ks2);
+            _ww = _ki.y ^ 0x80808080u;
+            _kvl[_vo+2] = __builtin_bit_cast(unsigned int, (__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _ww, 0x05010500u)) + _neg1152) * _ks2);
+            _kvl[_vo+3] = __builtin_bit_cast(unsigned int, (__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _ww, 0x05030502u)) + _neg1152) * _ks2);
+            _ww = _ki.z ^ 0x80808080u;
+            _kvl[_vo+4] = __builtin_bit_cast(unsigned int, (__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _ww, 0x05010500u)) + _neg1152) * _ks2);
+            _kvl[_vo+5] = __builtin_bit_cast(unsigned int, (__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _ww, 0x05030502u)) + _neg1152) * _ks2);
+            _ww = _ki.w ^ 0x80808080u;
+            _kvl[_vo+6] = __builtin_bit_cast(unsigned int, (__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _ww, 0x05010500u)) + _neg1152) * _ks2);
+            _kvl[_vo+7] = __builtin_bit_cast(unsigned int, (__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _ww, 0x05030502u)) + _neg1152) * _ks2);
+          }} else {{ _Pragma("unroll") for (int _i = 0; _i < 8; ++_i) _kvl[_vo+_i] = 0u; }}
+          _u4 _vi = _ok ? *(const _u4*)(_vbase + (long long)_slot * 64 + _vc * 4) : (_u4){{0u,0u,0u,0u}};
+          unsigned short _vs_u = _ok ? _vsbase[(long long)_slot * 8 + (_vc >> 1)] : (unsigned short)0;
+          __builtin_amdgcn_s_barrier();
+          int _sl_lk = _slot_lds[_lk];
+          int _ok_lk = (_sl_lk >= 0 && _sl_lk <= _qpos);
+          if (_tok_ok) {{
+            _Pragma("unroll") for (int _gi = 0; _gi < {G_w}; ++_gi) {{
+              int _g = _wh * {G_w} + _gi;
+              if (_g < {G}) {{
+                int _qg_id = _ti * {G} + _g;
+                float _dot = 0.0f;
+                _Pragma("unroll 1") for (int _c = 0; _c < 2; ++_c) {{
+                  _h2 _acc = __builtin_bit_cast(_h2, 0u);
+                  _Pragma("unroll 2") for (int _kk = 0; _kk < 16; ++_kk) {{
+                    int _d = (_c * 16 + _kk) * 4 + _ld;
+                    _acc = __builtin_elementwise_fma(__builtin_bit_cast(_h2, _ql[_qg_id * 128 + _d]),
+                                                     __builtin_bit_cast(_h2, _kvl[_lk * 130 + _d]), _acc); }}
+                  _dot += (float)_acc[0] + (float)_acc[1]; }}
+                _dot += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _dot), 0x401f));
+                {{ int _hi, _a = (_l ^ 32) << 2, _s = __builtin_bit_cast(int, _dot);
+                  __asm__ volatile("ds_bpermute_b32 %0, %1, %2\\n\\ts_waitcnt lgkmcnt(0)" : "=v"(_hi) : "v"(_a), "v"(_s));
+                  _dot += __builtin_bit_cast(float, _hi); }}
+                float _sv = _ok_lk ? (_dot * {scale_l2!r}f) : -1e30f;
+                float _ml = _sv, _tm;
+                _tm = __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _ml), 0x201f)); _ml = _tm > _ml ? _tm : _ml;
+                _tm = __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _ml), 0x101f)); _ml = _tm > _ml ? _tm : _ml;
+                _tm = __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _ml), 0x081f)); _ml = _tm > _ml ? _tm : _ml;
+                _tm = __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _ml), 0x041f)); _ml = _tm > _ml ? _tm : _ml;
+                float _m_old = _ms[_qg_id];
+                float _m_new = _ml > _m_old ? _ml : _m_old;
+                float _al = (_m_old > -1e29f) ? __builtin_amdgcn_exp2f(_m_old - _m_new) : 0.0f;
+                float _pv = (_sv > -1e29f) ? __builtin_amdgcn_exp2f(_sv - _m_new) : 0.0f;
+                float _sum = _pv;
+                _sum += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _sum), 0x201f));
+                _sum += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _sum), 0x101f));
+                _sum += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _sum), 0x081f));
+                _sum += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _sum), 0x041f));
+                if (_l == 0) {{ _lss[_qg_id] = _lss[_qg_id] * _al + _sum; _ms[_qg_id] = _m_new; }}
+                _o[_gi][0] *= _al; _o[_gi][1] *= _al; _o[_gi][2] *= _al; _o[_gi][3] *= _al;
+                if (_ld == 0) _pl[_qg_id * 16 + _lk] = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_pv, _pv)); __asm__ volatile("" ::: "memory"); }} }} }}
+          __builtin_amdgcn_s_barrier();
+          if (_ok) {{
+            _Float16 _vsh = __builtin_bit_cast(_Float16, _vs_u); _h2 _vs2 = {{_vsh, _vsh}};
+            unsigned int _ww = _vi.x ^ 0x80808080u;
+            _kvl[_vo+0] = __builtin_bit_cast(unsigned int, (__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _ww, 0x05010500u)) + _neg1152) * _vs2);
+            _kvl[_vo+1] = __builtin_bit_cast(unsigned int, (__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _ww, 0x05030502u)) + _neg1152) * _vs2);
+            _ww = _vi.y ^ 0x80808080u;
+            _kvl[_vo+2] = __builtin_bit_cast(unsigned int, (__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _ww, 0x05010500u)) + _neg1152) * _vs2);
+            _kvl[_vo+3] = __builtin_bit_cast(unsigned int, (__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _ww, 0x05030502u)) + _neg1152) * _vs2);
+            _ww = _vi.z ^ 0x80808080u;
+            _kvl[_vo+4] = __builtin_bit_cast(unsigned int, (__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _ww, 0x05010500u)) + _neg1152) * _vs2);
+            _kvl[_vo+5] = __builtin_bit_cast(unsigned int, (__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _ww, 0x05030502u)) + _neg1152) * _vs2);
+            _ww = _vi.w ^ 0x80808080u;
+            _kvl[_vo+6] = __builtin_bit_cast(unsigned int, (__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _ww, 0x05010500u)) + _neg1152) * _vs2);
+            _kvl[_vo+7] = __builtin_bit_cast(unsigned int, (__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _ww, 0x05030502u)) + _neg1152) * _vs2);
+          }} else {{ _Pragma("unroll") for (int _i = 0; _i < 8; ++_i) _kvl[_vo+_i] = 0u; }}
+          __builtin_amdgcn_s_barrier();
+          if (_tok_ok) {{
+            _Pragma("unroll") for (int _gi = 0; _gi < {G_w}; ++_gi) {{
+              int _g = _wh * {G_w} + _gi;
+              if (_g < {G}) {{
+                _h2 _oh0 = __builtin_bit_cast(_h2, 0u), _oh1 = __builtin_bit_cast(_h2, 0u);
+                int _pbase = (_ti * {G} + _g) * 16;
+                _Pragma("unroll 2") for (int _jj = 0; _jj < 16; ++_jj) {{
+                  _h2 _vv0 = __builtin_bit_cast(_h2, _kvl[_jj * 130 + _l * 2 + 0]);
+                  _h2 _vv1 = __builtin_bit_cast(_h2, _kvl[_jj * 130 + _l * 2 + 1]);
+                  _h2 _pb = __builtin_bit_cast(_h2, _pl[_pbase + _jj]);
+                  _oh0 = __builtin_elementwise_fma(_pb, _vv0, _oh0);
+                  _oh1 = __builtin_elementwise_fma(_pb, _vv1, _oh1); }}
+                _o[_gi][0] += (float)_oh0[0]; _o[_gi][1] += (float)_oh0[1];
+                _o[_gi][2] += (float)_oh1[0]; _o[_gi][3] += (float)_oh1[1];
+                __asm__ volatile("" ::: "memory"); }} }} }}
+          __builtin_amdgcn_s_barrier(); }}
+        if (_tok_ok) {{
+          _Pragma("unroll") for (int _gi = 0; _gi < {G_w}; ++_gi) {{
+            int _g = _wh * {G_w} + _gi;
+            if (_g < {G}) {{
+              float _lsf = _lss[_ti * {G} + _g];
+              float _inv = _lsf > 0.0f ? (1.0f / _lsf) : 0.0f;
+              float* _op = _out + ((long long)(_h_kv * {G} + _g) * {T_pad} + _tok) * 256 + _l * 4;
+              _op[0] = _o[_gi][0] * _inv; _op[1] = _o[_gi][1] * _inv;
+              _op[2] = _o[_gi][2] * _inv; _op[3] = _o[_gi][3] * _inv; }} }} }}
+      }}
+      0; }})"""
+    tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+    nat_args = (q[0,0,0,0], cache_kv[0,0,0,0,0], cache_kv_s[0,0,0,0,0], sel_pools[0,0,0],
+                *(() if not paged else (block_tables[0,0],)),
+                out[0,0,0,0], bid, tid, sp_v, vt_v, UOp.const(0.0, dtypes.half))
+    kname = f"gfx900_qsa_flash_sparse_prefill_q8_g{sel_group}" + ("_paged" if paged else "")
+    return tok_r[0].store(_g9_nat(src, *nat_args)).end(tid, bid).sink(
+      arg=_nat_ki(kname, (0,)))
+  bid, tid = UOp.range(H_kv * T_pad, 0, AxisType.GLOBAL), UOp.range(256, 1, AxisType.LOCAL)
   if G <= 4:
     # Fast 4-wave split-KV pool-batched register kernel (0 idle waves, 0 loop barriers, 4.1 KiB LDS merge)
     if kpool >= 4 and kpool % 4 == 0:
@@ -2423,6 +2637,7 @@ def gfx900_qsa_flash_sparse_prefill_q8(H_kv:int, G:int, D_h:int, T_pad:int, N_kv
             if (_pi < 0 || _pi >= {N_p}) {{ _ok = 0; }}
             else {{ _slot = _pi * {kpool} + (_j % {kpool}); }}
           }} else {{ _slot = _n_comp * {kpool} + (_j - {sp_cap}); }} }}
+        {spf_xlate}
         if (_slot < 0 || _slot >= {N_kv}) _ok = 0;
         if (_vc == 0) _vld[_vr] = _ok;
         if (_ok) {{
