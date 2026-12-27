@@ -1197,6 +1197,17 @@ def make_ple_writes(kv:dict, ple_entry:tuple[Tensor, tuple[int, ...], int]|None,
     out_pw.append(functools.partial(unwrap(ple.layer(i)).write_rows, table, max_context))
   return out_pw
 
+def _slop_models():
+  try: from slopkernels.models import check_supported, load_model
+  except ImportError as e: raise RuntimeError("SLOP=2 requires the optional slopkernels package (not included in wheels)") from e
+  return check_supported, load_model
+
+def prepare_model_weights(arch:str, kv:dict, weights:dict[str, Tensor]) -> None:
+  """Runs architecture-specific load-time weight preparation (e.g. qwen4exp SoA repack + F32/BF16 materialization) for --jit reload."""
+  if arch == "qwen4exp" and SLOP:
+    _, load_model = _slop_models()
+    load_model(arch, kv, weights, prepare_only=True)
+
 def load_gguf_weights(kv:dict, entries:dict[str, tuple[Tensor, tuple[int, ...], int]], *, shard:int=1,
                       pipeline:int|tuple[int, ...]=1, loras:list[tuple[pathlib.Path|str|Tensor, float]]|None=None,
                       keep_mtp:bool=False, keep_draft:bool=False) -> tuple[dict[str, Tensor], dict[str, LoraTensors], list[str], tuple[int, ...]]:
@@ -1398,8 +1409,7 @@ class Transformer(LLMRunner):
     load_model: Callable|None = None
     if SLOP == 2:
       assert draft is None, "SLOP=2 is not supported with draft"
-      try: from slopkernels.models import check_supported, load_model
-      except ImportError as e: raise RuntimeError("SLOP=2 requires the optional slopkernels package (not included in wheels)") from e
+      check_supported, load_model = _slop_models()
     # TODO: remove the need for copy to default device
     kv, entries = gguf if isinstance(gguf, tuple) else gguf_parse(gguf.to(None).realize() if isinstance(gguf, Tensor) else gguf)
     if draft is not None:

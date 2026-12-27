@@ -18,7 +18,11 @@ def check_supported(arch:str, device:str|tuple[str, ...]|None) -> None:
 
 def load_model(arch:str, kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_sizes:tuple[int, ...]|None=None,
                ple_entry:tuple[Tensor, tuple[int, ...], int]|None=None,
-               loras:dict[str, tuple[Tensor, Tensor, Tensor]]|None=None, mtp:int=0, n_slots:int=1) -> LLMRunner:
+               loras:dict[str, tuple[Tensor, Tensor, Tensor]]|None=None, mtp:int=0, n_slots:int=1,
+               prepare_only:bool=False) -> LLMRunner:
+  if prepare_only:
+    if arch == "qwen4exp": qwen4.prepare_weights(weights)
+    return None  # type: ignore[return-value]
   check_supported(arch, weights["token_embd.weight"].device)
   extra: dict = {}
   if ple_entry is not None: extra["ple_entry"] = ple_entry

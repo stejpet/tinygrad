@@ -3,7 +3,6 @@ import functools, math
 from typing import Callable
 from tinygrad import UOp
 from tinygrad.dtype import AddrSpace, DType, dtypes
-from tinygrad.helpers import getenv
 from tinygrad.uop.ops import AxisType, KernelInfo, Ops, ParamArg
 from slopkernels.src.amd import (LOG2E, WARP_SIZE, _amd_byte_perm, _amd_fdot2, _amd_load, _argmax_kernel, _fast_exp2,
                                  _lane_xor, _nat, _reg, _unbind, warp_reduce)
@@ -318,7 +317,7 @@ def _g9_nat(c_src:str, *args:UOp) -> UOp:
   return UOp.native(s, shape=(), dtype=dtypes.int32, fmt=True).call(*args, inline=False)
 
 @functools.cache
-def gfx900_q8_lds_gemv(out_features:int, in_features:int, raw_bytes:int, T_pad:int=1) -> UOp:
+def gfx900_q8_lds_gemv(out_features:int, in_features:int, raw_bytes:int, T_pad:int=1, ultra:bool=False) -> UOp:
   # Vega 10 ultra-decode Q8_0 GEMV:
   # - K=8192, N<=512, T=1..3: Zero-LDS 4-Wave Split-K (grid=Nx256, 48B LDS, 1 barrier, VGPR<=40 -> 6-8 WGs/CU, ZERO tail wave!)
   # - K=2048, N>=256, T=2..3: 8-wave/WG pipelined 2x-in-flight low-VGPR (VGPR=27, 4 WGs/CU*8w = 32w/CU, 2x occupancy!)
@@ -332,7 +331,6 @@ def gfx900_q8_lds_gemv(out_features:int, in_features:int, raw_bytes:int, T_pad:i
   raw, x = _p(1, (raw_bytes,), dtypes.uint8), _p(2, (1, T_pad, in_features), dtypes.float32)
   row_u16, row_b, lds_n, n_ch = (in_features // 32) * 17, (in_features // 32) * 34, in_features // 2, in_features // 16
   kname = "gfx900_q8_lds_gemv" if T_pad == 1 else f"gfx900_q8_lds_gemv_t{T_pad}"
-  ultra = bool(getenv("GFX900_Q8_ULTRA", 0))
 
   def _pipe_fma_step(si:int, t_pad:int, lds_stride:int, hn:int) -> str:
     return f"""{{
@@ -1681,7 +1679,7 @@ def logits_top_cands(padded_vocab:int, vocab_size:int, *, scale:float=1.0, softc
   return tok_r[0].store(call).end(*end_axes).sink(arg=_nat_ki(kname, (0,)))
 
 def _nat_ki(name:str, outs:tuple[int, ...]) -> KernelInfo:
-  return KernelInfo(name=name, opts_to_apply=(), outs=outs if getenv("GFX900_NAT_OUTS", 1) else None)
+  return KernelInfo(name=name, opts_to_apply=(), outs=outs)
 
 def _g9_interleaved_reduce(T_pad:int, lanes:int, arr:str) -> str:
   # Stage-interleaved Wave64/32/16 ds_swizzle (+ ds_bpermute for 64) across T_pad tokens:

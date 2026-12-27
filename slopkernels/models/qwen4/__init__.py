@@ -37,56 +37,12 @@ class _SlotBank:
     self.kvs, self.kv_scales, self.conv_states, self.rec_states = kvs, kv_scales, conv_states, rec_states
     self.kgs, self.kps, self.ple_tables, self.ple_states = kgs, kps, ple_tables, ple_states
 
-def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_sizes:tuple[int, ...]|None=None,
-          ple_entry:tuple[Tensor, tuple[int, ...], int]|None=None,
-          loras:dict[str, tuple[Tensor, Tensor, Tensor]]|None=None, mtp:int=0, n_slots:int=1) -> LLMRunner:
-  assert n_slots >= 1, f"n_slots must be at least 1, got {n_slots}"
-  loras = loras or {}
-  c, dev = Qwen4Config.from_kv(kv, weights, max_context), weights["token_embd.weight"].device
-  tgt = unwrap(ops.amd_target(dev))
-  arch = tgt[0]
-  ndev, sharded = (len(dev), True) if isinstance(dev, tuple) else (1, False)
-  mtp_blk = c.n_blk
-  has_mtp = (mtp > 0 and n_slots == 1 and f"blk.{mtp_blk}.nextn.eh_proj.weight" in weights)
-  max_draft = min(int(mtp), 2) if has_mtp else 0
-  if has_mtp:
-    weights = {k: v for k, v in weights.items() if not k.startswith("blk.") or int(k.split(".")[1]) <= mtp_blk}
-  else:
-    weights = {k: v for k, v in weights.items() if not k.startswith("nextn.") and (not k.startswith("blk.") or int(k.split(".")[1]) < c.n_blk)}
-  layer_devs = [weights[f"blk.{i}.hc_attn_norm.weight"].device for i in range(c.n_blk)]
-  out_dev = weights["output.weight"].device
-  out_dev0 = out_dev[0] if isinstance(out_dev, tuple) else out_dev
-  unique_devs = list(dict.fromkeys([dev, *layer_devs, out_dev]))
-  amd_pipe = not sharded and len(unique_devs) > 1 and all(isinstance(d, str) and d.split(":")[0] in ("AMD", "NULL") for d in unique_devs)
-  attn_i = next((i for i in range(c.n_blk) if not c.ssm_layers[i]), None)
-  ssm_i = next((i for i in range(c.n_blk) if c.ssm_layers[i]), None)
-  attn_sh = sharded and attn_i is not None and weights[f"blk.{attn_i}.attn_q.weight"].uop.axis is not None
-  gdn_sh = sharded and ssm_i is not None and weights[f"blk.{ssm_i}.attn_qkv_gate.weight"].uop.axis is not None
-  shexp_sh = sharded and weights["blk.0.ffn_gate_shexp.weight"].uop.axis is not None
-  # may exceed c.n_kv_heads when from_gguf repeats K/V weights for shard > n_kv_heads
-  n_kv = int(weights[f"blk.{attn_i}.attn_k.weight"].shape[0]) // c.head_dim if attn_i is not None else c.n_kv_heads
-  h_loc, kv_loc = c.n_heads // (ndev if attn_sh else 1), n_kv // (ndev if attn_sh else 1)
-  n_v_gdn = int(weights[f"blk.{ssm_i}.ssm_a"].uop.max_shard_shape[0]) if gdn_sh else c.n_v_heads
-  n_k_gdn = n_v_gdn // (c.n_v_heads // c.n_k_heads) if gdn_sh else c.n_k_heads
-  qd_loc, vd_loc = n_k_gdn * c.head_k_dim, n_v_gdn * c.head_v_dim
-  conv_ch_loc, C_hc, R_hc, D = 2 * qd_loc + vd_loc, c.hc_count, c.hc_low_rank, c.dim
-  num_experts = int(weights["blk.0.ffn_gate_inp.weight"].shape[0])
-  shared_expert_dim = int(weights["blk.0.ffn_gate_shexp.weight"].shape[0])
-  use_idx, kp_i, K_pools = c.max_context > c.indexer_top_k, c.indexer_kpool, c.indexer_top_k // c.indexer_kpool
-
-  if tgt == (9, 0, 0):
-    # Multi-GPU B2b (TP/EP): cap default prefill chunk at 256 to avoid 3-GPU simultaneous 1024-tok power transients (override via PREFILL_CS)
-    if ndev > 1:
-      default_cs: tuple[int, ...]|None = (64, 256) if c.max_context >= 256 else None
-    else:
-      default_cs = (64, 256, 512, 1024) if c.max_context >= 1024 else ((64, 256, 512) if c.max_context >= 512 else None)
-  else:
-    default_cs = (64, 256, 1024) if c.max_context >= 1024 else ((64, 256) if c.max_context >= 512 else None)
-  cs_list, flen, max_phys = prefill_sizes(c.max_context, chunk_sizes if chunk_sizes is not None else default_cs)
-  max_cs = max(cs_list, default=1)
-  N_kg = round_up(c.max_context, kp_i)
-  N_pools, f_len = N_kg // kp_i, max(flen, N_kg)
-
+def prepare_weights(weights:dict[str, Tensor], *, all_blks:list[int]|None=None) -> tuple[dict, dict, set[str]]:
+  """Load-time weight preparation shared by qwen4.build() and --jit reload:
+  optional in-place gfx900 Q6_K SoA repack + unquantized F32/BF16 buffer materialization."""
+  dev = weights["token_embd.weight"].device
+  sharded = isinstance(dev, tuple)
+  tgt = ops.amd_target(dev[0] if isinstance(dev, tuple) else dev)
   packed = packed_weights(weights)
   moe_packed = {k: fp for k, w in weights.items() if w.ndim == 3 and (fp := find_packed(w, int(w.shape[-1]))) is not None}
   # Load-time on-GPU 4-plane SoA repack for gfx900 Q6_K MoE weights (0 B permanent VRAM via bounded reusable scratch).
@@ -97,7 +53,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   soa_prefixes: set[str] = set()
   if tgt == (9, 0, 0) and not sharded:
     repack_jobs: dict[str, list[tuple[Tensor, int, int, int, bool]]] = {}
-    all_blks = list(range(c.n_blk)) + ([mtp_blk] if has_mtp else [])
+    if all_blks is None:
+      all_blks = sorted({int(k.split(".")[1]) for k in weights if k.startswith("blk.") and k.split(".")[1].isdigit()})
     for bi in all_blks:
       p_i = f"blk.{bi}."
       ks_i = (p_i + "ffn_gate_exps.weight", p_i + "ffn_up_exps.weight", p_i + "ffn_down_exps.weight")
@@ -167,6 +124,59 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         mat_weights.append(w)
       weights[k] = w
   if mat_weights: Tensor.realize(*mat_weights)
+  return packed, moe_packed, soa_prefixes
+
+def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_sizes:tuple[int, ...]|None=None,
+          ple_entry:tuple[Tensor, tuple[int, ...], int]|None=None,
+          loras:dict[str, tuple[Tensor, Tensor, Tensor]]|None=None, mtp:int=0, n_slots:int=1) -> LLMRunner:
+  assert n_slots >= 1, f"n_slots must be at least 1, got {n_slots}"
+  loras = loras or {}
+  c, dev = Qwen4Config.from_kv(kv, weights, max_context), weights["token_embd.weight"].device
+  tgt = unwrap(ops.amd_target(dev))
+  arch = tgt[0]
+  ndev, sharded = (len(dev), True) if isinstance(dev, tuple) else (1, False)
+  mtp_blk = c.n_blk
+  has_mtp = (mtp > 0 and n_slots == 1 and f"blk.{mtp_blk}.nextn.eh_proj.weight" in weights)
+  max_draft = min(int(mtp), 2) if has_mtp else 0
+  if has_mtp:
+    weights = {k: v for k, v in weights.items() if not k.startswith("blk.") or int(k.split(".")[1]) <= mtp_blk}
+  else:
+    weights = {k: v for k, v in weights.items() if not k.startswith("nextn.") and (not k.startswith("blk.") or int(k.split(".")[1]) < c.n_blk)}
+  layer_devs = [weights[f"blk.{i}.hc_attn_norm.weight"].device for i in range(c.n_blk)]
+  out_dev = weights["output.weight"].device
+  out_dev0 = out_dev[0] if isinstance(out_dev, tuple) else out_dev
+  unique_devs = list(dict.fromkeys([dev, *layer_devs, out_dev]))
+  amd_pipe = not sharded and len(unique_devs) > 1 and all(isinstance(d, str) and d.split(":")[0] in ("AMD", "NULL") for d in unique_devs)
+  attn_i = next((i for i in range(c.n_blk) if not c.ssm_layers[i]), None)
+  ssm_i = next((i for i in range(c.n_blk) if c.ssm_layers[i]), None)
+  attn_sh = sharded and attn_i is not None and weights[f"blk.{attn_i}.attn_q.weight"].uop.axis is not None
+  gdn_sh = sharded and ssm_i is not None and weights[f"blk.{ssm_i}.attn_qkv_gate.weight"].uop.axis is not None
+  shexp_sh = sharded and weights["blk.0.ffn_gate_shexp.weight"].uop.axis is not None
+  # may exceed c.n_kv_heads when from_gguf repeats K/V weights for shard > n_kv_heads
+  n_kv = int(weights[f"blk.{attn_i}.attn_k.weight"].shape[0]) // c.head_dim if attn_i is not None else c.n_kv_heads
+  h_loc, kv_loc = c.n_heads // (ndev if attn_sh else 1), n_kv // (ndev if attn_sh else 1)
+  n_v_gdn = int(weights[f"blk.{ssm_i}.ssm_a"].uop.max_shard_shape[0]) if gdn_sh else c.n_v_heads
+  n_k_gdn = n_v_gdn // (c.n_v_heads // c.n_k_heads) if gdn_sh else c.n_k_heads
+  qd_loc, vd_loc = n_k_gdn * c.head_k_dim, n_v_gdn * c.head_v_dim
+  conv_ch_loc, C_hc, R_hc, D = 2 * qd_loc + vd_loc, c.hc_count, c.hc_low_rank, c.dim
+  num_experts = int(weights["blk.0.ffn_gate_inp.weight"].shape[0])
+  shared_expert_dim = int(weights["blk.0.ffn_gate_shexp.weight"].shape[0])
+  use_idx, kp_i, K_pools = c.max_context > c.indexer_top_k, c.indexer_kpool, c.indexer_top_k // c.indexer_kpool
+
+  if tgt == (9, 0, 0):
+    # Multi-GPU B2b (TP/EP): cap default prefill chunk at 256 to avoid 3-GPU simultaneous 1024-tok power transients (override via PREFILL_CS)
+    if ndev > 1:
+      default_cs: tuple[int, ...]|None = (64, 256) if c.max_context >= 256 else None
+    else:
+      default_cs = (64, 256, 512, 1024) if c.max_context >= 1024 else ((64, 256, 512) if c.max_context >= 512 else None)
+  else:
+    default_cs = (64, 256, 1024) if c.max_context >= 1024 else ((64, 256) if c.max_context >= 512 else None)
+  cs_list, flen, max_phys = prefill_sizes(c.max_context, chunk_sizes if chunk_sizes is not None else default_cs)
+  max_cs = max(cs_list, default=1)
+  N_kg = round_up(c.max_context, kp_i)
+  N_pools, f_len = N_kg // kp_i, max(flen, N_kg)
+
+  packed, moe_packed, soa_prefixes = prepare_weights(weights, all_blks=list(range(c.n_blk)) + ([mtp_blk] if has_mtp else []))
   _lin_base = make_lin(weights, packed)
   def _lin(key:str, x:Tensor, valid_tokens:int|UOp|None=None, reduce:bool=True) -> Tensor:
     out: Tensor|None = None
@@ -179,7 +189,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
           rb = int(prod(int(d0) for d0 in p[1].uop.max_shard_shape))
           xf = x if x.dtype == dtypes.float32 else x.float()
           ax_o = 0 if p[4] == 1 else (2 if p[4] == 0 else None)
-          out = ops.run_uop(K.gfx900_q8_lds_gemv(out_loc, in_loc, rb, T_x),
+          out = ops.run_uop(K.gfx900_q8_lds_gemv(out_loc, in_loc, rb, T_x, ultra=bool(getenv("GFX900_Q8_ULTRA", 0))),
                             (_alloc((1, T_x, out_loc), ax=ax_o, d=p[1].device),), p[1], xf)[0]
           if p[4] == 1:
             out = out.reshape(ndev, 1, T_x, out_loc)
@@ -367,7 +377,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       if T_pad in (1, 2, 3) and up_k not in loras and (pu := q8_up.get(up_k)) is not None and R_hc % 32 == 0:
         rb = int(prod(int(d0) for d0 in pu[1].uop.max_shard_shape))
         if tgt == (9, 0, 0) and C_hc == 4 and R_hc == 256 and down_in.dtype == dtypes.float32 and xn.dtype == dtypes.float32 and getenv("GFX900_FAST_DEC", 1):
-          k_up = QK.gfx900_hc_up_mix_q8(C_hc, D, R_hc, int(down_in.shape[-1]), rb, di_dt=down_in.dtype, xn_dt=xn.dtype, T_pad=T_pad)
+          k_up = QK.gfx900_hc_up_mix_q8(C_hc, D, R_hc, int(down_in.shape[-1]), rb, di_dt=down_in.dtype, xn_dt=xn.dtype, T_pad=T_pad, ultra=bool(getenv("GFX900_HC_UP_ULTRA", 1)))
           return ops.run_uop(k_up, (_alloc((1, T_pad, D), d=d),), pu[1], down_in, xn)[0], inj_out
         if T_pad == 1:
           k_up = QK.hc_up_mix_q8(C_hc, D, R_hc, int(down_in.shape[-1]), rb, di_dt=down_in.dtype, xn_dt=xn.dtype)
@@ -939,12 +949,12 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       lr_o = loras.get("output.weight")
       if po[4] is None:
         v_d = min(round_up(draft_vocab, 256), c.vocab_size)
-        lg_3d = ops.run_uop(K.gfx900_q8_lds_gemv(v_d, po[2], rb_o, 1), (_alloc((1, 1, v_d), d=out_dev),), po[1], h_head)[0]
+        lg_3d = ops.run_uop(K.gfx900_q8_lds_gemv(v_d, po[2], rb_o, 1, ultra=bool(getenv("GFX900_Q8_ULTRA", 0))), (_alloc((1, 1, v_d), d=out_dev),), po[1], h_head)[0]
         if lr_o is not None: lg_3d = apply_lora(h_head, lg_3d, (lr_o[0], lr_o[1][:, :v_d], lr_o[2]))
         return sample(lg_3d[:, 0].float(), temp_d, v_d)
       v_loc = po[3] // ndev
       v_loc_d = min(round_up((draft_vocab + ndev - 1) // ndev, 256), v_loc)
-      lg_3d = ops.run_uop(K.gfx900_q8_lds_gemv(v_loc_d, po[2], rb_o, 1), (_alloc((1, 1, v_loc_d), ax=2, d=out_dev),), po[1], h_head)[0]
+      lg_3d = ops.run_uop(K.gfx900_q8_lds_gemv(v_loc_d, po[2], rb_o, 1, ultra=bool(getenv("GFX900_Q8_ULTRA", 0))), (_alloc((1, 1, v_loc_d), ax=2, d=out_dev),), po[1], h_head)[0]
       if lr_o is not None:
         r_tot = int(lr_o[1].shape[0])
         bt_sub = lr_o[1].reshape(r_tot, ndev, v_loc)[:, :, :v_loc_d].reshape(r_tot, ndev * v_loc_d)
@@ -975,7 +985,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         rb_eh = int(prod(int(d0) for d0 in p_eh[1].uop.max_shard_shape))
         eh_f = eh_in if eh_in.dtype == dtypes.float32 else eh_in.float()
         ax_o = 0 if p_eh[4] == 1 else (2 if p_eh[4] == 0 else None)
-        eh_out = ops.run_uop(K.gfx900_q8_lds_gemv(out_loc, 4096, rb_eh, T_pad_d * C_hc),
+        eh_out = ops.run_uop(K.gfx900_q8_lds_gemv(out_loc, 4096, rb_eh, T_pad_d * C_hc, ultra=True),
                              (_alloc((1, T_pad_d * C_hc, out_loc), ax=ax_o, d=p_eh[1].device),), p_eh[1], eh_f)[0]
         if p_eh[4] == 1: eh_out = eh_out.reshape(ndev, 1, T_pad_d * C_hc, out_loc).sum(0)
       else:

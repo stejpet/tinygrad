@@ -7,7 +7,7 @@ from tinygrad.uop.ops import UOp, Ops
 from tinygrad.helpers import DEBUG, Timing, GlobalCounters, Context, ContextVar, fetch, profile_marker, getenv, round_up, unwrap
 from tinygrad.llm.gguf import gguf_copy, gguf_parse, GGUFPackedTable
 from tinygrad.llm.lora import parse_lora_specs
-from tinygrad.llm.model import PLEConfig, Transformer, load_gguf_weights, make_ple_writes
+from tinygrad.llm.model import PLEConfig, Transformer, load_gguf_weights, make_ple_writes, prepare_model_weights
 from tinygrad.llm.runner import LLMRunner, MTPBundle, _clone_jit, _clone_slot_jits
 from tinygrad.llm.tokenizer import SimpleTokenizer
 if TYPE_CHECKING:
@@ -153,6 +153,8 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
     pipe_splits = tuple(ext.get("pipe_splits") or ())
     state_dict, lora_map, _, _ = load_gguf_weights(kv, entries, shard=shard, pipeline=pipe_splits if len(pipe_splits) > 1 else 1,
                                                    loras=loras or None, keep_mtp=ext.get("mtp") is not None)
+    if ext.get("arch") == "qwen4exp":
+      prepare_model_weights("qwen4exp", kv, state_dict)
     weight_dict = dict(state_dict)
     for k, (a, bt, sc) in lora_map.items():
       weight_dict[f"__lora__.{k}.a"], weight_dict[f"__lora__.{k}.bt"], weight_dict[f"__lora__.{k}.s"] = a, bt, sc

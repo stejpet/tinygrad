@@ -1,6 +1,5 @@
 from __future__ import annotations
 import math
-from tinygrad.helpers import getenv
 from slopkernels.models.kernels import _g9_nat, _nat_ki
 import functools, math
 from tinygrad import UOp
@@ -1048,7 +1047,7 @@ def qsa_flash_wmma(H_kv:int, G:int, D_h:int, T_pad:int, N_kv:int, kpool:int, K_p
     d_o, g_o, lane, wave_tot, h_kv, tok_raw).sink(arg=KernelInfo(name="qwen4_qsa_flash_wmma", opts_to_apply=()))
 
 @functools.cache
-def gfx900_hc_up_mix_q8(C:int, D:int, R:int, di_w:int, raw_bytes:int, *, di_dt:DType, xn_dt:DType, T_pad:int=1) -> UOp:
+def gfx900_hc_up_mix_q8(C:int, D:int, R:int, di_w:int, raw_bytes:int, *, di_dt:DType, xn_dt:DType, T_pad:int=1, ultra:bool=True) -> UOp:
   # Vega 10 Wave64 v_pk_fma_f16 hc_up_mix_q8:
   # Ultra path (GFX900_HC_UP_ULTRA=1): 1 d-col/wave64 (all C=4 channels in parallel across 64 lanes, 4 waves/WG = 512 WGs),
   # eliminates the c=0..3 serial loop and cuts 16 ds_swizzles -> 4 + 1 ds_swizzle(0x401f) + 1 ds_bpermute_b32, 28-40 waves/CU, 0 B spills!
@@ -1056,7 +1055,7 @@ def gfx900_hc_up_mix_q8(C:int, D:int, R:int, di_w:int, raw_bytes:int, *, di_dt:D
   out, raw = _p(0, (1, T_pad, D), dtypes.float32), _p(1, (raw_bytes,), dtypes.uint8)
   di, xn = _p(2, (1, T_pad, di_w), di_dt), _p(3, (1, T_pad, C * D), xn_dt)
   kname = "gfx900_hc_up_mix_q8" if T_pad == 1 else f"gfx900_hc_up_mix_q8_t{T_pad}"
-  if getenv("GFX900_HC_UP_ULTRA", 1):
+  if ultra:
     n_waves = 4
     bid, tid = UOp.range(D // n_waves, 0, AxisType.GLOBAL), UOp.range(n_waves * 64, 1, AxisType.LOCAL)
     if T_pad == 1:

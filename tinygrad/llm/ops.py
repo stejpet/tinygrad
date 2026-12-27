@@ -50,6 +50,8 @@ def _get_kernel(name:str, **params:int|float) -> UOp|None:
   return u.specialize(**params)
 
 def run_uop(kern:UOp, outs:tuple[UOp|Tensor, ...], *args:Tensor|UOp|int) -> tuple[Tensor, ...]:
+  if kern.op is Ops.SINK and kern.arg is not None and getattr(kern.arg, "outs", None) is not None and not getenv("GFX900_NAT_OUTS", 1):
+    kern = kern.replace(arg=replace(kern.arg, outs=None))
   if kern.op is Ops.SINK and kern.arg is None:
     kern = kern.substitute({b: b.replace(src=b.src[:1] + UOp.device_range_src(outs[0].device), arg=replace(b.arg, device=outs[0].device))
                             for b in kern.toposort() if b.op is Ops.ALLOC and b.arg.device is None})
