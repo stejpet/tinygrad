@@ -4,7 +4,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from tinygrad import Context, Device, Tensor, UOp, dtypes
 from tinygrad.dtype import least_upper_dtype
-from tinygrad.helpers import SLOP, ceildiv, getenv, prod
+from tinygrad.helpers import SCACHE, SLOP, ceildiv, getenv, prod, srccache_get, srccache_put
 from tinygrad.llm.gguf import QUANT_SIZES
 from tinygrad.renderer.cstyle import HIPRenderer
 from tinygrad.uop.ops import Ops, resolve
@@ -42,7 +42,12 @@ def _load_kernel(name:str) -> UOp|None:
 
 @functools.cache
 def _get_kernel(name:str, **params:int|float) -> UOp|None:
-  return None if (u := _load_kernel(name)) is None else u.specialize(**params)
+  if (u := _load_kernel(name)) is None: return None
+  if SCACHE >= 2:
+    key = {"k": u.key + repr((name, sorted(params.items()))).encode()}
+    if (hit := srccache_get("llm_kernel_cache", key)) is not None: return hit
+    return srccache_put("llm_kernel_cache", key, u.specialize(**params))
+  return u.specialize(**params)
 
 def run_uop(kern:UOp, outs:tuple[UOp|Tensor, ...], *args:Tensor|UOp|int) -> tuple[Tensor, ...]:
   if kern.op is Ops.SINK and kern.arg is None:

@@ -7,8 +7,8 @@ from tinygrad.uop.ops import UOp, Ops
 from tinygrad.helpers import DEBUG, Timing, GlobalCounters, Context, ContextVar, fetch, profile_marker, getenv, round_up, unwrap
 from tinygrad.llm.gguf import gguf_copy, gguf_parse, GGUFPackedTable
 from tinygrad.llm.lora import parse_lora_specs
-from tinygrad.llm.model import PLEConfig, Transformer
-from tinygrad.llm.runner import LLMRunner
+from tinygrad.llm.model import PLEConfig, Transformer, load_gguf_weights, make_ple_writes
+from tinygrad.llm.runner import LLMRunner, MTPBundle, _clone_jit, _clone_slot_jits
 from tinygrad.llm.tokenizer import SimpleTokenizer
 if TYPE_CHECKING:
   import jinja2
@@ -70,6 +70,174 @@ class FallbackTemplate:
       elif content is not None: raise RuntimeError(f"unknown content type: {type(content)}")
       out += self.end_turn()
     return out + self.role("assistant") if add_generation_prompt else out
+
+def _weight_buffer_refs(weights:dict[str, Tensor]) -> dict[str, Tensor]:
+  seen: set[UOp] = set()
+  out: dict[str, Tensor] = {}
+  for k in sorted(weights):
+    idx = 0
+    for u in weights[k].uop.toposort():
+      if u.op is Ops.BUFFER and u not in seen:
+        seen.add(u)
+        out[k if idx == 0 else f"{k}#{idx}"] = Tensor(u)
+        idx += 1
+  return out
+
+def export_llm_jit(model:LLMRunner, fn:str, refs:dict[str, Any], *, arch:str="", pipe_splits:tuple[int, ...]=(), has_loras:bool=False) -> None:
+  """Exports captured LLMRunner JITs (single-device, pipeline, pipe_stage_jits, MTP, multi-slot) to `fn`."""
+  sr0 = model.slot_runners[0]
+  caches = [Tensor(u.storage_base) for u in model.caches]
+  jits: dict[str, Any] = {str(cs): jit for cs, jit in sr0.jits.items() if jit.captured is not None}
+  if model.spec_jit is not None and model.spec_jit.captured is not None: jits["spec"] = model.spec_jit
+  pipe_s_meta: dict[str, list[int]] = {}
+  for cs, mb_list in sr0._pipe_stage_jits.items():
+    if mb_list and all(sj.captured is not None for sj in mb_list[0]):
+      pipe_s_meta[str(cs)] = [len(mb_list), len(mb_list[0])]
+      for st, sj in enumerate(mb_list[0]): jits[f"pipe_s:{cs}:{st}"] = sj
+  pipe_j_meta: dict[str, int] = {}
+  for cs, pj_list in sr0._pipe_jits.items():
+    if pj_list and pj_list[0].captured is not None:
+      pipe_j_meta[str(cs)] = len(pj_list)
+      jits[f"pipe:{cs}"] = pj_list[0]
+  mtp_meta: dict[str, Any]|None = None
+  if sr0.mtp is not None:
+    mtp = sr0.mtp
+    for k, dj in mtp.draft_jits.items():
+      if dj.captured is not None: jits[f"mtp:draft:{k}"] = dj
+    if mtp.draft_chain_jit is not None and mtp.draft_chain_jit.captured is not None: jits["mtp:draft_chain"] = mtp.draft_chain_jit
+    if mtp.draft2_jits is not None:
+      for k, d2j in mtp.draft2_jits.items():
+        if d2j.captured is not None: jits[f"mtp:draft2:{k}"] = d2j
+    for T_v, vj in mtp.verify_jits.items():
+      if vj.captured is not None: jits[f"mtp:verify:{T_v}"] = vj
+    for s, rj in mtp.rollback_jits.items():
+      if rj.captured is not None: jits[f"mtp:rollback:{s}"] = rj
+    for s, sj in mtp.sync_pending_jits.items():
+      if sj.captured is not None: jits[f"mtp:sync:{s}"] = sj
+    mtp_meta = {"max_draft": mtp.max_draft, "tok_dev": mtp.tok_dev}
+  for sids, bj in model.batch_decode_jits.items():
+    if bj.captured is not None: jits[f"batch:{'_'.join(map(str, sids))}"] = bj
+
+  n_slots = model.n_slots
+  sr0_caches = [t.uop.storage_base for t in sr0._cache_tensors] if sr0._cache_tensors else [u.storage_base for u in sr0.caches]
+  caches_per_slot = len(sr0_caches)
+  cache_idx = {b: i for i, b in enumerate(sr0_caches)}
+  rec_indices = [cache_idx[t.uop.storage_base] for t in (sr0._recurrent_states or []) if t.uop.storage_base in cache_idx]
+  metadata: dict[str, str] = {"llm": str((model.max_context, model.n_draft, [(t.shape, t.dtype.name, t.device) for t in caches]))}
+  use_ext = bool(pipe_splits or pipe_s_meta or pipe_j_meta or mtp_meta is not None or n_slots > 1 or has_loras or arch == "qwen4exp")
+  if use_ext:
+    metadata["llm_ext"] = json.dumps({
+      "arch": arch, "pipe_splits": list(pipe_splits), "pipe_stages": sr0._pipe_stages, "pipe_out_dev": sr0._pipe_out_dev,
+      "n_slots": n_slots, "caches_per_slot": caches_per_slot, "rec_indices": rec_indices,
+      "pipe_s": pipe_s_meta, "pipe_j": pipe_j_meta, "mtp": mtp_meta, "has_loras": has_loras,
+      "use_weight_refs": bool(pipe_splits or has_loras or arch == "qwen4exp"),
+    })
+  save_refs = {**refs, "caches": caches}
+  if use_ext and (pipe_splits or has_loras or arch == "qwen4exp") and isinstance(getattr(model, "weights", None), dict) and model.weights:
+    save_refs["w"] = _weight_buffer_refs(model.weights)
+  return jit_save(jits, fn, metadata, refs=save_refs)
+
+def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, tuple[int, ...], int]], refs:dict[str, Any], *,
+                 shard:int=1, loras:list[tuple[pathlib.Path|str|Tensor, float]]|None=None) -> tuple[LLMRunner, int]:
+  """Loads an exported LLMRunner JIT (supporting both legacy upstream and extended pipeline/MTP/parallel formats)."""
+  meta = nn.state.safe_load_metadata(str(fn))[2]["__metadata__"]
+  max_context, n_draft, shapes = ast.literal_eval(meta["llm"])
+  ext = json.loads(meta["llm_ext"]) if "llm_ext" in meta else None
+  caches = [Tensor.zeros(shape, dtype=dtype, device=device) for shape, dtype, device in shapes]
+  if caches: Tensor.realize(*caches)
+  load_refs = {**refs, "caches": caches}
+  weight_dict: dict[str, Tensor] = {}
+  if ext is not None and ext.get("use_weight_refs"):
+    pipe_splits = tuple(ext.get("pipe_splits") or ())
+    state_dict, lora_map, _, _ = load_gguf_weights(kv, entries, shard=shard, pipeline=pipe_splits if len(pipe_splits) > 1 else 1,
+                                                   loras=loras or None, keep_mtp=ext.get("mtp") is not None)
+    weight_dict = dict(state_dict)
+    for k, (a, bt, sc) in lora_map.items():
+      weight_dict[f"__lora__.{k}.a"], weight_dict[f"__lora__.{k}.bt"], weight_dict[f"__lora__.{k}.s"] = a, bt, sc
+    load_refs["w"] = _weight_buffer_refs(weight_dict)
+  jits = jit_load(str(fn), refs=load_refs)
+  ple_entry = entries.get('per_layer_token_embd.weight')
+  vocab_size = len(kv['tokenizer.ggml.tokens'])
+
+  if ext is None:
+    ple_writes: list[Callable] = []
+    if ple_entry is not None:
+      ple = PLEConfig.from_kv(kv, ple_entry[1][1])
+      for i, rows in zip(ple.layers, caches[-len(ple.layers):]):
+        (table := GGUFPackedTable(ple_entry)).rows = rows
+        ple_writes.append(functools.partial(unwrap(ple.layer(i)).write_rows, table, max_context))
+    spec_jit = jits.pop("spec", None)
+    return LLMRunner({int(cs): jit for cs, jit in jits.items()}, {**refs, "jit": Tensor(pathlib.Path(fn))}, max_context, recurrent=True,
+                     caches=caches, ple_writes=ple_writes, spec_jit=spec_jit, n_draft=n_draft, vocab_size=vocab_size), max_context
+
+  spec_jit = jits.pop("spec", None)
+  pipe_stage_jits: dict[int, list[list[Any]]] = {}
+  for cs_s, (n_mb, n_st) in (ext.get("pipe_s") or {}).items():
+    cs = int(cs_s)
+    mb0 = [jits.pop(f"pipe_s:{cs}:{st}") for st in range(n_st)]
+    pipe_stage_jits[cs] = [mb0, *([_clone_jit(sj) for sj in mb0] for _ in range(n_mb - 1))]
+  pipe_jits: dict[int, list[Any]] = {}
+  for cs_s, n_mb in (ext.get("pipe_j") or {}).items():
+    cs = int(cs_s)
+    pj0 = jits.pop(f"pipe:{cs}")
+    pipe_jits[cs] = [pj0, *(_clone_jit(pj0) for _ in range(n_mb - 1))]
+  batch_decode_jits: dict[tuple[int, ...], Any] = {}
+  for k in [k for k in jits if k.startswith("batch:")]:
+    sids = tuple(int(x) for x in k[len("batch:"):].split("_"))
+    batch_decode_jits[sids] = jits.pop(k)
+  mtp_bundle: MTPBundle|None = None
+  if (mtp_meta := ext.get("mtp")) is not None:
+    draft_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("mtp:draft:")]}
+    draft_chain_jit = jits.pop("mtp:draft_chain", None)
+    draft2_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("mtp:draft2:")]}
+    verify_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("mtp:verify:")]}
+    rollback_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("mtp:rollback:")]}
+    sync_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("mtp:sync:")]}
+    mtp_bundle = MTPBundle(mtp_meta["max_draft"], draft_jits, draft_chain_jit, verify_jits, rollback_jits, sync_jits,
+                           mtp_meta["tok_dev"], draft2_jits=draft2_jits or None)
+
+  base_jits = {int(cs): jit for cs, jit in jits.items()}
+  n_slots = int(ext.get("n_slots", 1))
+  caches_per_slot = int(ext.get("caches_per_slot", len(caches)))
+  rec_indices = [int(i) for i in (ext.get("rec_indices") or [])]
+  arch = ext.get("arch", "")
+
+  def _build_ple(slot_caches:list[Tensor]) -> list[Callable]:
+    return make_ple_writes(kv, ple_entry, slot_caches, max_context)
+
+  runner_weights = weight_dict if weight_dict else {**refs, "jit": Tensor(pathlib.Path(fn))}
+  pipe_stages, pipe_out_dev = int(ext.get("pipe_stages", 1)), ext.get("pipe_out_dev")
+  if n_slots <= 1:
+    rec_states = [caches[i] for i in rec_indices] if rec_indices else None
+    return LLMRunner(base_jits, runner_weights, max_context, recurrent=True, caches=caches, ple_writes=_build_ple(caches),
+                     spec_jit=spec_jit, n_draft=n_draft, vocab_size=vocab_size, recurrent_states=rec_states,
+                     pipe_stages=pipe_stages, pipe_out_dev=pipe_out_dev, mtp=mtp_bundle,
+                     pipe_stage_jits=pipe_stage_jits, pipe_jits=pipe_jits), max_context
+
+  slot_runners: list[LLMRunner] = []
+  for s in range(n_slots):
+    sc = caches[s * caches_per_slot:(s + 1) * caches_per_slot]
+    s_rec = [sc[i] for i in rec_indices] if rec_indices else None
+    s_ple = _build_ple(sc)
+    if s == 0:
+      slot_runners.append(LLMRunner(base_jits, {}, max_context, recurrent=True, caches=sc, ple_writes=s_ple,
+                                    vocab_size=vocab_size, recurrent_states=s_rec, pipe_stages=pipe_stages,
+                                    pipe_out_dev=pipe_out_dev, pipe_stage_jits=pipe_stage_jits, pipe_jits=pipe_jits))
+    else:
+      sr0 = slot_runners[0]
+      buf_map = {a.uop.storage_base: b.uop.storage_base for a, b in zip(sr0._cache_tensors, sc)}
+      s_jits = {cs: _clone_jit(j, buf_map=buf_map) for cs, j in sr0.jits.items()}
+      s_ps = {cs: [[_clone_jit(sj, buf_map=buf_map) for sj in mb0] for _ in range(len(mb_list))]
+              for cs, mb_list in sr0._pipe_stage_jits.items() for mb0 in (mb_list[0],)}
+      s_pj = {cs: [_clone_jit(pj_list[0], buf_map=buf_map) for _ in range(len(pj_list))]
+              for cs, pj_list in sr0._pipe_jits.items()}
+      slot_runners.append(LLMRunner(s_jits, {}, max_context, recurrent=True, caches=sc, ple_writes=s_ple,
+                                    vocab_size=vocab_size, recurrent_states=s_rec, pipe_stages=pipe_stages,
+                                    pipe_out_dev=pipe_out_dev, pipe_stage_jits=s_ps, pipe_jits=s_pj))
+  return LLMRunner(slot_runners[0].jits, runner_weights, max_context, recurrent=True, caches=[],
+                   ple_writes=slot_runners[0].ple_writes, vocab_size=vocab_size,
+                   recurrent_states=slot_runners[0]._recurrent_states, pipe_stages=pipe_stages, pipe_out_dev=pipe_out_dev,
+                   slot_runners=slot_runners, batch_decode_jits=batch_decode_jits, share_slot_jits=True), max_context
 
 from tinygrad.llm.serve import LLMServer
 
@@ -133,26 +301,27 @@ def main():
   with Context(DEBUG=max(DEBUG.value, 1 if args.serve else 0)):
     path = fetch(models.get(args.model, args.model))
     assert not (args.draft and path.is_dir()), "draft model is only supported with GGUF models"
-    n_devs = max(args.shard, len(args.pipeline) if isinstance(args.pipeline, tuple) else args.pipeline)
+    jit_pipe_n = 1
+    if args.jit:
+      jmeta_pre = nn.state.safe_load_metadata(args.jit)[2]["__metadata__"]
+      if "llm_ext" in jmeta_pre: jit_pipe_n = max(1, len(json.loads(jmeta_pre["llm_ext"]).get("pipe_splits") or ()))
+    n_devs = max(args.shard, len(args.pipeline) if isinstance(args.pipeline, tuple) else args.pipeline, jit_pipe_n)
     for i in range(n_devs): Tensor._next_counter(Device.canonicalize(f"{Device.DEFAULT}:{i}"), 0)[0].realize()
     refs: dict[str, Any] = dict(Tensor._device_seeds)
     ggufs: list[Any] = (files := [path, *([fetch(args.draft)] if args.draft else [])])
+    is_pipe = isinstance(args.pipeline, tuple) or args.pipeline > 1
     if args.export or args.jit:
       ggufs = [gguf_parse(p) for p in files]
-      if args.shard == 1: refs |= {f"{p.name} {p.stat().st_size}":gguf_copy(entries) for p, (_, entries) in zip(files, ggufs)}
+      jit_uses_wrefs = False
+      if args.jit:
+        jmeta = nn.state.safe_load_metadata(args.jit)[2]["__metadata__"]
+        jit_uses_wrefs = bool("llm_ext" in jmeta and json.loads(jmeta["llm_ext"]).get("use_weight_refs"))
+      exp_uses_wrefs = bool(is_pipe or loras or (ggufs and ggufs[0][0].get("general.architecture") == "qwen4exp"))
+      if args.shard == 1 and not (jit_uses_wrefs if args.jit else exp_uses_wrefs):
+        refs |= {f"{p.name} {p.stat().st_size}":gguf_copy(entries) for p, (_, entries) in zip(files, ggufs)}
     if args.jit:
-      args.max_context, n_draft, shapes = ast.literal_eval(nn.state.safe_load_metadata(args.jit)[2]["__metadata__"]["llm"])
-      caches = [Tensor.zeros(shape, dtype=dtype, device=device) for shape, dtype, device in shapes]
-      jits, (kv, entries) = jit_load(args.jit, refs={**refs, "caches":caches}), ggufs[0]
-      ple_writes: list[Callable] = []
-      if (ple_entry := entries.get('per_layer_token_embd.weight')) is not None:
-        ple = PLEConfig.from_kv(kv, ple_entry[1][1])
-        for i, rows in zip(ple.layers, caches[-len(ple.layers):]):
-          (table := GGUFPackedTable(ple_entry)).rows = rows
-          ple_writes.append(functools.partial(unwrap(ple.layer(i)).write_rows, table, args.max_context))
-      spec_jit = jits.pop("spec", None)
-      model = LLMRunner({int(cs):jit for cs, jit in jits.items()}, {**refs, "jit":Tensor(args.jit)}, args.max_context, recurrent=True, caches=caches,
-                        ple_writes=ple_writes, spec_jit=spec_jit, n_draft=n_draft, vocab_size=len(kv['tokenizer.ggml.tokens']))
+      kv, entries = ggufs[0]
+      model, args.max_context = load_llm_jit(args.jit, kv, entries, refs, shard=args.shard, loras=loras or None)
     elif path.is_dir(): model, kv = Transformer.from_hf(path, args.max_context, shard=args.shard)
     else:
       draft = ggufs[1] if args.draft else None
@@ -183,16 +352,17 @@ def main():
       template = env.from_string(ct)
     except ImportError: print("warning: jinja2 is not installed, the model's chat template is disabled")
 
-  # warmup the JIT
-  if args.warmup or args.serve or args.export:
+  # warmup the JIT (skip when already loaded from --jit)
+  if args.export or (not args.jit and (args.warmup or args.serve)):
     with Context(DEBUG=max(DEBUG.value, 1)): model.warmup(args.benchmark[0] if args.benchmark and not args.export else 1)
 
   if args.export:
-    caches = [Tensor(u.storage_base) for u in model.caches]
-    metadata = {"llm":str((model.max_context, model.n_draft, [(t.shape, t.dtype.name, t.device) for t in caches]))}
-    jits = {str(cs):jit for cs, jit in model.jits.items()}
-    if model.spec_jit is not None: jits["spec"] = model.spec_jit
-    return jit_save(jits, args.export, metadata, refs={**refs, "caches":caches})
+    arch = kv.get("general.architecture", "")
+    num_blk = kv.get(f"{arch}.block_count", 0) - kv.get(f"{arch}.nextn_predict_layers", 0) if arch else 0
+    pipe_splits = (tuple(args.pipeline) if isinstance(args.pipeline, tuple) else
+      tuple(num_blk // args.pipeline + (1 if i >= args.pipeline - (num_blk % args.pipeline) else 0) for i in range(args.pipeline))
+      if args.pipeline > 1 else ())
+    return export_llm_jit(model, args.export, refs, arch=arch, pipe_splits=pipe_splits, has_loras=bool(loras))
 
   mmproj = None
   if args.mmproj:

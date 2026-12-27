@@ -1186,6 +1186,80 @@ class GatedDeltaNetBlock(FFNBlock):
       self.recurrent_state = Tensor.zeros(x.shape[0], self.num_v_heads, self.head_v_dim, self.head_k_dim, device=x.device,
                                           axis=1 if kda else None)
 
+def make_ple_writes(kv:dict, ple_entry:tuple[Tensor, tuple[int, ...], int]|None,
+                    slot_caches:list[Tensor], max_context:int) -> list[Callable]:
+  """Builds per-layer embedding write callbacks bound to the trailing PLE row buffers of `slot_caches`."""
+  if ple_entry is None: return []
+  ple = PLEConfig.from_kv(kv, ple_entry[1][1])
+  out_pw: list[Callable] = []
+  for i, rows in zip(ple.layers, slot_caches[-len(ple.layers):]):
+    (table := GGUFPackedTable(ple_entry)).rows = rows
+    out_pw.append(functools.partial(unwrap(ple.layer(i)).write_rows, table, max_context))
+  return out_pw
+
+def load_gguf_weights(kv:dict, entries:dict[str, tuple[Tensor, tuple[int, ...], int]], *, shard:int=1,
+                      pipeline:int|tuple[int, ...]=1, loras:list[tuple[pathlib.Path|str|Tensor, float]]|None=None,
+                      keep_mtp:bool=False, keep_draft:bool=False) -> tuple[dict[str, Tensor], dict[str, LoraTensors], list[str], tuple[int, ...]]:
+  """Loads GGUF entries onto target device(s) (pipeline or shard) and optional LoRA adapters."""
+  arch = kv['general.architecture']
+  if arch == 'kimi-k31': arch, kv = 'kimi-k3', {k.replace('kimi-k31.', 'kimi-k3.', 1): v for k, v in kv.items()}
+  entries = {k: v for k, v in entries.items() if k != 'per_layer_token_embd.weight'}
+  if arch == 'bailingmoe3': entries = {k.replace('ssm_f_a', 'ssm_f').replace('ssm_g_a', 'ssm_g'):v for k,v in entries.items()}
+  if arch == 'muse-glimmer':
+    for k, (d, sh, t) in list(entries.items()):
+      while len(sh) > 1 and sh[0] == 1: sh = sh[1:]
+      entries[k] = (d, sh, t)
+  kda = arch in ('kimi-linear', 'glm5-next', 'kimi-k3', 'bailingmoe3')
+  n_heads, n_kv_heads = kv[f'{arch}.attention.head_count'], kv[f'{arch}.attention.head_count_kv']
+  shard_map, repeats = {}, {}
+  if shard > 1:
+    if not kv.get(f'{arch}.attention.kv_lora_rank') and n_kv_heads < shard and shard % n_kv_heads == 0:
+      repeats = {k: shard // n_kv_heads for k in entries if k.split('.', 2)[-1] in ('attn_k.weight', 'attn_v.weight', 'attn_k.bias', 'attn_v.bias')}
+      n_kv_heads = shard
+    heads = n_heads if kv.get(f'{arch}.attention.kv_lora_rank') else n_kv_heads
+    assert heads % shard == 0, f"tensor parallel needs the attention heads to split over {shard} devices"
+    rules = {**{w: 0 for w in ('token_embd.weight', 'output.weight', 'attn_q.weight', 'attn_k.weight', 'attn_v.weight', 'ffn_gate.weight',
+      'ffn_up.weight', 'attn_q_b.weight', 'attn_k_b.weight', 'attn_v_b.weight', 'attn_output_a.weight')}, 'ffn_down_exps.weight':2,
+      **{w: 1 for w in ('attn_output.weight', 'ffn_down.weight', 'ffn_gate_exps.weight', 'ffn_up_exps.weight', 'attn_output_b.weight')}}
+    if kda: rules.update({w: 0 for w in ('ssm_conv1d_q.weight', 'ssm_conv1d_k.weight', 'ssm_f.weight',
+      'ssm_conv1d_v.weight', 'ssm_dt.bias', 'ssm_a', 'ssm_beta.weight', 'ssm_f_b.weight', 'ssm_g.weight', 'ssm_g_b.weight', 'attn_gate.weight')})
+    elif arch == 'muse-glimmer': rules['attn_gate.weight'] = 0
+    shard_map = {name: rules[k] for name in entries if (k:=re.sub(r"^blk\.\d+\.", "", name)) in rules}
+  num_blocks_load = kv[f'{arch}.block_count'] - kv.get(f'{arch}.nextn_predict_layers', 0)
+  if not keep_draft and not keep_mtp:
+    entries = {k: v for k, v in entries.items() if not k.startswith('nextn.') and (not k.startswith('blk.') or int(k.split('.')[1]) < num_blocks_load)}
+  pipe_splits: tuple[int, ...] = (tuple(pipeline) if isinstance(pipeline, (tuple, list)) else
+    tuple(num_blocks_load // pipeline + (1 if i >= pipeline - (num_blocks_load % pipeline) else 0) for i in range(pipeline)) if pipeline > 1 else ())
+  assert not (shard > 1 and len(pipe_splits) > 1), "cannot combine tensor parallel --shard and layer parallel --pipeline"
+  if len(pipe_splits) > 1:
+    assert sum(pipe_splits) == num_blocks_load, f"pipeline splits {pipe_splits} must sum to {num_blocks_load} blocks"
+    pipe_devices = tuple(Device.canonicalize(f'{Device.DEFAULT}:{i}') for i in range(len(pipe_splits)))
+    block_devices = [d for d, cnt in zip(pipe_devices, pipe_splits) for _ in range(cnt)]
+    device_map = {k: ((block_devices[int(k.split('.')[1])] if int(k.split('.')[1]) < num_blocks_load else pipe_devices[-1]) if k.startswith('blk.') else
+                      pipe_devices[-1] if k.startswith(('output', 'nextn.')) else pipe_devices[0]) for k in entries}
+    state_dict = gguf_load_devices(entries, device_map)
+  else:
+    block_devices = []
+    devices = tuple(Device.canonicalize(f'{Device.DEFAULT}:{i}') for i in range(shard))
+    ep = any(shape[-1] % (shard*_GGML_QUANT.get(typ, (1,))[0]) for k,(_,shape,typ) in entries.items() if k.endswith('ffn_down_exps.weight'))
+    ep_axis = 0 if amd_custom_kernels_supported(devices) else None
+    state_dict = gguf_shard(entries, devices, {k: v for k, v in ((k, ep_axis if ep and '_exps.' in k else v) for k, v in shard_map.items())
+                                               if v is not None}, repeats)
+  state_dict = {k:v.cast('float16') if getenv("HALF", 1) and dtypes.is_float(v.dtype)
+                and not (k.startswith('dflash.') and v.dtype == dtypes.bfloat16) and not k.endswith('.scale') else v
+                for k,v in state_dict.items()}
+  if 'output.weight' not in state_dict: state_dict['output.weight'] = state_dict['token_embd.weight']
+  lora_map: dict[str, LoraTensors] = {}
+  if loras:
+    target_shapes = {k: tuple(int(s) for s in v.shape) for k, v in state_dict.items()}
+    if len(pipe_splits) > 1:
+      lora_dev_map = {k: v.device for k, v in state_dict.items() if isinstance(v.device, str)}
+      lora_map = load_loras(loras, device_map=lora_dev_map, target_shapes=target_shapes)
+    else:
+      eff_shard_map = {k: v for k, v in ((k, ep_axis if ep and '_exps.' in k else v) for k, v in shard_map.items()) if v is not None}
+      lora_map = load_loras(loras, devices=devices, shard_map=eff_shard_map, repeats=repeats, target_shapes=target_shapes)
+  return state_dict, lora_map, block_devices, pipe_splits
+
 class Transformer(LLMRunner):
   def __init__(self, config:TransformerConfig, device:str|tuple[str, ...]|None=None):
     dense_config = replace(config, num_experts=0, num_experts_per_tok=0, shared_expert_dim=0, hidden_dim=config.dense_hidden_dim or config.hidden_dim)
@@ -1343,42 +1417,8 @@ class Transformer(LLMRunner):
     num_blocks_load = kv[f'{arch}.block_count'] - kv.get(f'{arch}.nextn_predict_layers', 0)
     mtp_depth = getenv("MTP", 0) if mtp is None else mtp
     keep_mtp = mtp_depth > 0 and n_slots == 1 and arch == 'qwen4exp' and kv.get(f'{arch}.nextn_predict_layers', 0) > 0 and load_model is not None and shard == 1
-    if draft is None and not keep_mtp:
-      entries = {k: v for k, v in entries.items() if not k.startswith('nextn.') and (not k.startswith('blk.') or int(k.split('.')[1]) < num_blocks_load)}
-    pipe_splits: tuple[int, ...] = (tuple(pipeline) if isinstance(pipeline, (tuple, list)) else
-      tuple(num_blocks_load // pipeline + (1 if i >= pipeline - (num_blocks_load % pipeline) else 0) for i in range(pipeline)) if pipeline > 1 else ())
-    assert not (shard > 1 and len(pipe_splits) > 1), "cannot combine tensor parallel --shard and layer parallel --pipeline"
-    if len(pipe_splits) > 1:
-      assert sum(pipe_splits) == num_blocks_load, f"pipeline splits {pipe_splits} must sum to {num_blocks_load} blocks"
-      pipe_devices = tuple(Device.canonicalize(f'{Device.DEFAULT}:{i}') for i in range(len(pipe_splits)))
-      block_devices = [d for d, cnt in zip(pipe_devices, pipe_splits) for _ in range(cnt)]
-      device_map = {k: ((block_devices[int(k.split('.')[1])] if int(k.split('.')[1]) < num_blocks_load else pipe_devices[-1]) if k.startswith('blk.') else
-                        pipe_devices[-1] if k.startswith(('output', 'nextn.')) else pipe_devices[0]) for k in entries}
-      state_dict = gguf_load_devices(entries, device_map)
-    else:
-      block_devices = []
-      devices = tuple(Device.canonicalize(f'{Device.DEFAULT}:{i}') for i in range(shard))
-      ep = any(shape[-1] % (shard*_GGML_QUANT.get(typ, (1,))[0]) for k,(_,shape,typ) in entries.items() if k.endswith('ffn_down_exps.weight'))
-      ep_axis = 0 if amd_custom_kernels_supported(devices) else None
-      state_dict = gguf_shard(entries, devices, {k: v for k, v in ((k, ep_axis if ep and '_exps.' in k else v) for k, v in shard_map.items())
-                                                 if v is not None}, repeats)
-
-    # all float state items should be float16, not float32
-    state_dict = {k:v.cast('float16') if getenv("HALF", 1) and dtypes.is_float(v.dtype)
-                  and not (k.startswith('dflash.') and v.dtype == dtypes.bfloat16) and not k.endswith('.scale') else v
-                  for k,v in state_dict.items()}
-
-    # some models like Llama 3.2 don't have an output.weight, they just tie to the token_embd.weight
-    if 'output.weight' not in state_dict: state_dict['output.weight'] = state_dict['token_embd.weight']
-    lora_map: dict[str, LoraTensors] = {}
-    if loras:
-      target_shapes = {k: tuple(int(s) for s in v.shape) for k, v in state_dict.items()}
-      if len(pipe_splits) > 1:
-        lora_dev_map = {k: v.device for k, v in state_dict.items() if isinstance(v.device, str)}
-        lora_map = load_loras(loras, device_map=lora_dev_map, target_shapes=target_shapes)
-      else:
-        eff_shard_map = {k: v for k, v in ((k, ep_axis if ep and '_exps.' in k else v) for k, v in shard_map.items()) if v is not None}
-        lora_map = load_loras(loras, devices=devices, shard_map=eff_shard_map, repeats=repeats, target_shapes=target_shapes)
+    state_dict, lora_map, block_devices, pipe_splits = load_gguf_weights(
+      kv, entries, shard=shard, pipeline=pipeline, loras=loras, keep_mtp=keep_mtp, keep_draft=draft is not None)
     if load_model is not None:
       m = load_model(arch, kv, state_dict, max_context=max_context, ple_entry=ple_entry, loras=lora_map or None,
                      mtp=mtp_depth if keep_mtp else 0, n_slots=n_slots)

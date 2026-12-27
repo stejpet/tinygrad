@@ -9,6 +9,7 @@ from tinygrad.device import Buffer, BufferSpec
 from tinygrad.engine.jit import TinyJit, _TinyJit
 from tinygrad.helpers import Context, ContextVar, getenv
 from tinygrad.nn.state import get_state_dict
+from tinygrad.uop.ops import Ops
 from tinygrad.llm.scheduler import Request as SchedulerRequest, StepResult
 
 PIPE_OVERLAP = ContextVar("PIPE_OVERLAP", 1)
@@ -177,6 +178,48 @@ def _chunk_image_overlaps(start:int, n_toks:int, images:list[tuple[int, Tensor, 
   overlaps.sort(key=lambda x: x[0])
   return overlaps
 
+def _clone_jit(src:_TinyJit, fxn:Callable|None=None, buf_map:dict[UOp, UOp]|None=None) -> _TinyJit:
+  """Clones a captured _TinyJit, remapping buffers in `buf_map` and allocating fresh output buffers."""
+  assert src.captured is not None, "cannot clone an uncaptured TinyJit"
+  linear, expected, held, ret = src.captured.src
+  sub: dict[UOp, UOp] = dict(buf_map or {})
+  if buf_map:
+    by_buf = {k.buffer: v for k, v in buf_map.items() if k.op is Ops.BUFFER}
+    for b in held.src:
+      if b.op is Ops.BUFFER and b not in sub and b.buffer in by_buf: sub[b] = by_buf[b.buffer]
+  held_set = set(held.src)
+  for u in ret.toposort():
+    if u.op is Ops.BUFFER and u in held_set and u not in sub:
+      opts = u.buffer.options if not isinstance(u.device, tuple) else None
+      sub[u] = UOp.new_buffer(u.device, u.max_numel(), u.dtype, options=opts)
+  new_held = UOp.sink(*(sub.get(b, b) for b in held.src))
+  new_ret = ret.substitute(sub, walk=True) if sub else ret
+  cloned = _TinyJit(fxn if fxn is not None else src.fxn, captured=UOp.sink(linear, expected, new_held, new_ret, arg=src.captured.arg), prune=src.prune)
+  cloned.cnt = 2
+  return cloned
+
+def _clone_slot_jits(src:LLMRunner, dst:LLMRunner) -> bool:
+  """Clones all captured JITs from `src` slot runner to `dst` slot runner by remapping per-slot cache buffers."""
+  if not src._cache_tensors or len(src._cache_tensors) != len(dst._cache_tensors): return False
+  buf_map: dict[UOp, UOp] = {}
+  for a, b in zip(src._cache_tensors, dst._cache_tensors):
+    ba, bb = a.uop.storage_base, b.uop.storage_base
+    if ba.op is not Ops.BUFFER or bb.op is not Ops.BUFFER or ba.shape != bb.shape or ba.dtype != bb.dtype or ba.device != bb.device:
+      return False
+    buf_map[ba] = bb
+  for cs, sj in src.jits.items():
+    if sj.captured is not None and cs in dst.jits and dst.jits[cs].captured is None:
+      dst.jits[cs] = _clone_jit(sj, fxn=dst.jits[cs].fxn, buf_map=buf_map)
+  for cs, mb_list in src._pipe_stage_jits.items():
+    if mb_list and all(sj.captured is not None for sj in mb_list[0]):
+      dst_fxns = dst._pipe_stage_fxns or [None] * len(mb_list[0])
+      dst._pipe_stage_jits[cs] = [[_clone_jit(sj, fxn=fn, buf_map=buf_map) for sj, fn in zip(mb_list[0], dst_fxns)] for _ in range(len(mb_list))]
+  for cs, pj_list in src._pipe_jits.items():
+    if pj_list and pj_list[0].captured is not None:
+      dst_fn = dst.jits[cs].fxn if cs in dst.jits else None
+      dst._pipe_jits[cs] = [_clone_jit(pj_list[0], fxn=dst_fn, buf_map=buf_map) for _ in range(len(pj_list))]
+  return True
+
 class LLMRunner:
   def __init__(self, jits:dict[int, _TinyJit], weights:dict[str, Tensor], max_context:int, sw:int=0, ring:int=0, recurrent:bool=False,
                caches:list[Tensor]|None=None, ple_writes:list[Callable]|None=None, spec_jit:_TinyJit|None=None, n_draft:int=0, vocab_size:int=0,
@@ -185,7 +228,9 @@ class LLMRunner:
                slot_runners:list[LLMRunner]|None=None, batch_decode_jits:dict[tuple[int, ...], _TinyJit]|None=None,
                batch_decode_factory:Callable[[tuple[int, ...]], _TinyJit]|None=None, max_batch_decode:int=3,
                embed_toks_fn:Callable|None=None, embd_stage0_fxn:Callable|None=None,
-               embd_step_fxn:Callable|None=None, set_mrope_fn:Callable|None=None, vision_kernels:tuple[Callable, Callable]|None=None):
+               embd_step_fxn:Callable|None=None, set_mrope_fn:Callable|None=None, vision_kernels:tuple[Callable, Callable]|None=None,
+               pipe_stage_jits:dict[int, list[list[_TinyJit]]]|None=None, pipe_jits:dict[int, list[_TinyJit]]|None=None,
+               share_slot_jits:bool=False):
     assert 1 in jits, "jits must include decode bucket 1"
     self.jits, self.weights, self.max_context = jits, weights, max_context
     self.sw, self.ring, self.recurrent = sw, ring, recurrent
@@ -206,8 +251,9 @@ class LLMRunner:
     self._pipe_stage_fxns = list(pipe_stage_fxns) if pipe_stage_fxns is not None and len(pipe_stage_fxns) >= 2 else None
     self._pipe_stages = len(self._pipe_stage_fxns) if self._pipe_stage_fxns is not None else pipe_stages
     self._pipe_out_dev = pipe_out_dev
-    self._pipe_jits: dict[int, list[_TinyJit]] = {}
-    self._pipe_stage_jits: dict[int, list[list[_TinyJit]]] = {}
+    self._pipe_jits: dict[int, list[_TinyJit]] = dict(pipe_jits or {})
+    self._pipe_stage_jits: dict[int, list[list[_TinyJit]]] = dict(pipe_stage_jits or {})
+    self._share_slot_jits: bool = share_slot_jits
     self._pipe_inp_bufs: dict[int, list[Buffer]] = {}
     self._embed_toks_fn = embed_toks_fn
     self._embd_stage0_fxn = embd_stage0_fxn
@@ -285,8 +331,23 @@ class LLMRunner:
     rem = self.max_context - 1 if remaining is None else min(remaining, self.max_context - 1)
     for cs in (512, 256):
       if cs <= chunk_size and cs in self._buckets and rem >= 2 * cs and (
-        self._pipe_stage_fxns is not None or self.jits[cs].fxn is not None): return cs
+        self._pipe_stage_fxns is not None or cs in self._pipe_stage_jits or cs in self._pipe_jits or self.jits[cs].fxn is not None): return cs
     return None
+
+  @staticmethod
+  def _sync_pipe_stage_clones(stage_slots:list[list[_TinyJit]]) -> None:
+    src = stage_slots[0]
+    if not all(sj.captured is not None for sj in src): return
+    for s in range(1, len(stage_slots)):
+      if all(sj.captured is None for sj in stage_slots[s]):
+        stage_slots[s] = [_clone_jit(sj, fxn=dst.fxn) for sj, dst in zip(src, stage_slots[s])]
+
+  @staticmethod
+  def _sync_single_slot_clones(slots:list[_TinyJit]) -> None:
+    if slots[0].captured is None: return
+    for s in range(1, len(slots)):
+      if slots[s].captured is None:
+        slots[s] = _clone_jit(slots[0], fxn=slots[s].fxn)
 
   def _get_pipe_jits(self, cs:int) -> list[_TinyJit]:
     if cs not in self._pipe_jits:
@@ -446,7 +507,7 @@ class LLMRunner:
           if end > ple_written_to:
             for write in self.ple_writes: write(tokens, start_pos, end - start_pos, max_cs)
             ple_written_to = end
-          stage_slots = self._get_pipe_stage_jits(pipe_cs) if self._pipe_stage_fxns is not None else None
+          stage_slots = self._get_pipe_stage_jits(pipe_cs) if (self._pipe_stage_fxns is not None or pipe_cs in self._pipe_stage_jits) else None
           slots = None if stage_slots is not None else self._get_pipe_jits(pipe_cs)
           n_pipe = len(stage_slots) if stage_slots is not None else len(slots)
           inp_pool = self._get_pipe_inp_bufs(pipe_cs, 2 * n_pipe) if Device.DEFAULT == "AMD" else None
@@ -474,6 +535,7 @@ class LLMRunner:
               for sj in st_jits[1:-1]:
                 state = sj(*(state if isinstance(state, tuple) else (state,)), sp_b, tok_b)
               out = st_jits[-1](*(state if isinstance(state, tuple) else (state,)), temp_pf, sp_b, tok_b).realize()
+              if s == 0 and not will_replay and st_jits[0].cnt >= 2: self._sync_pipe_stage_clones(stage_slots)
             else:
               assert slots is not None
               slot_jit = slots[s]
@@ -536,10 +598,42 @@ class LLMRunner:
       self.slot_runners[s]._cached_tokens = list(histories[bi][:start_poses[bi] + 1])
     return outs
 
+  def _warm_pipe_stage_slot0(self, pcs:int) -> None:
+    stage_slots = self._get_pipe_stage_jits(pcs)
+    st_jits = stage_slots[0]
+    v_sp, v_toks = UOp.variable("start_pos", 0, self.max_context - 1), UOp.variable("toks", 1, pcs)
+    temp_pf = self._temp_pf_tensor(0.0) if self._pipe_out_dev is not None else self._temp_tensor(0, 0.0)
+    max_cs = self._buckets[-1] if self._buckets else 1
+    inp_pool = self._get_pipe_inp_bufs(pcs, 2 * len(stage_slots)) if Device.DEFAULT == "AMD" else None
+    for i in range(2):
+      toks = [i] * pcs
+      for write in self.ple_writes: write(toks, 0, pcs, max_cs)
+      if inp_pool is not None:
+        b = inp_pool[i % len(inp_pool)]
+        hmv = b._host_mv()
+        assert hmv is not None
+        hmv[:] = memoryview(array.array("i", toks)).cast("B")
+        inp = Tensor(UOp.from_buffer(b, dtypes.int32).reshape(1, pcs))[:, :v_toks.bind(pcs)]
+      else:
+        inp = Tensor([toks], dtype="int32")[:, :v_toks.bind(pcs)].contiguous()
+      sp_b, tok_b = v_sp.bind(0), v_toks.bind(pcs)
+      state = st_jits[0](inp, sp_b)
+      for sj in st_jits[1:-1]:
+        state = sj(*(state if isinstance(state, tuple) else (state,)), sp_b, tok_b)
+      st_jits[-1](*(state if isinstance(state, tuple) else (state,)), temp_pf, sp_b, tok_b).realize()
+      self._cached_tokens.clear()
+      self._cached_media = ()
+      self._checkpoints.clear()
+    self._sync_pipe_stage_clones(stage_slots)
+
   def warmup(self, prefill:int=1):
     if self._slot_runners is not None:
-      for sr in self._slot_runners:
-        sr.warmup(prefill)
+      sr0 = self._slot_runners[0]
+      sr0.warmup(prefill)
+      if self.max_context >= 4: sr0.decode_one(0, 1, [0, 0], temperature=0.0)
+      for sr in self._slot_runners[1:]:
+        if not (self._share_slot_jits and _clone_slot_jits(sr0, sr)):
+          sr.warmup(prefill)
         if self.max_context >= 4: sr.decode_one(0, 1, [0, 0], temperature=0.0)
       if self.max_context >= 4:
         for b in range(2, min(self.n_slots, self.max_batch_decode) + 1):
@@ -553,11 +647,12 @@ class LLMRunner:
         sr._checkpoints.clear()
         sr._ring_hwm = 0
       return
+    full = bool(getenv("WARMUP_FULL", 0))
     max_cs = self._buckets[-1] if self._buckets else 1
     pipe_cs = self._pipe_overlap_cs(max_cs, prefill if prefill > 1 else None)
     with Context(PIPE_OVERLAP=0):
       for cs in (1, *self._buckets):
-        if pipe_cs is not None and cs > pipe_cs and prefill >= 2 * pipe_cs: continue
+        if pipe_cs is not None and cs > pipe_cs and not full: continue
         for i in range(2):
           next(self.generate([i] * min(cs, self.max_context - 1), chunk_size=cs, checkpoint=False))
           self._cached_tokens.clear()
@@ -565,15 +660,23 @@ class LLMRunner:
           self._checkpoints.clear()
         if prefill != 1 and cs >= prefill: break
     if pipe_cs is not None:
-      warm_cs = [cs for cs in (512, 256) if self._pipe_overlap_cs(cs, self.max_context - 1) == cs] if prefill == 1 else [pipe_cs]
+      warm_cs = ([cs for cs in (512, 256) if self._pipe_overlap_cs(cs, self.max_context - 1) == cs]
+                 if (prefill == 1 and full) else [pipe_cs])
       for pcs in warm_cs:
         n_tok = min(min(self._pipe_stages, 3) * pcs, self.max_context - 1)
         if n_tok >= 2 * pcs:
-          for i in range(3):
-            next(self.generate([i] * n_tok, chunk_size=pcs, checkpoint=False))
+          if self._pipe_stage_fxns is not None:
+            self._warm_pipe_stage_slot0(pcs)
+            next(self.generate([2] * n_tok, chunk_size=pcs, checkpoint=False))
             self._cached_tokens.clear()
             self._cached_media = ()
             self._checkpoints.clear()
+          else:
+            for i in range(3):
+              next(self.generate([i] * n_tok, chunk_size=pcs, checkpoint=False))
+              self._cached_tokens.clear()
+              self._cached_media = ()
+              self._checkpoints.clear()
     if self.mtp is not None and self.max_context >= 16:
       v_sp = UOp.variable("start_pos", 0, self.max_context - 1)
       v_sp2 = UOp.variable("start_pos2", 0, self.max_context - 1)
@@ -792,7 +895,7 @@ class LLMRunner:
             if prompt_len > ple_written_to:
               for write in self.ple_writes: write(tokens, start_pos, prompt_len - start_pos, max_cs)
               ple_written_to = prompt_len
-            stage_slots = self._get_pipe_stage_jits(pipe_cs) if self._pipe_stage_fxns is not None else None
+            stage_slots = self._get_pipe_stage_jits(pipe_cs) if (self._pipe_stage_fxns is not None or pipe_cs in self._pipe_stage_jits) else None
             embd_s0_slots = self._get_embd_stage0_jits(pipe_cs) if (images and stage_slots is not None and self._embd_stage0_fxn is not None) else None
             slots = None if stage_slots is not None else self._get_pipe_jits(pipe_cs)
             n_slots = len(stage_slots) if stage_slots is not None else len(slots)
@@ -830,6 +933,9 @@ class LLMRunner:
                 for sj in st_jits[1:-1]:
                   state = sj(*(state if isinstance(state, tuple) else (state,)), sp_b, tok_b)
                 out = st_jits[-1](*(state if isinstance(state, tuple) else (state,)), temp_pf, sp_b, tok_b).realize()
+                if s == 0 and not will_replay:
+                  if overlaps and embd_s0_slots is not None and embd_s0_slots[0].cnt >= 2: self._sync_single_slot_clones(embd_s0_slots)
+                  elif not overlaps and st_jits[0].cnt >= 2: self._sync_pipe_stage_clones(stage_slots)
               else:
                 if inp_pool is not None:
                   if k >= len(inp_pool) and not prev_replayed[s]: Device[Device.DEFAULT].synchronize()

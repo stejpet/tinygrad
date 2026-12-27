@@ -7,7 +7,7 @@ import numpy as np
 from tinygrad import Device, Tensor, TinyJit, UOp, dtypes
 from tinygrad.helpers import prod, round_up
 from tinygrad.llm import ops
-from tinygrad.llm.gguf import ggml_data_to_tensor, gguf_parse
+from tinygrad.llm.gguf import ggml_data_to_tensor, gguf_load_devices, gguf_parse
 
 @dataclass(frozen=True)
 class VisionConfig:
@@ -268,15 +268,19 @@ class Qwen3VLVisionEncoder:
     if any(cfg.is_deepstack_layers):
       raise NotImplementedError("deepstack vision layers are not supported yet")
 
+    # Keep position embeddings on CPU as float32 numpy for fast align_corners bilinear resize
+    pos_data, pos_shape, pos_typ = entries["v.position_embd.weight"]
+    pos_t = ggml_data_to_tensor(pos_data.to("CPU").flatten(), prod(pos_shape), pos_typ).reshape(pos_shape)
+    pos_emb_np = (pos_t.cast(dtypes.float32) if pos_t.dtype != dtypes.float32 else pos_t).contiguous().numpy()
+
+    # Coalesce and batch-load all device weights in one pass (avoids hundreds of uncoalesced DISK reads).
+    dev_entries = {k: v for k, v in entries.items() if k != "v.position_embd.weight"}
+    loaded_dev = gguf_load_devices(dev_entries, {k: dev for k in dev_entries})
+
     def _load_on(name:str, target_dev:str, dt:dtypes.DType|None=None) -> Tensor:
-      data, shape, typ = entries[name]
-      raw = data.to(target_dev)
-      t = ggml_data_to_tensor(raw.flatten(), prod(shape), typ).reshape(shape)
+      t = loaded_dev[name]
       if dt is not None and t.dtype != dt: t = t.cast(dt)
       return t.contiguous()
-
-    # Keep position embeddings on CPU as float32 numpy for fast align_corners bilinear resize
-    pos_emb_np = _load_on("v.position_embd.weight", "CPU", dtypes.float32).numpy()
 
     weights: dict[str, Tensor] = {}
     # Fold temporal patch weights w0 + w1 -> (dim, 3*p*p) F16
