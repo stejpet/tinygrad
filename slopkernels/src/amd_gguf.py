@@ -3111,8 +3111,6 @@ def _gfx900_gemm_v3_q8_kernel(out:UOp, raw:UOp, x:UOp, *, tok:UOp, out_features:
           _nw = *(const _u2*)(_rp + 1 + _grp * 4);
           _nd = _rp[0];
         }
-        _h2 _ha[16];
-        _Pragma("unroll") for (int _i = 0; _i < 16; ++_i) _ha[_i] = __builtin_bit_cast(_h2, 0u);
         _Pragma("unroll") for (int _p = 0; _p < 16; ++_p) {
           int _ms = _m0 ^ ((_p >> 2) << 3), _ns = _n0 ^ ((_p >> 2) << 3);
           _h2 _a0 = __builtin_bit_cast(_h2, _al[_buf][_p][_ms+0]), _a1 = __builtin_bit_cast(_h2, _al[_buf][_p][_ms+1]);
@@ -3255,7 +3253,7 @@ def _gfx900_gemm_v4_q8_kernel(out:UOp, raw:UOp, x:UOp, *, tok:UOp, out_features:
           else { _xp += 16; _rp += 17; }
           _nx = _a_ok ? *(const _u4a*)_xp : (_u4){0u, 0u, 0u, 0u};
           _nw = *(const _u2*)(_rp + 1 + _grp * 4);
-          if (_grp == 0) _nd = _rp[0];
+          _nd = _rp[0];
         }
         _Pragma("unroll") for (int _kk = 0; _kk < 16; ++_kk) {
           _u4 _va0 = _al[_buf][_kk].v[_m0v];
