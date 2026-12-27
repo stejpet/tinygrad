@@ -114,7 +114,7 @@ def linear_quant(packed:Tensor, x:Tensor, ggml_type:int, *, in_features:int, out
     else:
       x_f16 = x_in.half().reshape(out_shape[0], in_f).contiguous() if x_axis is None else x_in.half().contiguous()
     vt = (valid_tokens if valid_tokens is not None else x.shape[1]) if (out_shape[0] == tokens and x.ndim == 3 and x_shape[0] == 1) else out_shape[0]
-    if getenv("GFX900_GEMM_128", 1) and ggml_type == 8 and out_shape[0] >= 128 and local_out >= 128:
+    if getenv("GFX900_GEMM_128", 1) and (ndev == 1 or getenv("GFX900_GEMM_128_SHARDED", 0)) and ggml_type == 8 and out_shape[0] >= 128 and local_out >= 128:
       n_tiles = ((out_shape[0] + 127) // 128) * ((local_out + 127) // 128)
       n_kunits = in_f // 32
       ks = (8 if (n_tiles <= 12 and n_kunits >= 32 and n_kunits % 8 == 0) else
