@@ -742,7 +742,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
   def __init__(self, server_address:tuple, model:Transformer|LLMRunner, model_name:str, tok:SimpleTokenizer, template:typing.Any,
                default_temp:float=0.0, default_top_p:float=1.0, default_top_k:int=0, default_min_p:float=0.0,
                default_max_tokens:int|None=None, api_key:str|None=None, chat_template_kwargs:dict[str, typing.Any]|None=None,
-               n_slots:int|None=None, prefill_chunk:int=2048,
+               n_slots:int|None=None, prefill_chunk:int|None=None, decode_burst:int|None=None,
                mmproj:Qwen3VLVisionEncoder|None=None, image_pad_id:int|None=None):
     self.model, self.model_name, self.tok, self.template = model, model_name, tok, template
     self.default_temp, self.default_top_p, self.default_top_k, self.default_min_p = default_temp, default_top_p, default_top_k, default_min_p
@@ -752,7 +752,12 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     ms = getattr(model, "n_slots", 1)
     model_slots = ms if isinstance(ms, int) else 1
     self.n_slots = model_slots if n_slots is None else int(n_slots)
-    self.prefill_chunk = prefill_chunk
+    self._explicit_prefill_chunk = prefill_chunk
+    pc = getattr(model, "prefill_chunk", None)
+    is_sh = getattr(model, "is_sharded", False)
+    default_pc = pc if isinstance(pc, int) else (256 if (isinstance(is_sh, bool) and is_sh) else 512)
+    self.prefill_chunk = int(prefill_chunk) if prefill_chunk is not None else default_pc
+    self.decode_burst = decode_burst
     self.mmproj = mmproj
     self.image_pad_id = (image_pad_id if image_pad_id is not None else
                          (getattr(tok, "_special_tokens", None) or getattr(tok, "special_tokens", None) or {}).get("<|image_pad|>", 248056))
@@ -783,7 +788,8 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
 
   def _serve_parallel(self):
     adapter = self.model if (hasattr(self.model, "attach") and hasattr(self.model, "decode")) else RunnerAdapter(self.model)
-    sched = Scheduler(adapter, prefill_chunk=self.prefill_chunk, is_end=self.tok.is_end, prefill_zero=True)
+    pf_chunk = self.prefill_chunk if self._explicit_prefill_chunk is not None else int(getattr(adapter, "prefill_chunk", self.prefill_chunk))
+    sched = Scheduler(adapter, prefill_chunk=pf_chunk, is_end=self.tok.is_end, prefill_zero=True, decode_burst=self.decode_burst)
     tracked: dict[Request, _ParallelReqMeta] = {}
     media_queue: list[Request] = []
     deferred_text: list[Request] = []

@@ -1,14 +1,16 @@
 from __future__ import annotations
-import os, sys, argparse, ast, functools, json, pathlib, time, tomllib, re
+import array, os, sys, argparse, ast, functools, json, pathlib, time, tomllib, re
 from typing import Any, Callable, TYPE_CHECKING
-from tinygrad import nn, Device, Tensor
+from tinygrad import nn, Device, Tensor, dtypes
+from tinygrad.device import Buffer, MultiBuffer
 from tinygrad.engine.jit import jit_load, jit_save
 from tinygrad.uop.ops import UOp, Ops
 from tinygrad.helpers import DEBUG, Timing, GlobalCounters, Context, ContextVar, fetch, profile_marker, getenv, round_up, unwrap
 from tinygrad.llm.gguf import gguf_copy, gguf_parse, GGUFPackedTable
+from tinygrad.llm.kv_pool import PageManager
 from tinygrad.llm.lora import parse_lora_specs
-from tinygrad.llm.model import PLEConfig, Transformer, load_gguf_weights, make_ple_writes, prepare_model_weights
-from tinygrad.llm.runner import LLMRunner, MTPBundle, _clone_jit, _clone_slot_jits
+from tinygrad.llm.model import PLEConfig, Transformer, load_gguf_weights, make_batch_ple_writes, make_ple_writes, prepare_model_weights
+from tinygrad.llm.runner import LLMRunner, MTPBundle, _clone_jit, _clone_slot_jits, _tensor_buffers
 from tinygrad.llm.tokenizer import SimpleTokenizer
 if TYPE_CHECKING:
   import jinja2
@@ -119,20 +121,62 @@ def export_llm_jit(model:LLMRunner, fn:str, refs:dict[str, Any], *, arch:str="",
     mtp_meta = {"max_draft": mtp.max_draft, "tok_dev": mtp.tok_dev}
   for sids, bj in model.batch_decode_jits.items():
     if bj.captured is not None: jits[f"batch:{'_'.join(map(str, sids))}"] = bj
+  for b_sz, sbj in model.static_batch_jits.items():
+    if sbj.captured is not None: jits[f"sbatch:{b_sz}"] = sbj
 
   n_slots = model.n_slots
-  sr0_caches = [t.uop.storage_base for t in sr0._cache_tensors] if sr0._cache_tensors else [u.storage_base for u in sr0.caches]
-  caches_per_slot = len(sr0_caches)
-  cache_idx = {b: i for i, b in enumerate(sr0_caches)}
-  rec_indices = [cache_idx[t.uop.storage_base] for t in (sr0._recurrent_states or []) if t.uop.storage_base in cache_idx]
+  slot_cache_counts: list[int] = []
+  slot_rec_indices: list[list[int]] = []
+  for sr in model.slot_runners:
+    sc = [t.uop.storage_base for t in sr._cache_tensors] if sr._cache_tensors else [u.storage_base for u in sr.caches]
+    slot_cache_counts.append(len(sc))
+    cidx = {b: i for i, b in enumerate(sc)}
+    slot_rec_indices.append([cidx[t.uop.storage_base] for t in (sr._recurrent_states or []) if t.uop.storage_base in cidx])
+  if n_slots > 1 and sr0.mtp is not None:
+    sr1 = model.slot_runners[1]
+    for cs, jit in sr1.jits.items():
+      if jit.captured is not None: jits[f"s1:{cs}"] = jit
+    for cs, mb_list in sr1._pipe_stage_jits.items():
+      if mb_list and all(sj.captured is not None for sj in mb_list[0]):
+        for st, sj in enumerate(mb_list[0]): jits[f"s1_pipe_s:{cs}:{st}"] = sj
+    for cs, pj_list in sr1._pipe_jits.items():
+      if pj_list and pj_list[0].captured is not None: jits[f"s1_pipe:{cs}"] = pj_list[0]
+  # Record exact storage-base sharing and Buffer.view aliasing so paged KV pools & stacked GDN/PLE reload zero-copy
+  sb_first: dict[UOp, int] = {}
+  buf_owner: dict[int, int] = {}
+  for idx_c, t in enumerate(caches):
+    sb = t.uop.storage_base
+    if sb not in sb_first: sb_first[sb] = idx_c
+    b0 = sb.buffer.bufs[0] if isinstance(sb.buffer, MultiBuffer) else sb.buffer
+    if getattr(b0, "base", None) is None and id(b0) not in buf_owner: buf_owner[id(b0)] = idx_c
+  cache_aliases: dict[str, list[Any]] = {}
+  for idx_c, t in enumerate(caches):
+    sb = t.uop.storage_base
+    if sb_first[sb] != idx_c:
+      cache_aliases[str(idx_c)] = ["same", sb_first[sb], 0]
+      continue
+    b0 = sb.buffer.bufs[0] if isinstance(sb.buffer, MultiBuffer) else sb.buffer
+    if (parent_b := getattr(b0, "base", None)) is not None and id(parent_b) in buf_owner:
+      cache_aliases[str(idx_c)] = ["view", buf_owner[id(parent_b)], int(b0.offset)]
+  bt_prefill_indices = [sb_first[t.uop.storage_base] for t in getattr(model, "_bt_prefill_tensors", []) if t.uop.storage_base in sb_first]
+  batch_ple_indices = [sb_first[t.uop.storage_base] for t in getattr(model, "_batch_ple_rows", []) if t.uop.storage_base in sb_first]
+  caches_per_slot = slot_cache_counts[0]
+  rec_indices = slot_rec_indices[0]
   metadata: dict[str, str] = {"llm": str((model.max_context, model.n_draft, [(t.shape, t.dtype.name, t.device) for t in caches]))}
-  use_ext = bool(pipe_splits or pipe_s_meta or pipe_j_meta or mtp_meta is not None or n_slots > 1 or has_loras or arch == "qwen4exp")
+  use_ext = bool(pipe_splits or pipe_s_meta or pipe_j_meta or mtp_meta is not None or n_slots > 1 or has_loras
+                 or arch == "qwen4exp" or model.page_manager is not None or model.static_batch_jits)
   if use_ext:
+    pm = model.page_manager
     metadata["llm_ext"] = json.dumps({
       "arch": arch, "pipe_splits": list(pipe_splits), "pipe_stages": sr0._pipe_stages, "pipe_out_dev": sr0._pipe_out_dev,
-      "n_slots": n_slots, "caches_per_slot": caches_per_slot, "rec_indices": rec_indices,
+      "n_slots": n_slots, "caches_per_slot": caches_per_slot, "slot_cache_counts": slot_cache_counts,
+      "rec_indices": rec_indices, "slot_rec_indices": slot_rec_indices,
       "pipe_s": pipe_s_meta, "pipe_j": pipe_j_meta, "mtp": mtp_meta, "has_loras": has_loras,
       "use_weight_refs": bool(pipe_splits or has_loras or arch == "qwen4exp"),
+      "paged_kv": pm is not None, "kv_pool_pages": pm.num_pages if pm is not None else 0,
+      "page_size": pm.page_size if pm is not None else 64, "max_pages": model.max_pages,
+      "max_batch_decode": model.max_batch_decode, "prefill_chunk": model.prefill_chunk,
+      "cache_aliases": cache_aliases, "bt_prefill_indices": bt_prefill_indices, "batch_ple_indices": batch_ple_indices,
     })
   save_refs = {**refs, "caches": caches}
   if use_ext and (pipe_splits or has_loras or arch == "qwen4exp") and isinstance(getattr(model, "weights", None), dict) and model.weights:
@@ -145,8 +189,33 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
   meta = nn.state.safe_load_metadata(str(fn))[2]["__metadata__"]
   max_context, n_draft, shapes = ast.literal_eval(meta["llm"])
   ext = json.loads(meta["llm_ext"]) if "llm_ext" in meta else None
-  caches = [Tensor.zeros(shape, dtype=dtype, device=device) for shape, dtype, device in shapes]
-  if caches: Tensor.realize(*caches)
+  cache_aliases = (ext.get("cache_aliases") or {}) if ext is not None else {}
+  caches: list[Tensor|None] = [None] * len(shapes)
+  real_caches: list[Tensor] = []
+  for idx_c, (shape, dtype, device) in enumerate(shapes):
+    if str(idx_c) not in cache_aliases:
+      t_c = Tensor.zeros(shape, dtype=dtype, device=device)
+      caches[idx_c] = t_c
+      real_caches.append(t_c)
+  if real_caches: Tensor.realize(*real_caches)
+  for idx_s, (kind, parent_i, off_b) in cache_aliases.items():
+    idx_c = int(idx_s)
+    shape, dt_name, _ = shapes[idx_c]
+    parent_t = unwrap(caches[int(parent_i)])
+    if kind == "same":
+      caches[idx_c] = parent_t
+    else:
+      dt = getattr(dtypes, dt_name)
+      nb = int(functools.reduce(lambda a, b: a * b, shape, 1)) * dt.itemsize
+      pbuf = parent_t.uop.storage_base.buffer
+      if isinstance(pbuf, MultiBuffer):
+        v_mb = MultiBuffer.__new__(MultiBuffer)
+        v_mb.bufs = [b.view(nb, int(off_b)) for b in pbuf.bufs]
+        caches[idx_c] = Tensor(UOp.from_buffer(v_mb, dt).reshape(shape))
+      else:
+        caches[idx_c] = Tensor(UOp.from_buffer(pbuf.view(nb, int(off_b)), dt).reshape(shape))
+  caches_final: list[Tensor] = [unwrap(c_t) for c_t in caches]
+  caches = caches_final
   load_refs = {**refs, "caches": caches}
   weight_dict: dict[str, Tensor] = {}
   if ext is not None and ext.get("use_weight_refs"):
@@ -189,6 +258,9 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
   for k in [k for k in jits if k.startswith("batch:")]:
     sids = tuple(int(x) for x in k[len("batch:"):].split("_"))
     batch_decode_jits[sids] = jits.pop(k)
+  static_batch_jits: dict[int, Any] = {}
+  for k in [k for k in jits if k.startswith("sbatch:")]:
+    static_batch_jits[int(k[len("sbatch:"):])] = jits.pop(k)
   mtp_bundle: MTPBundle|None = None
   if (mtp_meta := ext.get("mtp")) is not None:
     draft_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("mtp:draft:")]}
@@ -200,10 +272,25 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
     mtp_bundle = MTPBundle(mtp_meta["max_draft"], draft_jits, draft_chain_jit, verify_jits, rollback_jits, sync_jits,
                            mtp_meta["tok_dev"], draft2_jits=draft2_jits or None)
 
+  s1_jits = {int(k[3:]): jits.pop(k) for k in [k for k in jits if k.startswith("s1:")]}
+  s1_pipe_stage_jits: dict[int, list[list[Any]]] = {}
+  for cs_s, (n_mb, n_st) in (ext.get("pipe_s") or {}).items():
+    cs = int(cs_s)
+    if f"s1_pipe_s:{cs}:0" in jits:
+      mb0 = [jits.pop(f"s1_pipe_s:{cs}:{st}") for st in range(n_st)]
+      s1_pipe_stage_jits[cs] = [mb0, *([_clone_jit(sj) for sj in mb0] for _ in range(n_mb - 1))]
+  s1_pipe_jits: dict[int, list[Any]] = {}
+  for cs_s, n_mb in (ext.get("pipe_j") or {}).items():
+    cs = int(cs_s)
+    if f"s1_pipe:{cs}" in jits:
+      pj0 = jits.pop(f"s1_pipe:{cs}")
+      s1_pipe_jits[cs] = [pj0, *(_clone_jit(pj0) for _ in range(n_mb - 1))]
   base_jits = {int(cs): jit for cs, jit in jits.items()}
   n_slots = int(ext.get("n_slots", 1))
   caches_per_slot = int(ext.get("caches_per_slot", len(caches)))
+  slot_cache_counts = [int(x) for x in ext.get("slot_cache_counts", [caches_per_slot] * n_slots)]
   rec_indices = [int(i) for i in (ext.get("rec_indices") or [])]
+  slot_rec_indices = [[int(i) for i in lst] for lst in ext.get("slot_rec_indices", [rec_indices] * n_slots)]
   arch = ext.get("arch", "")
 
   def _build_ple(slot_caches:list[Tensor]) -> list[Callable]:
@@ -211,37 +298,78 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
 
   runner_weights = weight_dict if weight_dict else {**refs, "jit": Tensor(pathlib.Path(fn))}
   pipe_stages, pipe_out_dev = int(ext.get("pipe_stages", 1)), ext.get("pipe_out_dev")
+  paged_kv = bool(ext.get("paged_kv", False))
+  max_pages = int(ext.get("max_pages", 0))
+  page_manager = (PageManager(int(ext.get("kv_pool_pages", max_pages)), page_size=int(ext.get("page_size", 64)),
+                              max_pages_per_seq=max(max_pages, 1)) if paged_kv else None)
+  bt_prefill_ts = [caches[int(i)] for i in (ext.get("bt_prefill_indices") or [])]
+  def _sync_slot_bt_loaded(slot:int, pages:list[int]) -> None:
+    if not bt_prefill_ts or max_pages <= 0: return
+    arr = array.array("i", [0]) * max_pages
+    for idx_p, pg in enumerate(pages[:max_pages]): arr[idx_p] = pg
+    raw = memoryview(arr).cast("B")
+    for bt_t in bt_prefill_ts:
+      for b in _tensor_buffers(bt_t):
+        b.ensure_allocated()
+        if Device.DEFAULT == "NULL" or (isinstance(b.device, str) and b.device.startswith("NULL")): continue
+        b.allocator.dev.synchronize()
+        if (host := b._host_mv()) is not None: host[:] = raw
+        else: b.copy_from(Buffer("NPY", b.nbytes, opaque=raw))
+  sync_fn = _sync_slot_bt_loaded if paged_kv else None
+  batch_ple_writes = (make_batch_ple_writes(kv, ple_entry, [caches[int(ci)] for ci in b_ple_idxs])
+                      if (b_ple_idxs := ext.get("batch_ple_indices")) else [])
+  prefill_chunk = ext.get("prefill_chunk")
+  max_batch_decode = int(ext.get("max_batch_decode", min(n_slots, 4)))
   if n_slots <= 1:
     rec_states = [caches[i] for i in rec_indices] if rec_indices else None
     return LLMRunner(base_jits, runner_weights, max_context, recurrent=True, caches=caches, ple_writes=_build_ple(caches),
                      spec_jit=spec_jit, n_draft=n_draft, vocab_size=vocab_size, recurrent_states=rec_states,
                      pipe_stages=pipe_stages, pipe_out_dev=pipe_out_dev, mtp=mtp_bundle,
-                     pipe_stage_jits=pipe_stage_jits, pipe_jits=pipe_jits), max_context
+                     pipe_stage_jits=pipe_stage_jits, pipe_jits=pipe_jits,
+                     page_manager=page_manager, max_pages=max_pages, sync_slot_bt_fn=sync_fn, prefill_chunk=prefill_chunk), max_context
 
   slot_runners: list[LLMRunner] = []
+  c_off = 0
   for s in range(n_slots):
-    sc = caches[s * caches_per_slot:(s + 1) * caches_per_slot]
-    s_rec = [sc[i] for i in rec_indices] if rec_indices else None
+    cnt = slot_cache_counts[s]
+    sc = caches[c_off:c_off + cnt]
+    c_off += cnt
+    s_rec_idx = slot_rec_indices[s]
+    s_rec = [sc[i] for i in s_rec_idx] if s_rec_idx else None
     s_ple = _build_ple(sc)
     if s == 0:
       slot_runners.append(LLMRunner(base_jits, {}, max_context, recurrent=True, caches=sc, ple_writes=s_ple,
                                     vocab_size=vocab_size, recurrent_states=s_rec, pipe_stages=pipe_stages,
-                                    pipe_out_dev=pipe_out_dev, pipe_stage_jits=pipe_stage_jits, pipe_jits=pipe_jits))
+                                    pipe_out_dev=pipe_out_dev, mtp=mtp_bundle, pipe_stage_jits=pipe_stage_jits, pipe_jits=pipe_jits,
+                                    page_manager=page_manager, max_pages=max_pages, sync_slot_bt_fn=sync_fn, slot_idx=s,
+                                    prefill_chunk=prefill_chunk))
+    elif s == 1 and s1_jits:
+      slot_runners.append(LLMRunner(s1_jits, {}, max_context, recurrent=True, caches=sc, ple_writes=s_ple,
+                                    vocab_size=vocab_size, recurrent_states=s_rec, pipe_stages=pipe_stages,
+                                    pipe_out_dev=pipe_out_dev, pipe_stage_jits=s1_pipe_stage_jits, pipe_jits=s1_pipe_jits,
+                                    page_manager=page_manager, max_pages=max_pages, sync_slot_bt_fn=sync_fn, slot_idx=s,
+                                    prefill_chunk=prefill_chunk))
     else:
-      sr0 = slot_runners[0]
-      buf_map = {a.uop.storage_base: b.uop.storage_base for a, b in zip(sr0._cache_tensors, sc)}
-      s_jits = {cs: _clone_jit(j, buf_map=buf_map) for cs, j in sr0.jits.items()}
+      src = slot_runners[1] if (s > 1 and s1_jits) else slot_runners[0]
+      buf_map = {a.uop.storage_base: b.uop.storage_base for a, b in zip(src._cache_tensors, sc)}
+      s_jits = {cs: _clone_jit(j, buf_map=buf_map) for cs, j in src.jits.items()}
       s_ps = {cs: [[_clone_jit(sj, buf_map=buf_map) for sj in mb0] for _ in range(len(mb_list))]
-              for cs, mb_list in sr0._pipe_stage_jits.items() for mb0 in (mb_list[0],)}
+              for cs, mb_list in src._pipe_stage_jits.items() for mb0 in (mb_list[0],)}
       s_pj = {cs: [_clone_jit(pj_list[0], buf_map=buf_map) for _ in range(len(pj_list))]
-              for cs, pj_list in sr0._pipe_jits.items()}
+              for cs, pj_list in src._pipe_jits.items()}
       slot_runners.append(LLMRunner(s_jits, {}, max_context, recurrent=True, caches=sc, ple_writes=s_ple,
                                     vocab_size=vocab_size, recurrent_states=s_rec, pipe_stages=pipe_stages,
-                                    pipe_out_dev=pipe_out_dev, pipe_stage_jits=s_ps, pipe_jits=s_pj))
-  return LLMRunner(slot_runners[0].jits, runner_weights, max_context, recurrent=True, caches=[],
+                                    pipe_out_dev=pipe_out_dev, pipe_stage_jits=s_ps, pipe_jits=s_pj,
+                                    page_manager=page_manager, max_pages=max_pages, sync_slot_bt_fn=sync_fn, slot_idx=s,
+                                    prefill_chunk=prefill_chunk))
+  root_extra = caches[c_off:]
+  return LLMRunner(slot_runners[0].jits, runner_weights, max_context, recurrent=True, caches=root_extra,
                    ple_writes=slot_runners[0].ple_writes, vocab_size=vocab_size,
                    recurrent_states=slot_runners[0]._recurrent_states, pipe_stages=pipe_stages, pipe_out_dev=pipe_out_dev,
-                   slot_runners=slot_runners, batch_decode_jits=batch_decode_jits, share_slot_jits=True), max_context
+                   mtp=mtp_bundle, slot_runners=slot_runners, batch_decode_jits=batch_decode_jits,
+                   static_batch_jits=static_batch_jits, max_batch_decode=max_batch_decode, share_slot_jits=True,
+                   page_manager=page_manager, max_pages=max_pages, sync_slot_bt_fn=sync_fn,
+                   batch_ple_writes=batch_ple_writes, prefill_chunk=prefill_chunk), max_context
 
 from tinygrad.llm.serve import LLMServer
 

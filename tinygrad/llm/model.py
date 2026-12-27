@@ -309,6 +309,15 @@ class PLEConfig:
       ids.append([hashes[j*(n-1)//len(self.vocab_sizes)] % v + o for j,(v,o) in enumerate(zip(self.vocab_sizes, offsets))])
     table.write(start_pos, ids, max_context+chunk_size)
 
+  def write_batch_rows(self, table:GGUFPackedTable, slot_ids:tuple[int, ...], histories:list[list[int]], start_poses:list[int], B_pad:int):
+    n, offsets = len(self.multipliers), list(itertools.accumulate(self.vocab_sizes, initial=self.offset))
+    for bi in range(len(slot_ids)):
+      tokens, p = histories[bi], start_poses[bi]
+      ctx = [self.pad if p < i or self.cut_at_pad and self.pad in tokens[p-i:p] else tokens[p-i] for i in range(n)]
+      if self.token_map: ctx = [self.token_map[c] for c in ctx]
+      hashes = list(itertools.accumulate((c*m for c,m in zip(ctx, self.multipliers)), lambda a,b: a^b))[1:]
+      table.write(bi, [[hashes[j*(n-1)//len(self.vocab_sizes)] % v + o for j,(v,o) in enumerate(zip(self.vocab_sizes, offsets))]], 4)
+
 @dataclass(frozen=True)
 class IndexerCandsConfig:  # later indexers search only the top blocks of source_layer
   source_layer: int
@@ -1208,6 +1217,16 @@ def prepare_model_weights(arch:str, kv:dict, weights:dict[str, Tensor]) -> None:
     _, load_model = _slop_models()
     load_model(arch, kv, weights, prepare_only=True)
 
+def make_batch_ple_writes(kv:dict, ple_entry:tuple[Tensor, tuple[int, ...], int]|None, rows_list:list[Tensor]) -> list[Callable]:
+  """Builds batched per-layer embedding write callbacks bound to the 4-row batch PLE buffers."""
+  if ple_entry is None or not rows_list: return []
+  ple = PLEConfig.from_kv(kv, ple_entry[1][1])
+  out_pw: list[Callable] = []
+  for i, rows in zip(ple.layers, rows_list):
+    (table := GGUFPackedTable(ple_entry)).rows = rows
+    out_pw.append(functools.partial(unwrap(ple.layer(i)).write_batch_rows, table))
+  return out_pw
+
 def load_gguf_weights(kv:dict, entries:dict[str, tuple[Tensor, tuple[int, ...], int]], *, shard:int=1,
                       pipeline:int|tuple[int, ...]=1, loras:list[tuple[pathlib.Path|str|Tensor, float]]|None=None,
                       keep_mtp:bool=False, keep_draft:bool=False) -> tuple[dict[str, Tensor], dict[str, LoraTensors], list[str], tuple[int, ...]]:
@@ -1441,7 +1460,7 @@ class Transformer(LLMRunner):
       if not qwen4_b2b:
         assert heads % shard == 0, f"tensor parallel needs the attention heads to split over {shard} devices"
     mtp_depth = getenv("MTP", 0) if mtp is None else mtp
-    keep_mtp = (mtp_depth > 0 and n_slots == 1 and arch == 'qwen4exp' and kv.get(f'{arch}.nextn_predict_layers', 0) > 0
+    keep_mtp = (mtp_depth > 0 and arch == 'qwen4exp' and kv.get(f'{arch}.nextn_predict_layers', 0) > 0
                 and load_model is not None and (shard == 1 or qwen4_b2b))
     state_dict, lora_map, block_devices, pipe_splits = load_gguf_weights(
       kv, entries, shard=shard, pipeline=pipeline, loras=loras, keep_mtp=keep_mtp, keep_draft=draft is not None)

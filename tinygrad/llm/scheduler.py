@@ -1,5 +1,5 @@
 from __future__ import annotations
-import queue
+import os, queue
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 
@@ -7,6 +7,12 @@ from typing import Any, Callable, Protocol
 class StepResult:
   tokens: list[int]
   n: int  # absolute committed position in req.ids + req.generated after this step
+
+@dataclass
+class StepPlan:
+  step_kind: str = "idle"  # "idle" | "admit" | "prefill" | "decode" | "prefill+decode"
+  decode_count: int = 0
+  prefill_tokens: int = 0
 
 class Request:
   def __init__(self, ids:list[int], disconnected:Callable[[], bool]=lambda:False, max_tokens:int|None=None,
@@ -39,9 +45,15 @@ class ModelAdapter(Protocol):
   def release(self, req:Request, *, keep:bool) -> None: ...  # exactly once per attach; finalizes to emitted tokens
 
 class Scheduler:
-  def __init__(self, adapter:ModelAdapter, prefill_chunk:int=2048, is_end:Callable[[int], bool]|None=None, prefill_zero:bool=False):
+  def __init__(self, adapter:ModelAdapter, prefill_chunk:int=512, is_end:Callable[[int], bool]|None=None,
+               prefill_zero:bool=False, decode_burst:int|None=None):
     if prefill_chunk <= 0: raise ValueError("prefill_chunk must be positive")
+    if decode_burst is None: decode_burst = int(os.environ.get("SCHED_DECODE_BURST", "6"))
+    if decode_burst < 0: raise ValueError("decode_burst must be nonnegative")
     self.adapter, self.prefill_chunk, self.is_end, self.prefill_zero = adapter, prefill_chunk, is_end or (lambda _: False), prefill_zero
+    self.decode_burst = decode_burst
+    self._decode_burst_count = decode_burst
+    self.last_plan = StepPlan()
     self.waiting: queue.Queue[Request] = queue.Queue()
     self.pending: list[Request] = []
     self.filling: list[Request] = []
@@ -131,14 +143,38 @@ class Scheduler:
       except queue.Empty: break
       if not req.done: self.pending.append(req)
     changed = self._cancel_disconnected()
-    decode_rows = list(self.decoding)  # newly admitted/prefilled requests join decode next step
-    changed |= self._admit()
+    decode_rows = [r for r in self.decoding if not r.done]  # newly admitted/prefilled requests join decode next step
+    admitted = self._admit()
+    changed |= admitted
 
     self.filling = [r for r in self.filling if not r.done]
+    do_prefill = False
+    do_decode = bool(decode_rows)
+    fill_idx = 0
     if self.filling:
-      req = self.filling.pop(0)  # round-robin partial prefills
+      # Shortest-remaining-first so a 64K prompt never starves a short tool call; ties keep arrival order.
+      fill_idx = min(range(len(self.filling)), key=lambda i: self.filling[i].prefill_target - self.filling[i].n)
+      best_rem = self.filling[fill_idx].prefill_target - self.filling[fill_idx].n
+      if not decode_rows:
+        do_prefill = True
+      elif best_rem <= self.prefill_chunk:
+        # Promptly finish single-chunk / final-chunk prefills alongside active decode.
+        do_prefill = True
+      elif self.decode_burst == 0:
+        do_prefill = True
+      elif self._decode_burst_count < self.decode_burst:
+        do_prefill = False
+      else:
+        # ITL pacing: run one paced prefill chunk, then earn decode_burst decode-only steps before the next.
+        do_prefill = True
+        self._decode_burst_count = 0
+
+    prefill_tokens = 0
+    if do_prefill and self.filling:
+      req = self.filling.pop(fill_idx)
       target = req.prefill_target
       end = min(req.n + self.prefill_chunk, target)
+      start_n = req.n
       try: result = self.adapter.prefill(req, end, replay=bool(req.generated))
       except Exception as e:
         self._finish(req, keep=False, error=e)
@@ -146,6 +182,7 @@ class Scheduler:
         if result.n != end:
           self._finish(req, keep=False, error=RuntimeError(f"prefill advanced to {result.n}, expected {end}"))
         else:
+          prefill_tokens = end - start_n
           req.n = result.n
           if req.max_tokens == 0:
             if end == target: self._finish(req, keep=True, reason="length")
@@ -159,7 +196,8 @@ class Scheduler:
 
     changed |= self._cancel_disconnected()
     self.decoding = [r for r in self.decoding if not r.done]
-    rows = [r for r in decode_rows if not r.done]
+    rows = [r for r in decode_rows if not r.done] if do_decode else []
+    decode_count = 0
     if rows:
       try: results = self.adapter.decode(rows)
       except Exception as e:
@@ -168,6 +206,9 @@ class Scheduler:
         if len(results) != len(rows):
           for req in rows: self._finish(req, keep=False, error=RuntimeError("adapter returned the wrong decode result count"))
         else:
+          decode_count = len(rows)
+          if self.decode_burst > 0 and prefill_tokens == 0:
+            self._decode_burst_count = min(self._decode_burst_count + 1, self.decode_burst)
           for req, result in zip(rows, results):
             if req.done: continue
             if not result.tokens or result.n != req.n + len(result.tokens):
@@ -176,6 +217,13 @@ class Scheduler:
             req.n = result.n
             self._emit(req, result.tokens)
       changed = True
+
+    if prefill_tokens > 0 and decode_count > 0: kind = "prefill+decode"
+    elif prefill_tokens > 0: kind = "prefill"
+    elif decode_count > 0: kind = "decode"
+    elif admitted: kind = "admit"
+    else: kind = "idle"
+    self.last_plan = StepPlan(step_kind=kind, decode_count=decode_count, prefill_tokens=prefill_tokens)
 
     self.pending = [r for r in self.pending if not r.done]
     self.filling = [r for r in self.filling if not r.done]
