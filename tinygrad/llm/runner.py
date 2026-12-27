@@ -334,7 +334,7 @@ class LLMRunner:
   def caches(self) -> list[UOp]:
     if self._slot_runners is not None:
       return [t.uop for sr in self._slot_runners for t in sr._cache_tensors] + self._caches
-    return self._caches + [t.uop for name, t in get_state_dict(self).items() if "cache_" in name or "_state" in name]
+    return self._caches if self._caches else [t.uop for name, t in get_state_dict(self).items() if "cache_" in name or "_state" in name]
 
   def get_batch_decode_jit(self, slot_ids:tuple[int, ...]) -> _TinyJit|None:
     if len(slot_ids) < 2 or len(slot_ids) > self.max_batch_decode: return None
