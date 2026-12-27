@@ -152,6 +152,13 @@ def _sample_from_dist(idxs:np.ndarray, probs:np.ndarray, rng:np.random.Generator
   r = float(rng.random()) if rng is not None else random.random()
   return int(idxs[min(int(np.searchsorted(cumsum, r, side="right")), idxs.size - 1)])
 
+class _HostToken(int):
+  """Zero-copy scalar token ID returned from host-mapped static-batch outputs (avoids per-step CPU Tensor compilation)."""
+  dtype = dtypes.int32
+  shape: tuple[int, ...] = ()
+  def item(self) -> int: return int(self)
+  def numel(self) -> int: return 1
+
 def _realize_ret(x):
   if isinstance(x, (tuple, list)): Tensor.realize(*(t for t in x if isinstance(t, Tensor)))
   elif isinstance(x, Tensor): x.realize()
@@ -544,6 +551,25 @@ class LLMRunner:
       buf_t.uop.buffer.copy_from(Buffer("NPY", 4 * n, opaque=memoryview(arr).cast("B")))
     return buf_t
 
+  def _sb_bt_tensor(self, B_pad:int, sid_pad:list[int]) -> Tensor:
+    n = B_pad * self.max_pages
+    if Device.DEFAULT == "NULL" or Device.DEFAULT.split(":")[0] != "AMD":
+      bt_arr = array.array("i", [0]) * n
+      self.page_manager.fill_block_table_buf(sid_pad, bt_arr, max_pages=self.max_pages)
+      return self._sb_i32_tensor(self._sb_bt_bufs, B_pad, (B_pad, self.max_pages), bt_arr)
+    if (buf_t := self._sb_bt_bufs.get(B_pad)) is None:
+      b = Buffer(Device.DEFAULT, 4 * n, options=BufferSpec(host=True, uncached=True, cpu_access=True)).allocate()
+      b._host_mv()[:] = bytes(4 * n)
+      buf_t = Tensor(UOp.from_buffer(b, dtypes.int32).reshape((B_pad, self.max_pages)))
+      self._sb_bt_bufs[B_pad] = buf_t
+    hmv = buf_t.uop.buffer._host_mv().cast("i")
+    for bi, sid in enumerate(sid_pad):
+      if sid >= 0:
+        pages = self.page_manager.block_table(sid)
+        base = bi * self.max_pages
+        for pi, pid in enumerate(pages): hmv[base + pi] = pid
+    return buf_t
+
   def _sb_f32_tensor(self, cache:dict[int, Tensor], key:int, shape:tuple[int, ...], vals:list[float]) -> Tensor:
     arr = array.array("f", [float(v) for v in vals])
     n = len(arr)
@@ -847,9 +873,7 @@ class LLMRunner:
     pos_t = self._sb_i32_tensor(self._sb_pos_bufs, B_pad, (B_pad,), pos_pad)
     temp_t = self._sb_f32_tensor(self._sb_temp_bufs, B_pad, (B_pad,), temp_pad)
     if self.page_manager is not None and self.max_pages > 0:
-      bt_arr = array.array("i", [0]) * (B_pad * self.max_pages)
-      self.page_manager.fill_block_table_buf(sid_pad, bt_arr, max_pages=self.max_pages)
-      bt_t = self._sb_i32_tensor(self._sb_bt_bufs, B_pad, (B_pad, self.max_pages), bt_arr)
+      bt_t = self._sb_bt_tensor(B_pad, sid_pad)
       max_pos_v = UOp.variable("start_pos", 0, self.max_context - 1).bind(max(start_poses))
       raw_out = _realize_ret(bjit(inp, sids_t, pos_t, bt_t, temp_t, max_pos_v))
     else:
@@ -857,8 +881,13 @@ class LLMRunner:
     if isinstance(raw_out, (tuple, list)):
       outs = tuple(raw_out[:B])
     elif raw_out.dtype == dtypes.int32:
-      arr_np = raw_out.numpy().reshape(-1)
-      outs = tuple(Tensor(int(arr_np[bi]), dtype=dtypes.int32, device="CPU") for bi in range(B))
+      if (b := getattr(raw_out.uop, "buffer", None)) is not None and (hmv := b._host_mv()) is not None:
+        Device[raw_out.device].synchronize()
+        iv = hmv.cast("i")
+        outs = tuple(_HostToken(int(iv[bi])) for bi in range(B))
+      else:
+        arr_np = raw_out.numpy().reshape(-1)
+        outs = tuple(_HostToken(int(arr_np[bi])) for bi in range(B))
     else:
       arr_np = raw_out.numpy()
       outs = tuple(Tensor(arr_np[bi], device="CPU") for bi in range(B))
@@ -1409,7 +1438,8 @@ class RunnerAdapter:
     return True
 
   @staticmethod
-  def _sample_out(out:Tensor, req:SchedulerRequest) -> int:
+  def _sample_out(out:int|Tensor, req:SchedulerRequest) -> int:
+    if isinstance(out, int): return int(out)
     if out.dtype == dtypes.int32 and out.numel() == 1: return int(out.item())
     return sample_logits(out.numpy(), temperature=req.temperature, top_k=req.top_k, top_p=req.top_p, min_p=req.min_p)
 
