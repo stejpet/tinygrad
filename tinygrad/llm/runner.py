@@ -91,7 +91,12 @@ def _tensor_buffers(t:Tensor) -> list[Buffer]:
   return list(buf.bufs) if hasattr(buf, "bufs") else [buf]
 
 def _snapshot_states(states:list[Tensor]) -> list[list[memoryview]]:
-  return [[b.ensure_allocated().as_memoryview() for b in _tensor_buffers(t)] for t in states]
+  bufs = [[b.ensure_allocated() for b in _tensor_buffers(t)] for t in states]
+  cpu = [[None if (b._host_mv() is not None or b.device.startswith("NULL")) else Tensor(UOp.from_buffer(b, dtypes.uint8)).to("CPU") for b in row] for row in bufs]
+  to_run = [c for row in cpu for c in row if c is not None]
+  if to_run: Tensor.realize(*to_run)
+  return [[memoryview(bytearray(c._buffer().as_memoryview(allow_zero_copy=True))) if c is not None else b.as_memoryview()
+           for b, c in zip(row, crow)] for row, crow in zip(bufs, cpu)]
 
 def _restore_states(states:list[Tensor], snap:list[list[memoryview]]) -> None:
   for t, bufs_mv in zip(states, snap):
