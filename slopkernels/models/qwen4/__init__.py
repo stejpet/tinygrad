@@ -120,7 +120,7 @@ def prepare_weights(weights:dict[str, Tensor], *, all_blks:list[int]|None=None) 
         for e0 in range(0, n_exp, ce):
           off_u16 = (off_b + e0 * exp_b) // 2
           runner(base_t, scr_v, off_var.bind(off_u16))
-        Device[d_rp].synchronize()
+          Device[d_rp].synchronize()
         buf_x = base_t.uop.buffer
         soa_offs = getattr(buf_x, "_q6k_soa_offs", None)
         if soa_offs is None:
