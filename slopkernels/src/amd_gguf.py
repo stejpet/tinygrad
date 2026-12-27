@@ -3072,8 +3072,7 @@ def _gfx900_gemm_v3_q8_kernel(out:UOp, raw:UOp, x:UOp, *, tok:UOp, out_features:
     int _p0 = _grp << 2;
     __attribute__((shared)) unsigned int _al[2][16][64];
     __attribute__((shared)) unsigned int _bl[2][16][64];
-    __attribute__((shared)) float _sl[2][64];
-    _h2 _sc = __builtin_bit_cast(_h2, 0x20002000u), _bi = __builtin_bit_cast(_h2, 0xc880c880u);
+    _h2 _sc = __builtin_bit_cast(_h2, 0x20002000u), _bi = __builtin_bit_cast(_h2, 0xc880c880u), _s128 = __builtin_bit_cast(_h2, 0x58005800u);
     for (int _it = 0; _it < _max_iters; ++_it) {
       int _wid = _bid + _it * _n_wg;
       if (_wid >= _dyn_work) break;
@@ -3087,18 +3086,20 @@ def _gfx900_gemm_v3_q8_kernel(out:UOp, raw:UOp, x:UOp, *, tok:UOp, out_features:
       const unsigned int* _xp = _x + (long long)_gm_c * (_K >> 1) + _k0 * 16 + _grp * 4;
       const unsigned short* _rp = _raw + ((long long)_gn * _n_kt + _k0) * 17;
       float _acc[16];
-      _Pragma("unroll") for (int _i = 0; _i < 16; ++_i) _acc[_i] = 0.0f;
+      _h2 _ha[16];
+      _Pragma("unroll") for (int _i = 0; _i < 16; ++_i) { _acc[_i] = 0.0f; _ha[_i] = __builtin_bit_cast(_h2, 0u); }
       _u4 _xv = _a_ok ? *(const _u4a*)_xp : (_u4){0u, 0u, 0u, 0u};
       _u2 _wv = *(const _u2*)(_rp + 1 + _grp * 4);
-      unsigned short _dh = (_grp == 0) ? _rp[0] : 0;
+      unsigned short _dh = _rp[0];
       _al[0][_p0 + 0][_swiz] = _xv.x; _al[0][_p0 + 1][_swiz] = _xv.y;
       _al[0][_p0 + 2][_swiz] = _xv.z; _al[0][_p0 + 3][_swiz] = _xv.w;
+      unsigned int _d16 = (unsigned int)_dh;
+      _h2 _dh2 = __builtin_bit_cast(_h2, _d16 | (_d16 << 16)) * _s128;
       unsigned int _w0 = _wv.x ^ 0x80808080u, _w1 = _wv.y ^ 0x80808080u;
-      _bl[0][_p0 + 0][_swiz] = __builtin_bit_cast(unsigned int, __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _w0, 0x05010500u)), _sc, _bi));
-      _bl[0][_p0 + 1][_swiz] = __builtin_bit_cast(unsigned int, __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _w0, 0x05030502u)), _sc, _bi));
-      _bl[0][_p0 + 2][_swiz] = __builtin_bit_cast(unsigned int, __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _w1, 0x05010500u)), _sc, _bi));
-      _bl[0][_p0 + 3][_swiz] = __builtin_bit_cast(unsigned int, __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _w1, 0x05030502u)), _sc, _bi));
-      if (_grp == 0) _sl[0][_row] = (float)__builtin_bit_cast(_Float16, _dh) * 128.0f;
+      _bl[0][_p0 + 0][_swiz] = __builtin_bit_cast(unsigned int, __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _w0, 0x05010500u)), _sc, _bi) * _dh2);
+      _bl[0][_p0 + 1][_swiz] = __builtin_bit_cast(unsigned int, __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _w0, 0x05030502u)), _sc, _bi) * _dh2);
+      _bl[0][_p0 + 2][_swiz] = __builtin_bit_cast(unsigned int, __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _w1, 0x05010500u)), _sc, _bi) * _dh2);
+      _bl[0][_p0 + 3][_swiz] = __builtin_bit_cast(unsigned int, __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _w1, 0x05030502u)), _sc, _bi) * _dh2);
       __builtin_amdgcn_s_barrier();
       int _buf = 0;
       _Pragma("unroll 1") for (int _k = 0; _k < _k_slice; ++_k) {
@@ -3108,7 +3109,7 @@ def _gfx900_gemm_v3_q8_kernel(out:UOp, raw:UOp, x:UOp, *, tok:UOp, out_features:
           _xp += 16; _rp += 17;
           _nx = _a_ok ? *(const _u4a*)_xp : (_u4){0u, 0u, 0u, 0u};
           _nw = *(const _u2*)(_rp + 1 + _grp * 4);
-          if (_grp == 0) _nd = _rp[0];
+          _nd = _rp[0];
         }
         _h2 _ha[16];
         _Pragma("unroll") for (int _i = 0; _i < 16; ++_i) _ha[_i] = __builtin_bit_cast(_h2, 0u);
@@ -3127,24 +3128,25 @@ def _gfx900_gemm_v3_q8_kernel(out:UOp, raw:UOp, x:UOp, *, tok:UOp, out_features:
           _ha[12] = __builtin_elementwise_fma(_a3, _b0, _ha[12]); _ha[13] = __builtin_elementwise_fma(_a3, _b1, _ha[13]);
           _ha[14] = __builtin_elementwise_fma(_a3, _b2, _ha[14]); _ha[15] = __builtin_elementwise_fma(_a3, _b3, _ha[15]);
         }
-        _Pragma("unroll") for (int _j = 0; _j < 4; ++_j) {
-          float _sj = _sl[_buf][_n0 + _j];
-          _Pragma("unroll") for (int _i = 0; _i < 4; ++_i) {
-            unsigned int _hu = __builtin_bit_cast(unsigned int, _ha[_i * 4 + _j]);
-            asm("v_mad_mix_f32 %0, %1, %2, %0 op_sel_hi:[1,0,0]" : "+v"(_acc[_i * 4 + _j]) : "v"(_hu), "v"(_sj));
-            asm("v_mad_mix_f32 %0, %1, %2, %0 op_sel:[1,0,0] op_sel_hi:[1,0,0]" : "+v"(_acc[_i * 4 + _j]) : "v"(_hu), "v"(_sj));
+        if ((_k & 3) == 3 || !_has_next) {
+          _Pragma("unroll") for (int _i = 0; _i < 16; ++_i) {
+            unsigned int _hu = __builtin_bit_cast(unsigned int, _ha[_i]);
+            asm("v_mad_mix_f32 %0, %1, 1.0, %0 op_sel_hi:[1,0,0]" : "+v"(_acc[_i]) : "v"(_hu));
+            asm("v_mad_mix_f32 %0, %1, 1.0, %0 op_sel:[1,0,0] op_sel_hi:[1,0,0]" : "+v"(_acc[_i]) : "v"(_hu));
+            _ha[_i] = __builtin_bit_cast(_h2, 0u);
           }
         }
         if (_has_next) {
           int _nb = _buf ^ 1;
           _al[_nb][_p0 + 0][_swiz] = _nx.x; _al[_nb][_p0 + 1][_swiz] = _nx.y;
           _al[_nb][_p0 + 2][_swiz] = _nx.z; _al[_nb][_p0 + 3][_swiz] = _nx.w;
+          unsigned int _nd16 = (unsigned int)_nd;
+          _h2 _nd2 = __builtin_bit_cast(_h2, _nd16 | (_nd16 << 16)) * _s128;
           unsigned int _u0 = _nw.x ^ 0x80808080u, _u1 = _nw.y ^ 0x80808080u;
-          _bl[_nb][_p0 + 0][_swiz] = __builtin_bit_cast(unsigned int, __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _u0, 0x05010500u)), _sc, _bi));
-          _bl[_nb][_p0 + 1][_swiz] = __builtin_bit_cast(unsigned int, __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _u0, 0x05030502u)), _sc, _bi));
-          _bl[_nb][_p0 + 2][_swiz] = __builtin_bit_cast(unsigned int, __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _u1, 0x05010500u)), _sc, _bi));
-          _bl[_nb][_p0 + 3][_swiz] = __builtin_bit_cast(unsigned int, __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _u1, 0x05030502u)), _sc, _bi));
-          if (_grp == 0) _sl[_nb][_row] = (float)__builtin_bit_cast(_Float16, _nd) * 128.0f;
+          _bl[_nb][_p0 + 0][_swiz] = __builtin_bit_cast(unsigned int, __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _u0, 0x05010500u)), _sc, _bi) * _nd2);
+          _bl[_nb][_p0 + 1][_swiz] = __builtin_bit_cast(unsigned int, __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _u0, 0x05030502u)), _sc, _bi) * _nd2);
+          _bl[_nb][_p0 + 2][_swiz] = __builtin_bit_cast(unsigned int, __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _u1, 0x05010500u)), _sc, _bi) * _nd2);
+          _bl[_nb][_p0 + 3][_swiz] = __builtin_bit_cast(unsigned int, __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _u1, 0x05030502u)), _sc, _bi) * _nd2);
           _buf = _nb;
         }
         __builtin_amdgcn_s_barrier();
@@ -3233,10 +3235,10 @@ def _gfx900_gemm_v4_q8_kernel(out:UOp, raw:UOp, x:UOp, *, tok:UOp, out_features:
       _Pragma("unroll") for (int _i = 0; _i < 32; ++_i) { _acc[_i] = 0.0f; _ha[_i] = __builtin_bit_cast(_h2, 0u); }
       _u4 _xv = _a_ok ? *(const _u4a*)_xp : (_u4){0u, 0u, 0u, 0u};
       _u2 _wv = *(const _u2*)(_rp + 1 + _grp * 4);
-      unsigned short _dh = (_grp == 0) ? _rp[0] : 0;
+      unsigned short _dh = _rp[0];
       _al[0][_p0 + 0].u[_row] = _xv.x; _al[0][_p0 + 1].u[_row] = _xv.y;
       _al[0][_p0 + 2].u[_row] = _xv.z; _al[0][_p0 + 3].u[_row] = _xv.w;
-      unsigned int _d16 = (unsigned int)__builtin_amdgcn_mov_dpp((int)_dh, 0x00, 0xf, 0xf, true) & 0xFFFFu;
+      unsigned int _d16 = (unsigned int)_dh;
       _h2 _dh2 = __builtin_bit_cast(_h2, _d16 | (_d16 << 16)) * _s128;
       unsigned int _w0 = _wv.x ^ 0x80808080u, _w1 = _wv.y ^ 0x80808080u;
       _bl[0][_p0 + 0].u[_row] = __builtin_bit_cast(unsigned int, __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _w0, 0x05010500u)), _sc, _bi) * _dh2);
@@ -3285,7 +3287,7 @@ def _gfx900_gemm_v4_q8_kernel(out:UOp, raw:UOp, x:UOp, *, tok:UOp, out_features:
           _ha[28] = __builtin_elementwise_fma(_a7, _b0, _ha[28]); _ha[29] = __builtin_elementwise_fma(_a7, _b1, _ha[29]);
           _ha[30] = __builtin_elementwise_fma(_a7, _b2, _ha[30]); _ha[31] = __builtin_elementwise_fma(_a7, _b3, _ha[31]);
         }
-        if ((_k & 1) == 1 || !_has_next) {
+        if ((_k & 3) == 3 || !_has_next) {
           _Pragma("unroll") for (int _i = 0; _i < 32; ++_i) {
             unsigned int _hu = __builtin_bit_cast(unsigned int, _ha[_i]);
             asm("v_mad_mix_f32 %0, %1, 1.0, %0 op_sel_hi:[1,0,0]" : "+v"(_acc[_i]) : "v"(_hu));
@@ -3297,7 +3299,7 @@ def _gfx900_gemm_v4_q8_kernel(out:UOp, raw:UOp, x:UOp, *, tok:UOp, out_features:
           int _nb = _buf ^ 1;
           _al[_nb][_p0 + 0].u[_row] = _nx.x; _al[_nb][_p0 + 1].u[_row] = _nx.y;
           _al[_nb][_p0 + 2].u[_row] = _nx.z; _al[_nb][_p0 + 3].u[_row] = _nx.w;
-          unsigned int _nd16 = (unsigned int)__builtin_amdgcn_mov_dpp((int)_nd, 0x00, 0xf, 0xf, true) & 0xFFFFu;
+          unsigned int _nd16 = (unsigned int)_nd;
           _h2 _nd2 = __builtin_bit_cast(_h2, _nd16 | (_nd16 << 16)) * _s128;
           unsigned int _u0 = _nw.x ^ 0x80808080u, _u1 = _nw.y ^ 0x80808080u;
           _bl[_nb][_p0 + 0].u[_row] = __builtin_bit_cast(unsigned int, __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _u0, 0x05010500u)), _sc, _bi) * _nd2);

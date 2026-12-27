@@ -962,7 +962,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       ne_loc_rt = int(wg_t.uop.shard_shape[0])
       nd_ep = ndev if ep_mo else 1
       ax_ep = 0 if ep_mo else None
-      bm_rt = (16 if T_pad <= 512 else 32) if use_soa else 32
+      bm_rt = (32 if T_pad >= 256 else 16) if use_soa else 32
       k_rt, mt_rt = K.gfx900_moe_route(T_pad * c.num_experts_per_tok, ne_loc_rt, bm_rt, ndev=nd_ep)
       rt_outs = ops.run_uop(k_rt, (_alloc((T_pad * c.num_experts_per_tok,), dtypes.int32, ax=ax_ep, d=d_i),
                                    _alloc((mt_rt,), dtypes.int32, ax=ax_ep, d=d_i), _alloc((mt_rt,), dtypes.int32, ax=ax_ep, d=d_i),
@@ -1051,11 +1051,12 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       nd_ep_d = ndev if ep_dn else 1
       ax_ep_d = 0 if ep_dn else None
       rb_d = int(prod(int(d0) for d0 in mp_d[1].uop.max_shard_shape))
+      xd_out_dt = dtypes.half if (use_soa and not ep_dn) else dtypes.float32
       if use_soa:
         xm_dt = dtypes.half if x_mid.dtype == dtypes.half else dtypes.float32
         k_md = K.gfx900_moe_q6_soa(T_pad, c.num_experts_per_tok, c.num_experts_per_tok, ne_loc_d,
                                    int(wd_t.shape[1]), int(wd_t.shape[2]), rb_d, rb_d, mt_rt, bm=bm_rt,
-                                   is_down=True, x_dt=xm_dt, out_dt=dtypes.float32, ndev=nd_ep_d)
+                                   is_down=True, x_dt=xm_dt, out_dt=xd_out_dt, ndev=nd_ep_d)
         xm_rows = nd_ep_d * T_pad * c.num_experts_per_tok
         if x_mid.dtype == xm_dt and x_mid.uop.has_buffer_identity(after_ok=True):
           xm_in = x_mid.reshape(xm_rows, int(wd_t.shape[2]))
@@ -1079,7 +1080,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         else:
           xm_in = (x_mid.half() if xm_dt == dtypes.half else x_mid.float()).reshape(T_pad * c.num_experts_per_tok, int(wd_t.shape[2])).contiguous()
       md_args = (mp_d[1], xm_in, *rt_outs, *((sel.flatten(),) if (use_soa and ep_dn) else ()))
-      (x_down,) = ops.run_uop(k_md, (_alloc((1, T_pad, c.num_experts_per_tok, int(wd_t.shape[1])), ax=ax_ep_d, d=d_i),), *md_args)
+      (x_down,) = ops.run_uop(k_md, (_alloc((1, T_pad, c.num_experts_per_tok, int(wd_t.shape[1])), xd_out_dt, ax=ax_ep_d, d=d_i),), *md_args)
       if ep_dn:
         x_down = (x_down.reshape(ndev, 1, T_pad, c.num_experts_per_tok, int(wd_t.shape[1])) * probs.unsqueeze(-1)).sum(-2, keepdim=True)
         ep_red = True
@@ -1136,7 +1137,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         if sp_t_loc > 0: shexp = _shard_sp(shexp, T_pad, sp_t_loc)
     return x_down, ep_red, probs, shexp
 
-  def _run_blocks(x:Tensor, xn:Tensor, block_ids:Sequence[int], start_pos:int|UOp, T:int|UOp, T_pad:int,
+  def _run_blocks(x:Tensor, xn:Tensor|None, block_ids:Sequence[int], start_pos:int|UOp, T:int|UOp, T_pad:int,
                   save_snaps:bool=False, keep_all_last:bool=False, bank:_SlotBank=bank0) -> tuple[Tensor, Tensor]:
     n_snap = (T_pad - 1) if save_snaps else 0
     h_dt = dtypes.half if T_pad >= 16 and T_pad % 16 == 0 else dtypes.float32
@@ -1149,7 +1150,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     for i in block_ids:
       p, last, d_i = f"blk.{i}.", (i == c.n_blk - 1), layer_devs[i]
       if x.device != d_i:
-        x, xn = _pipe_to(x, d_i), _pipe_to(xn, d_i)
+        x = _pipe_to(x, d_i)
+        xn = None if (T_pad >= 16 and T_pad % 16 == 0) else (_pipe_to(xn, d_i) if xn is not None else None)
       frq_t = frq_by_dev[d_i]
       if (pt := bank.ple_tables.get(i)) is not None:
         emb = pt.read(start_pos, T_pad, d_i).reshape(1, T_pad, -1).float()
@@ -1175,7 +1177,12 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         w_an = weights[p+"hc_attn_norm.weight"]
         k_n0 = QK.hc_res_norm(C_hc, D, T_loc, mode=0, eps=c.norm_eps, x_dt=x.dtype, w_dt=w_an.dtype, xn_dt=h_dt)
         (xn,) = ops.run_uop(k_n0, (_alloc((1, T_loc, C_hc * D), h_dt, ax=ax_sp, d=d_i),), x, w_an, vt_mhc)
+      elif xn is None:
+        w_an = weights[p+"hc_attn_norm.weight"]
+        k_n0 = QK.hc_res_norm(C_hc, D, T_loc, mode=0, eps=c.norm_eps, x_dt=x.dtype, w_dt=w_an.dtype, xn_dt=h_dt)
+        (xn,) = ops.run_uop(k_n0, (_alloc((1, T_loc, C_hc * D), h_dt, ax=ax_sp, d=d_i),), x, w_an, vt_mhc)
 
+      assert xn is not None
       h_a, di_a = _hc_mix(xn, p+"hc_attn_down_inject.weight", p+"hc_attn_up.weight", vt_mhc, T_loc, h_dt)
       h = _allgather_sp(h_a, T_pad, T_loc, vt=T) if seq_par else h_a
       if c.ssm_layers[i]:
@@ -1278,6 +1285,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     if seq_par:
       xn = _select_last_sp(xn, T, T_sp)
       if keep_all_last: x = _allgather_sp(x, T_pad, T_loc)
+    assert xn is not None
     return x, xn
 
   def _run_blocks_batch(x:Tensor, xn:Tensor, block_ids:Sequence[int], slot_ids:tuple[int, ...], sps:Sequence[int|UOp]) -> tuple[Tensor, Tensor]:
@@ -1692,31 +1700,33 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   def _make_pipe_stage_fxns(bank:_SlotBank, use_mtp:bool=False) -> list[Callable]|None:
     if not (amd_pipe and len(stages) >= 2 and len(stages) == len({d for d, _ in stages})): return None
     def _make_stage0(blks:list[int]) -> Callable:
-      def _s0(tokens:Tensor, start_pos:int|UOp) -> tuple[Tensor, ...]:
+      def _s0(tokens:Tensor, start_pos:int|UOp) -> Tensor|tuple[Tensor, Tensor]:
         x, xn, x0, T, T_pad = _embed(tokens)
-        x, xn = _run_blocks(x, xn, blks, start_pos, T, T_pad, bank=bank)
-        return (x, xn, x0) if use_mtp else (x, xn)
+        x, _ = _run_blocks(x, xn, blks, start_pos, T, T_pad, bank=bank)
+        if use_mtp: return x, (x0.half().contiguous() if T_pad >= 16 and T_pad % 16 == 0 else x0)
+        return x
       return _s0
     def _make_stage_mid(d_st:str, blks:list[int]) -> Callable:
       if use_mtp:
-        def _sm_mtp(x:Tensor, xn:Tensor, x0:Tensor, start_pos:int|UOp, T:int|UOp) -> tuple[Tensor, Tensor, Tensor]:
-          x, xn = _run_blocks(x, xn, blks, start_pos, T, int(x.max_shape[1]), bank=bank)
-          return x, xn, _pipe_to(x0, d_st)
+        def _sm_mtp(x:Tensor, x0:Tensor, start_pos:int|UOp, T:int|UOp) -> tuple[Tensor, Tensor]:
+          x, _ = _run_blocks(x, None, blks, start_pos, T, int(x.max_shape[1]), bank=bank)
+          return x, _pipe_to(x0, d_st)
         return _sm_mtp
-      def _sm(x:Tensor, xn:Tensor, start_pos:int|UOp, T:int|UOp) -> tuple[Tensor, Tensor]:
-        return _run_blocks(x, xn, blks, start_pos, T, int(x.max_shape[1]), bank=bank)
+      def _sm(x:Tensor, start_pos:int|UOp, T:int|UOp) -> Tensor:
+        x, _ = _run_blocks(x, None, blks, start_pos, T, int(x.max_shape[1]), bank=bank)
+        return x
       return _sm
     def _make_stage_last(blks:list[int]) -> Callable:
       if use_mtp:
-        def _sl_mtp(x:Tensor, xn:Tensor, x0:Tensor, temperature:Tensor, start_pos:int|UOp, T:int|UOp) -> Tensor:
+        def _sl_mtp(x:Tensor, x0:Tensor, temperature:Tensor, start_pos:int|UOp, T:int|UOp) -> Tensor:
           T_pad = int(x.max_shape[1])
-          x_all, xn = _run_blocks(x, xn, blks, start_pos, T, T_pad, keep_all_last=True, bank=bank)
+          x_all, xn = _run_blocks(x, None, blks, start_pos, T, T_pad, keep_all_last=True, bank=bank)
           xn, deps = _mtp_post(x_all, xn, x0, start_pos, T, T_pad)
           return _head(xn, temperature, T_pad, deps=deps)
         return _sl_mtp
-      def _sl(x:Tensor, xn:Tensor, temperature:Tensor, start_pos:int|UOp, T:int|UOp) -> Tensor:
+      def _sl(x:Tensor, temperature:Tensor, start_pos:int|UOp, T:int|UOp) -> Tensor:
         T_pad = int(x.max_shape[1])
-        _, xn = _run_blocks(x, xn, blks, start_pos, T, T_pad, bank=bank)
+        _, xn = _run_blocks(x, None, blks, start_pos, T, T_pad, bank=bank)
         return _head(xn, temperature, T_pad)
       return _sl
     return [_make_stage0(stages[0][1]),
@@ -1726,11 +1736,12 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   def _make_embd_stage0_fxn(bank:_SlotBank, use_mtp:bool=False) -> Callable|None:
     if not (amd_pipe and len(stages) >= 2 and len(stages) == len({d for d, _ in stages})): return None
     blks = stages[0][1]
-    def _es0(x0:Tensor, start_pos:int|UOp, T:int|UOp) -> tuple[Tensor, ...]:
+    def _es0(x0:Tensor, start_pos:int|UOp, T:int|UOp) -> Tensor|tuple[Tensor, Tensor]:
       T_pad = int(x0.max_shape[1])
       x, xn = _embed_from_x0(x0, T, T_pad)
-      x, xn = _run_blocks(x, xn, blks, start_pos, T, T_pad, bank=bank)
-      return (x, xn, x0) if use_mtp else (x, xn)
+      x, _ = _run_blocks(x, xn, blks, start_pos, T, T_pad, bank=bank)
+      if use_mtp: return x, (x0.half().contiguous() if T_pad >= 16 and T_pad % 16 == 0 else x0)
+      return x
     return _es0
 
   pipe_stage_fxns: list[Callable]|None = _make_pipe_stage_fxns(bank0, use_mtp=has_mtp)

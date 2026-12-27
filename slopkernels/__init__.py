@@ -301,7 +301,7 @@ def _b_gfx900_gemm() -> UOp:
                                        out_features=outf, in_features=inf, ggml_type=qt, valid_tokens=_v(3, "valid_tokens"))
 
 def _b_gfx900_gemm_v3() -> UOp:
-  qt, tok, inf, outf, ks = _t("qtype", 8, 14), _t("tokens", 16), _t("in_features", 32), _t("out_features", 16), _t("ks", 1, 8)
+  qt, tok, inf, outf, ks = _t("qtype", 8, 14), _t("tokens", 16), _t("in_features", 32), _t("out_features", 16), _t("ks", 1, 16)
   rb = _t("raw_bytes", 1, 1 << 40)
   p_out, p_raw, p_x, vt = _p(0, (tok, outf), "f32"), _p(1, (rb,), "u8"), _p(2, (tok, inf), "f16"), _v(3, "valid_tokens")
   # Direct path (ks == 1): zero extra allocation, zero reduce launch
@@ -322,7 +322,7 @@ def _b_gfx900_gemm_v3() -> UOp:
   return UOp(Ops.WHERE, src=(ks.eq(1), direct, splitk))
 
 def _b_gfx900_gemm_v4() -> UOp:
-  tok, inf, outf, ks = _t("tokens", 128), _t("in_features", 32), _t("out_features", 128), _t("ks", 1, 8)
+  tok, inf, outf, ks = _t("tokens", 128), _t("in_features", 32), _t("out_features", 128), _t("ks", 1, 16)
   rb = _t("raw_bytes", 1, 1 << 40)
   p_out, p_raw, p_x, vt = _p(0, (tok, outf), "f32"), _p(1, (rb,), "u8"), _p(2, (tok, inf), "f16"), _v(3, "valid_tokens")
   k_q8_1 = _gguf._gfx900_gemm_v4_q8_kernel(p_out, p_raw, p_x, tok=tok, out_features=outf, in_features=inf, valid_tokens=vt, ks=UOp.const(1, dtypes.weakint))
