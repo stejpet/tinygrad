@@ -4,13 +4,14 @@ from dataclasses import dataclass, replace
 from typing import Callable
 from tinygrad import Tensor, nn, UOp, TinyJit, getenv, function, dtypes, Device
 from tinygrad.llm import ops
-from tinygrad.llm.gguf import gguf_parse, gguf_shard, gguf_load_devices, gguf_pad_entry, gguf_pad_interleave_gdn, GGUFPackedTable, _GGML_QUANT, find_packed
+from tinygrad.llm.gguf import gguf_parse, gguf_shard, gguf_load_devices, gguf_pad_entry, gguf_pad_interleave_gdn, gguf_pad_interleave_qsa, GGUFPackedTable, _GGML_QUANT, find_packed
 from tinygrad.llm.hf import hf_load
 from tinygrad.llm.lora import LoraTensors, apply_embd_lora, apply_lora, load_loras
 from tinygrad.llm.ops import amd_custom_kernels_supported
 from tinygrad.llm.runner import LLMRunner
 from tinygrad.uop.ops import resolve, smax, ssimplify
-from tinygrad.helpers import SLOP, unwrap, round_up, ceildiv, get_child
+from tinygrad.helpers import SLOP, unwrap, round_up, ceildiv, get_child, ContextVar
+QWEN4_B2B_SHARD_QSA = ContextVar("QWEN4_B2B_SHARD_QSA", 1)
 
 StartPos = tuple[int|UOp, ...]
 Sublayer = Callable[[Tensor], tuple[Tensor, Tensor|None]]
@@ -1240,7 +1241,8 @@ def load_gguf_weights(kv:dict, entries:dict[str, tuple[Tensor, tuple[int, ...], 
       while len(sh) > 1 and sh[0] == 1: sh = sh[1:]
       entries[k] = (d, sh, t)
   kda = arch in ('kimi-linear', 'glm5-next', 'kimi-k3', 'bailingmoe3')
-  n_heads, n_kv_heads = kv[f'{arch}.attention.head_count'], kv[f'{arch}.attention.head_count_kv']
+  n_heads, raw_n_kv_heads = kv[f'{arch}.attention.head_count'], kv[f'{arch}.attention.head_count_kv']
+  n_kv_heads = raw_n_kv_heads
   shard_map, repeats, qwen4_b2b = {}, {}, False
   if shard > 1:
     if not kv.get(f'{arch}.attention.kv_lora_rank') and n_kv_heads < shard and shard % n_kv_heads == 0:
@@ -1261,14 +1263,21 @@ def load_gguf_weights(kv:dict, entries:dict[str, tuple[Tensor, tuple[int, ...], 
   if not keep_draft and not keep_mtp:
     entries = {k: v for k, v in entries.items() if not k.startswith('nextn.') and (not k.startswith('blk.') or int(k.split('.')[1]) < num_blocks_load)}
   b2b_transform = None
+  qsa_can_shard = False
+  head_dim = kv.get(f'{arch}.attention.key_length', 0)
   if qwen4_b2b:
-    # Hybrid EP MoE + padded TP GDN & shared experts + TP emb/out, keeping attention/mHC/indexer/norms replicated
+    # Hybrid EP MoE + padded TP GDN & shared experts + padded TP QSA Q-heads + TP emb/out, keeping KV/mHC/indexer/norms replicated
     kv.setdefault(f'{arch}.vocab_size', entries['token_embd.weight'][1][0])
     h_k, d_k = kv[f'{arch}.ssm.group_count'], kv[f'{arch}.ssm.state_size']
     h_v, d_v = kv[f'{arch}.ssm.time_step_rank'], kv[f'{arch}.ssm.inner_size'] // kv[f'{arch}.ssm.time_step_rank']
     gdn_can_shard = all(d_v % _GGML_QUANT.get(typ, (1,))[0] == 0 for k, (_, _, typ) in entries.items() if k.endswith('ssm_out.weight'))
     gdn_kinds = {'attn_qkv_gate.weight': ('qkv_gate', 0), 'ssm_conv1d.weight': ('conv1d', 0), 'ssm_beta_alpha.weight': ('beta_alpha', 0),
                  'ssm_a': ('head_vec', 0), 'ssm_dt.bias': ('head_vec', 0), 'ssm_out.weight': ('ssm_out', 1)}
+    qsa_can_shard = (bool(QWEN4_B2B_SHARD_QSA.value) and not repeats and head_dim > 0
+                     and n_heads % raw_n_kv_heads == 0 and (n_heads // raw_n_kv_heads) >= shard
+                     and all(head_dim % _GGML_QUANT.get(typ, (1,))[0] == 0 for k, (_, _, typ) in entries.items() if k.endswith('attn_output.weight'))
+                     and all(sh[0] == 2 * n_heads * head_dim for k, (_, sh, _) in entries.items() if k.endswith('attn_q.weight')))
+    qsa_kinds = {'attn_q.weight': ('attn_q', 0), 'attn_output.weight': ('attn_output', 1)}
     sh_blk = max((_GGML_QUANT.get(typ, (1,))[0] for k, (_, _, typ) in entries.items() if k.endswith('ffn_down_shexp.weight')), default=1)
     def b2b_transform(name:str, ent:tuple[Tensor, tuple[int, ...], int]):
       suf = re.sub(r"^blk\.\d+\.", "", name)
@@ -1279,6 +1288,9 @@ def load_gguf_weights(kv:dict, entries:dict[str, tuple[Tensor, tuple[int, ...], 
       if gdn_can_shard and suf in gdn_kinds:
         kind, ax = gdn_kinds[suf]
         return gguf_pad_interleave_gdn(ent, kind, shard, h_k, d_k, h_v, d_v), ax
+      if qsa_can_shard and suf in qsa_kinds:
+        kind, ax = qsa_kinds[suf]
+        return gguf_pad_interleave_qsa(ent, kind, shard, n_heads, raw_n_kv_heads, head_dim), ax
       return ent, None
   pipe_splits: tuple[int, ...] = (tuple(pipeline) if isinstance(pipeline, (tuple, list)) else
     tuple(num_blocks_load // pipeline + (1 if i >= pipeline - (num_blocks_load % pipeline) else 0) for i in range(pipeline)) if pipeline > 1 else ())
@@ -1312,7 +1324,10 @@ def load_gguf_weights(kv:dict, entries:dict[str, tuple[Tensor, tuple[int, ...], 
       lora_map = load_loras(loras, device_map=lora_dev_map, target_shapes=target_shapes)
     else:
       eff_shard_map = {k: v.uop.axis for k, v in state_dict.items() if v.uop.axis is not None}
-      lora_map = load_loras(loras, devices=devices, shard_map=eff_shard_map, repeats=({} if qwen4_b2b else repeats), target_shapes=target_shapes)
+      head_interleave = ({k: (raw_n_kv_heads, n_heads // raw_n_kv_heads, 2 * head_dim if k.endswith('attn_q.weight') else head_dim)
+                          for k in state_dict if k.endswith(('attn_q.weight', 'attn_output.weight'))} if (qwen4_b2b and qsa_can_shard) else None)
+      lora_map = load_loras(loras, devices=devices, shard_map=eff_shard_map, repeats=({} if qwen4_b2b else repeats),
+                            target_shapes=target_shapes, head_interleave=head_interleave)
   return state_dict, lora_map, block_devices, pipe_splits
 
 class Transformer(LLMRunner):
