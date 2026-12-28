@@ -186,5 +186,106 @@ class TestPipeUXFast(unittest.TestCase):
       out1 = j1(inp).numpy()
       np.testing.assert_allclose(out1, np.full((1, 8), 7.0, dtype=np.float32))
 
+  def test_deferred_rollback_mtp_zero_per_step_rollback_and_lossless_parity(self):
+    from tinygrad.llm.runner import _TailSeq, _fast_host_ints
+    # 1. Verify _TailSeq O(1) view semantics
+    ts = _TailSeq([10, 20, 30, 40], 3, [50, 60])
+    self.assertEqual(len(ts), 5)
+    self.assertEqual([ts[i] for i in range(5)], [10, 20, 30, 50, 60])
+    self.assertEqual(ts[-1], 60)
+    self.assertEqual(ts[1:4], [20, 30, 50])
+
+    # 2. Verify deferred_rollback=True skips per-step rollback_jits and stays bit-exact with mtp=0
+    with Context(DEV="CPU"):
+      t0, t1 = Tensor([[42]], dtype=dtypes.int32, device="CPU").realize(), Tensor([[99]], dtype=dtypes.int32, device="CPU").realize()
+      self.assertEqual(_fast_host_ints((t0, t1)), [42, 99])
+
+      def _make_runner(with_mtp:bool, bias_seq:list[int]):
+        st = Tensor([0], dtype=dtypes.int32, device="CPU").realize()
+        sn = [Tensor([0], dtype=dtypes.int32, device="CPU").realize(), Tensor([0], dtype=dtypes.int32, device="CPU").realize()]
+        rb_calls = [0]
+        step_idx = [0]
+        def _next_val(s:int, tok:int) -> int:
+          return (s * 3 + tok + 7) % 97
+        def _step(tokens:Tensor, temp:Tensor, sp:UOp) -> Tensor:
+          t_arr = tokens.numpy().reshape(-1)
+          cur = int(st.numpy()[0])
+          for tok in t_arr: cur = _next_val(cur, int(tok))
+          st.assign(Tensor([cur], dtype=dtypes.int32, device="CPU")).realize()
+          return Tensor([[(cur + 1) % 50]], dtype=dtypes.int32, device="CPU").realize()
+        if not with_mtp:
+          return LLMRunner({1: _step}, {}, max_context=64, recurrent=True), rb_calls
+        def _mk_d1(k:int):
+          def _fn(tokens:Tensor, temp:Tensor, sp:UOp) -> Tensor:
+            b = bias_seq[step_idx[0] % len(bias_seq)]
+            return Tensor([[(int(st.numpy()[0]) + 1 + b) % 50]], dtype=dtypes.int32, device="CPU").realize()
+          return _fn
+        def _mk_d2(k:int):
+          def _fn(tokens:Tensor, temp:Tensor, sp:UOp, sp2:UOp) -> tuple[Tensor, Tensor]:
+            b = bias_seq[step_idx[0] % len(bias_seq)]
+            step_idx[0] += 1
+            t_in = int(tokens.numpy().reshape(-1)[-1])
+            s0 = _next_val(int(st.numpy()[0]), t_in)
+            d1_v = (s0 + 1 + (b & 1)) % 50
+            s1 = _next_val(s0, d1_v)
+            d2_v = (s1 + 1 + ((b >> 1) & 1)) % 50
+            return (Tensor([[d1_v]], dtype=dtypes.int32, device="CPU").realize(),
+                    Tensor([[d2_v]], dtype=dtypes.int32, device="CPU").realize())
+          return _fn
+        def _mk_ver(tv:int):
+          def _fn(tokens:Tensor, temp:Tensor, sp:UOp, rec_slot:UOp) -> Tensor:
+            rs = int(rec_slot.unbind()[1]) if isinstance(rec_slot, UOp) else int(rec_slot)
+            cur = int((st if rs == 0 else sn[rs - 1]).numpy()[0])
+            t_arr = tokens.numpy().reshape(-1)
+            outs = []
+            for j, tok in enumerate(t_arr):
+              cur = _next_val(cur, int(tok))
+              outs.append((cur + 1) % 50)
+              if j < tv - 1: sn[j].assign(Tensor([cur], dtype=dtypes.int32, device="CPU")).realize()
+              else: st.assign(Tensor([cur], dtype=dtypes.int32, device="CPU")).realize()
+            return Tensor([outs], dtype=dtypes.int32, device="CPU").realize()
+          return _fn
+        def _mk_rb(slot:int):
+          def _fn():
+            rb_calls[0] += 1
+            st.assign(sn[slot]).realize()
+          return _fn
+        def _mk_sp(slot:int):
+          def _fn(): pass
+          return _fn
+        bundle = MTPBundle(
+          2,
+          {k: _mk_d1(k) for k in (1, 2, 3)},
+          _mk_d1(1),
+          {tv: _mk_ver(tv) for tv in (2, 3)},
+          {s: _mk_rb(s) for s in (0, 1)},
+          {s: _mk_sp(s) for s in (0, 1, 2)},
+          "CPU",
+          draft2_jits={k: _mk_d2(k) for k in (1, 2, 3)},
+          deferred_rollback=True,
+        )
+        return LLMRunner({1: _step}, {}, max_context=64, recurrent=True, mtp=bundle), rb_calls
+
+      # Bias sequence forces mix of n_acc=0, n_acc=1, n_acc=2!
+      prompt = [3, 11, 5]
+      r_ref, _ = _make_runner(False, [0])
+      g_ref = r_ref.generate(list(prompt), checkpoint=False)
+      ref_out = [next(g_ref) for _ in range(14)]
+      g_ref.close()
+
+      r_mtp, rb_calls = _make_runner(True, [1, 2, 0, 1, 0, 2, 1])
+      with Context(MTP_ADAPTIVE=0):
+        g_mtp = r_mtp.generate(list(prompt), checkpoint=False)
+        mtp_out = [next(g_mtp) for _ in range(14)]
+        # ZERO rollback_jits called during active MTP generation!
+        self.assertEqual(rb_calls[0], 0)
+        g_mtp.close()
+      self.assertEqual(mtp_out, ref_out)
+      # Follow-up non-MTP decode_one must see the flushed committed state and match ref!
+      g_ref2 = r_ref.generate(list(prompt) + ref_out, checkpoint=False)
+      next_ref = next(g_ref2); g_ref2.close()
+      nxt_t = r_mtp.decode_one(mtp_out[-1], len(prompt) + len(mtp_out) - 1, list(prompt) + mtp_out)
+      self.assertEqual(int(nxt_t.numpy().reshape(-1)[0]), next_ref)
+
 if __name__ == "__main__":
   unittest.main()

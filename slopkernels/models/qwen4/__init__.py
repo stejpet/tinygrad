@@ -1207,7 +1207,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     return x_down, ep_red, probs, shexp
 
   def _run_blocks(x:Tensor, xn:Tensor|None, block_ids:Sequence[int], start_pos:int|UOp, T:int|UOp, T_pad:int,
-                  save_snaps:bool=False, keep_all_last:bool=False, bank:_SlotBank=bank0) -> tuple[Tensor, Tensor]:
+                  save_snaps:bool=False, keep_all_last:bool=False, bank:_SlotBank=bank0,
+                  rec_slot:int|UOp|None=None, x_out_buf:Tensor|None=None) -> tuple[Tensor, Tensor]:
     n_snap = (T_pad - 1) if save_snaps else 0
     h_dt = dtypes.half if T_pad >= 16 and T_pad % 16 == 0 else dtypes.float32
     seq_par = (sharded and ndev > 1 and x.uop.axis == 1)
@@ -1233,7 +1234,15 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         ps_t = bank.ple_states[i]
         nc_in = nc_raw.cast(ps_t.dtype)
         nc = _allgather_sp(nc_in, T_pad, T_loc, vt=T) if seq_par else nc_in
-        pwin = Tensor(start_pos, device=d_i).eq(0).where(0, ps_t).cat(nc[:, :T], dim=1).pad_to((1, ple_hist + T_pad, C_hc * D)).contiguous()
+        if save_snaps and rec_slot is not None and i in bank.ple_snaps:
+          rs_t = Tensor(rec_slot, device=d_i)
+          if max_draft >= 2:
+            ps_src = rs_t.eq(0).where(ps_t, rs_t.eq(1).where(bank.ple_snaps[i][0], bank.ple_snaps[i][1]))
+          else:
+            ps_src = rs_t.eq(0).where(ps_t, bank.ple_snaps[i][0])
+        else:
+          ps_src = ps_t
+        pwin = Tensor(start_pos, device=d_i).eq(0).where(0, ps_src).cat(nc[:, :T], dim=1).pad_to((1, ple_hist + T_pad, C_hc * D)).contiguous()
         p_stores = [ps_t.uop.after(pwin.uop).store(pwin[:, T:T + ple_hist].uop)]
         if save_snaps and i in bank.ple_snaps:
           ps_stack = Tensor.stack(*[pwin[:, min(si + 1, T_pad - 1):min(si + 1, T_pad - 1) + ple_hist] for si in range(max_draft)], dim=0).contiguous()
@@ -1283,19 +1292,22 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
                                            _alloc((1, n_v_gdn, T_pad, 1), ax=ax_g1, d=d_i)), ba, dtb, sa, T)
         cw_s = weights[p+"ssm_conv1d.weight"].flatten(1)
         if save_snaps:
+          use_rs = rec_slot is not None
           k_cqk = QK.gdn_conv_qknorm(n_k_gdn, n_v_gdn, c.head_k_dim, c.conv_kernel, T_pad,
                                      qkv_dt=qkvg.dtype, w_dt=cw_s.dtype, qkv_stride=qkv_s,
-                                     save_snaps=n_snap, max_snaps=max_draft)
+                                     save_snaps=n_snap, max_snaps=max_draft, use_rec_slot=use_rs)
+          cqk_args = (qkvg, cw_s, start_pos, T, rec_slot) if use_rs else (qkvg, cw_s, start_pos, T)
           q, k, v, _, conv_sn_dep = ops.run_uop(k_cqk, (_alloc((1, n_k_gdn, T_pad, c.head_k_dim), ax=ax_g1, d=d_i),
                                                         _alloc((1, n_k_gdn, T_pad, c.head_k_dim), ax=ax_g1, d=d_i),
                                                         _alloc((1, n_v_gdn, T_pad, c.head_v_dim), ax=ax_g1, d=d_i),
                                                         bank.conv_states[i], bank.conv_snaps[i]),
-                                                qkvg, cw_s, start_pos, T)
+                                                *cqk_args)
           k_gd = QK.gdn_gated_delta_snap(n_k_gdn, n_v_gdn, c.head_k_dim, c.head_v_dim, T_pad,
-                                         dpp=(arch >= 11), max_snaps=max_draft)
+                                         dpp=(arch >= 11), max_snaps=max_draft, use_rec_slot=use_rs)
+          gd_args = (q, k, v, beta, alpha, start_pos, rec_slot) if use_rs else (q, k, v, beta, alpha, start_pos)
           core, _, rec_sn_dep = ops.run_uop(k_gd, (_alloc((1, n_v_gdn, T_pad, c.head_v_dim), ax=ax_g1, d=d_i),
                                                    bank.rec_states[i], bank.rec_snaps[i]),
-                                            q, k, v, beta, alpha, start_pos)
+                                            *gd_args)
           core = Tensor(core.uop.after(_effect_dep(conv_sn_dep), _effect_dep(rec_sn_dep)))
         else:
           k_cqk = QK.gdn_conv_qknorm(n_k_gdn, n_v_gdn, c.head_k_dim, c.conv_kernel, T_pad,
@@ -1350,7 +1362,9 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
                                 wsg_dt=w_sg.dtype, di_dt=di_f.dtype, wn_dt=w_nx.dtype, xn_dt=xn_next_dt)
       mr_in = (x, x_down, *(() if ep_red else (probs_in,)), *(() if shexp is None else (shexp, h_mr, w_sg)), di_f, w_nx, vt_mhc)
       if last_only: (xn,) = ops.run_uop(k_mr, (_alloc((1, 1, C_hc * D), xn_next_dt, d=d_i),), *mr_in)
-      else: x, xn = ops.run_uop(k_mr, (_alloc((1, T_loc, C_hc, D), ax=ax_sp, d=d_i), _alloc((1, T_loc, C_hc * D), xn_next_dt, ax=ax_sp, d=d_i)), *mr_in)
+      else:
+        x_dst = x_out_buf if (last and x_out_buf is not None and not seq_par and x_out_buf.device == d_i) else _alloc((1, T_loc, C_hc, D), ax=ax_sp, d=d_i)
+        x, xn = ops.run_uop(k_mr, (x_dst, _alloc((1, T_loc, C_hc * D), xn_next_dt, ax=ax_sp, d=d_i)), *mr_in)
     if seq_par:
       xn = _select_last_sp(xn, T, T_sp)
       if keep_all_last: x = _allgather_sp(x, T_pad, T_loc)
@@ -1573,18 +1587,22 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     return x, xn
 
   def _run_trunk_x0(x0:Tensor, T:int|UOp, T_pad:int, start_pos:int|UOp, save_snaps:bool=False,
-                    keep_all_last:bool=False, bank:_SlotBank=bank0) -> tuple[Tensor|None, Tensor, Tensor]:
+                    keep_all_last:bool=False, bank:_SlotBank=bank0, rec_slot:int|UOp|None=None,
+                    x_out_buf:Tensor|None=None) -> tuple[Tensor|None, Tensor, Tensor]:
     x, xn = _embed_from_x0(x0, T, T_pad)
-    x, xn = _run_blocks(x, xn, range(c.n_blk), start_pos, T, T_pad, save_snaps=save_snaps, keep_all_last=keep_all_last, bank=bank)
+    x, xn = _run_blocks(x, xn, range(c.n_blk), start_pos, T, T_pad, save_snaps=save_snaps, keep_all_last=keep_all_last, bank=bank,
+                        rec_slot=rec_slot, x_out_buf=x_out_buf)
     if xn.device != out_dev:
       xn = _pipe_to(xn, out_dev)
       if keep_all_last: x = _pipe_to(x, out_dev)
     return (x if keep_all_last else None), xn, x0
 
   def _run_trunk(t_in:Tensor, T:int|UOp, T_pad:int, start_pos:int|UOp, save_snaps:bool=False,
-                 keep_all_last:bool=False, bank:_SlotBank=bank0) -> tuple[Tensor|None, Tensor, Tensor]:
+                 keep_all_last:bool=False, bank:_SlotBank=bank0, rec_slot:int|UOp|None=None,
+                 x_out_buf:Tensor|None=None) -> tuple[Tensor|None, Tensor, Tensor]:
     x0 = _embed_toks(t_in, T, T_pad)
-    return _run_trunk_x0(x0, T, T_pad, start_pos, save_snaps=save_snaps, keep_all_last=keep_all_last, bank=bank)
+    return _run_trunk_x0(x0, T, T_pad, start_pos, save_snaps=save_snaps, keep_all_last=keep_all_last, bank=bank,
+                         rec_slot=rec_slot, x_out_buf=x_out_buf)
 
   def _sample_head(h_head:Tensor, temperature:Tensor, draft_vocab:int=0) -> Tensor:
     temp_d = _pipe_to(temperature, out_dev0)
@@ -1633,7 +1651,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   def _mtp_block(t_in:Tensor|None, h_in:Tensor, start_pos:int|UOp, T:int|UOp, T_pad_d:int, compute_head:bool,
                  temperature:Tensor|None=None, e_raw:Tensor|None=None, save_draft_h:bool=True,
                  kv_state:tuple[Tensor, Tensor|None, Tensor|None, Tensor|None]|None=None,
-                 bank:_SlotBank=bank0, draft_vocab:int=0) -> tuple[Tensor, Tensor|None, tuple[Tensor, Tensor|None, Tensor|None, Tensor|None]]:
+                 bank:_SlotBank=bank0, draft_vocab:int=0, h_T:int=0, h_off:int=0, need_x_out:bool=True) -> tuple[Tensor, Tensor|None, tuple[Tensor, Tensor|None, Tensor|None, Tensor|None]]:
     p_m = f"blk.{mtp_blk}."
     h_dt = dtypes.half if T_pad_d >= 16 and T_pad_d % 16 == 0 else dtypes.float32
     if e_raw is None:
@@ -1643,7 +1661,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       e_raw = _pipe_to(e_raw, out_dev)
     w_e, w_h = weights[p_m+"nextn.enorm.weight"], weights[p_m+"nextn.hnorm.weight"]
     k_eh = QK.mtp_eh_norm_cat(C_hc, D, T_pad_d, eps=c.norm_eps, e_dt=e_raw.dtype, h_dt=h_in.dtype,
-                              we_dt=w_e.dtype, wh_dt=w_h.dtype, out_dt=h_dt)
+                              we_dt=w_e.dtype, wh_dt=w_h.dtype, out_dt=h_dt, h_T=h_T, h_off=h_off)
     (eh_in,) = ops.run_uop(k_eh, (_alloc((1, T_pad_d * C_hc, 2 * D), h_dt, d=out_dev),), e_raw, h_in, w_e, w_h, T)
     if tgt == (9, 0, 0) and getenv("GFX900_FAST_DEC", 1) and T_pad_d in (2, 3) and C_hc == 4:
       p_eh = packed.get(p_m+"nextn.eh_proj.weight")
@@ -1656,6 +1674,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         eh_out = ops.run_uop(K.gfx900_q8_lds_gemv(out_loc, 4096, rb_eh, T_pad_d * C_hc, ultra=True),
                              (_alloc((1, T_pad_d * C_hc, out_loc), ax=ax_o, d=p_eh[1].device),), p_eh[1], eh_f)[0]
         if p_eh[4] == 1: eh_out = eh_out.reshape(ndev, 1, T_pad_d * C_hc, out_loc).sum(0)
+        if (lr_eh := loras.get(p_m+"nextn.eh_proj.weight")) is not None:
+          eh_out = apply_lora_fast(eh_f, eh_out, lr_eh, valid_tokens=T_pad_d * C_hc)
       else:
         eh_chunks = [_lin(p_m+"nextn.eh_proj.weight", eh_in[:, ti * C_hc:(ti + 1) * C_hc].contiguous(), C_hc) for ti in range(T_pad_d)]
         eh_out = Tensor.cat(*eh_chunks, dim=1)
@@ -1678,18 +1698,29 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     w_sg = weights[p_m+"ffn_gate_inp_shexp.weight"]
     w_hn = weights[p_m+"nextn.hc_head_norm.weight"]
     xn_out_dt = dtypes.float32 if compute_head else h_dt
-    k_mr = QK.hc_moe_res_norm(1 if ep_red else c.num_experts_per_tok, C_hc, D, R_hc, T_pad_d, int(di_f.shape[-1]), last_only=False, eps=c.norm_eps,
+    mr_last_only = compute_head and (not save_draft_h) and (not need_x_out)
+    k_mr = QK.hc_moe_res_norm(1 if ep_red else c.num_experts_per_tok, C_hc, D, R_hc, T_pad_d, int(di_f.shape[-1]), last_only=mr_last_only, eps=c.norm_eps,
                               x_dt=x.dtype, xd_dt=x_down.dtype, prob_dt=None if ep_red else probs.dtype,
                               sh_dt=None if shexp is None else shexp.dtype, h_dt=h.dtype,
                               wsg_dt=w_sg.dtype, di_dt=di_f.dtype, wn_dt=w_hn.dtype, xn_dt=xn_out_dt)
     mr_in = (x, x_down, *(() if ep_red else (probs,)), *(() if shexp is None else (shexp, h, w_sg)), di_f, w_hn, T)
-    x_out, xn_out = ops.run_uop(k_mr, (_alloc((1, T_pad_d, C_hc, D), d=out_dev), _alloc((1, T_pad_d, C_hc * D), xn_out_dt, d=out_dev)), *mr_in)
+    if mr_last_only:
+      (xn_out,) = ops.run_uop(k_mr, (_alloc((1, 1, C_hc * D), xn_out_dt, d=out_dev),), *mr_in)
+      x_out = None
+    else:
+      x_out, xn_out = ops.run_uop(k_mr, (_alloc((1, T_pad_d, C_hc, D), d=out_dev), _alloc((1, T_pad_d, C_hc * D), xn_out_dt, d=out_dev)), *mr_in)
     if not compute_head:
+      assert x_out is not None
       return x_out, None, kv_out
     assert bank.mtp_draft_h is not None and temperature is not None
-    h_last_d = x_out if T_pad_d == 1 else x_out[:, T_pad_d - 1:T_pad_d].contiguous()
-    dh_st = bank.mtp_draft_h.uop.after(_effect_dep(x_out)).store(h_last_d.uop) if save_draft_h else None
-    xn_last = xn_out if T_pad_d == 1 else xn_out[:, T_pad_d - 1:T_pad_d].contiguous()
+    if save_draft_h:
+      assert x_out is not None
+      h_last_d = x_out if T_pad_d == 1 else x_out[:, T_pad_d - 1:T_pad_d].contiguous()
+      dh_st = bank.mtp_draft_h.uop.after(_effect_dep(x_out)).store(h_last_d.uop)
+    else:
+      h_last_d = x_out
+      dh_st = None
+    xn_last = xn_out if (mr_last_only or T_pad_d == 1) else xn_out[:, T_pad_d - 1:T_pad_d].contiguous()
     h_head, _ = _hc_mix(xn_last, p_m+"nextn.hc_head_down.weight", p_m+"nextn.hc_head_up.weight", 1, 1, dtypes.float32)
     if dh_st is not None: h_head = Tensor(h_head.uop.after(dh_st))
     out_d = _sample_head(h_head, temperature, draft_vocab=draft_vocab)
@@ -1970,8 +2001,9 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       tag = f"{tag_p}draft_{k}" if d_vocab == 0 else f"{tag_p}draft_{k}_v{d_vocab}"
       def _draft_fn(tokens:Tensor, temperature:Tensor, start_pos:int|UOp) -> Tensor:
         t_in = tokens.to(dev)
-        h_in = b_vh[:, :k].contiguous()
-        out_d, _, _ = _mtp_block(t_in, h_in, start_pos, k, k, compute_head=True, temperature=temperature, save_draft_h=True, bank=bank, draft_vocab=d_vocab)
+        out_d, _, _ = _mtp_block(t_in, b_vh, start_pos, k, k, compute_head=True, temperature=temperature, save_draft_h=True,
+                                 bank=bank, draft_vocab=d_vocab, h_T=max_draft + 1, h_off=0)
+        if not sharded and isinstance(out_dev0, str) and out_dev0.startswith("AMD"): return out_d
         return out_d if out_d.dtype == dtypes.int32 else _to_host_out(tag, out_d)
       return TinyJit(_draft_fn)
 
@@ -1979,43 +2011,54 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       tag = f"{tag_p}draft_chain" if d_vocab == 0 else f"{tag_p}draft_chain_v{d_vocab}"
       def _draft_chain_fn(tokens:Tensor, temperature:Tensor, start_pos:int|UOp) -> Tensor:
         t_in = tokens.to(dev)
-        out_d, _, _ = _mtp_block(t_in, b_dh, start_pos, 1, 1, compute_head=True, temperature=temperature, save_draft_h=False, bank=bank, draft_vocab=d_vocab)
+        out_d, _, _ = _mtp_block(t_in, b_dh, start_pos, 1, 1, compute_head=True, temperature=temperature, save_draft_h=False,
+                                 bank=bank, draft_vocab=d_vocab, need_x_out=False)
+        if not sharded and isinstance(out_dev0, str) and out_dev0.startswith("AMD"): return out_d
         return out_d if out_d.dtype == dtypes.int32 else _to_host_out(tag, out_d)
       return TinyJit(_draft_chain_fn)
 
     def _make_draft2(k:int, d_vocab:int=0) -> TinyJit:
       tag = f"{tag_p}draft2_{k}" if d_vocab == 0 else f"{tag_p}draft2_{k}_v{d_vocab}"
-      def _draft2_fn(tokens:Tensor, temperature:Tensor, start_pos:int|UOp, start_pos2:int|UOp) -> Tensor|tuple[Tensor, Tensor]:
+      def _draft2_fn(tokens:Tensor, temperature:Tensor, start_pos:int|UOp, start_pos2:int|UOp) -> Tensor|tuple[Tensor, ...]:
         t_in = tokens.to(dev)
-        h_in = b_vh[:, :k].contiguous()
-        d1_out, h_last_d, kv_st1 = _mtp_block(t_in, h_in, start_pos, k, k, compute_head=True, temperature=temperature, save_draft_h=False,
-                                              bank=bank, draft_vocab=d_vocab)
-        assert h_last_d is not None
+        d1_out, h_all_d, kv_st1 = _mtp_block(t_in, b_vh, start_pos, k, k, compute_head=True, temperature=temperature, save_draft_h=False,
+                                             bank=bank, draft_vocab=d_vocab, h_T=max_draft + 1, h_off=0)
+        assert h_all_d is not None
         d1_tok = _sample_from_out_gpu(d1_out, temperature)
-        d2_out, _, _ = _mtp_block(d1_tok.to(dev), h_last_d, start_pos2, 1, 1, compute_head=True, temperature=temperature, save_draft_h=False,
-                                  kv_state=kv_st1, bank=bank, draft_vocab=d_vocab)
+        d2_out, _, _ = _mtp_block(d1_tok.to(dev), h_all_d, start_pos2, 1, 1, compute_head=True, temperature=temperature, save_draft_h=False,
+                                  kv_state=kv_st1, bank=bank, draft_vocab=d_vocab, h_T=k, h_off=k - 1, need_x_out=False)
         d2_tok = _sample_from_out_gpu(d2_out, temperature)
-        out_12 = Tensor.cat(d1_tok.contiguous(), d2_tok.contiguous(), dim=1).contiguous()
         if d1_out.dtype == dtypes.int32:
+          if not sharded and isinstance(out_dev0, str) and out_dev0.startswith("AMD"): return d1_tok, d2_tok
+          out_12 = Tensor.cat(d1_tok.contiguous(), d2_tok.contiguous(), dim=1).contiguous()
           return _to_host_out(tag, out_12)
+        out_12 = Tensor.cat(d1_tok.contiguous(), d2_tok.contiguous(), dim=1).contiguous()
+        if not sharded and isinstance(out_dev0, str) and out_dev0.startswith("AMD"):
+          return _to_host_out(f"{tag}_tok", out_12), d1_out, d2_out
         cands_12 = Tensor.stack(d1_out.contiguous(), d2_out.contiguous(), dim=0).contiguous()
         return _to_host_out(f"{tag}_tok", out_12), _to_host_out(f"{tag}_cands", cands_12)
       return TinyJit(_draft2_fn)
 
     def _make_verify(T_ver:int) -> TinyJit:
-      def _ver_fn(tokens:Tensor, temperature:Tensor, start_pos:int|UOp) -> Tensor:
+      last_blk_dev = layer_devs[c.n_blk - 1]
+      direct_vh = (T_ver == max_draft + 1 and not sharded and last_blk_dev == out_dev and b_vh.uop.contiguous_view_offset() == 0)
+      def _ver_fn(tokens:Tensor, temperature:Tensor, start_pos:int|UOp, rec_slot:int|UOp=0) -> Tensor:
         t_in = tokens.to(dev)
-        x_all, xn_all, _ = _run_trunk(t_in, T_ver, T_ver, start_pos, save_snaps=True, keep_all_last=True, bank=bank)
+        x_all, xn_all, _ = _run_trunk(t_in, T_ver, T_ver, start_pos, save_snaps=True, keep_all_last=True, bank=bank,
+                                      rec_slot=rec_slot, x_out_buf=(b_vh if direct_vh else None))
         assert x_all is not None
-        if T_ver == max_draft + 1: vh_val = x_all.contiguous()
-        else: vh_val = x_all.cat(Tensor.zeros(1, max_draft + 1 - T_ver, C_hc, D, device=out_dev), dim=1).contiguous()
-        vh_st = b_vh.uop.store(vh_val.uop)
+        if direct_vh:
+          vh_st = _effect_dep(x_all)
+        else:
+          if T_ver == max_draft + 1: vh_val = x_all.contiguous()
+          else: vh_val = x_all.cat(Tensor.zeros(1, max_draft + 1 - T_ver, C_hc, D, device=out_dev), dim=1).contiguous()
+          vh_st = b_vh.uop.store(vh_val.uop)
         h_out, _ = _hc_mix(xn_all, "output_hc_down.weight", "output_hc_up.weight", T_ver, T_ver, dtypes.float32)
         h_out = Tensor(h_out.uop.after(vh_st))
         lg_all = _lin("output.weight", h_out).float()  # (1, T_ver, vocab_pad) [sharded on axis=2 for B2b]
-        temp_d = _pipe_to(temperature, out_dev0)
+        temp_d = temperature if (TOPK_SAMPLE.value and not sharded) else _pipe_to(temperature, out_dev0)
         out_ver = sample_batch(lg_all, temp_d, c.vocab_size)
-        if out_ver.dtype == dtypes.int32 and getenv("GFX900_BATCH_SAMPLE", 1) and isinstance(out_dev0, str) and out_dev0.startswith("AMD"):
+        if not sharded and getenv("GFX900_BATCH_SAMPLE", 1) and isinstance(out_dev0, str) and out_dev0.startswith("AMD"):
           return out_ver
         return _to_host_out(f"{tag_p}ver_{T_ver}", out_ver)
       return TinyJit(_ver_fn)
@@ -2046,7 +2089,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     return MTPBundle(max_draft, draft_jits, draft_chain_jit, verify_jits, rollback_jits, sync_pending_jits, tok_dev,
                      draft2_jits=draft2_jits, draft_vocab=eff_draft_vocab,
                      draft_full_jits=draft_full_jits, draft_chain_full_jit=draft_chain_full_jit,
-                     draft2_full_jits=draft2_full_jits, draft2_stochastic=True)
+                     draft2_full_jits=draft2_full_jits, draft2_stochastic=True, deferred_rollback=True)
 
   slot_mtp_bundles: list[MTPBundle|None] = [(_make_mtp_bundle(banks[s], s) if (has_mtp and s < mtp_slots) else None) for s in range(n_slots)]
   mtp_bundle: MTPBundle|None = slot_mtp_bundles[0]

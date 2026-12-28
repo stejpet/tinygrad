@@ -292,7 +292,7 @@ def gdn_ba_act(H_v:int, T_pad:int, *, ba_dt:DType, dtb_dt:DType, a_dt:DType) -> 
 
 @functools.cache
 def gdn_conv_qknorm(H_k:int, H_v:int, D_h:int, K_conv:int, T_pad:int, *, qkv_dt:DType, w_dt:DType, qkv_stride:int=0,
-                    save_snaps:int=0, max_snaps:int=0, n_slots:int=1, batched:bool=False) -> UOp:
+                    save_snaps:int=0, max_snaps:int=0, n_slots:int=1, batched:bool=False, use_rec_slot:bool=False) -> UOp:
   assert D_h % 32 == 0 and 2 <= K_conv <= 16, f"invalid gdn_conv_qknorm D_h={D_h} K_conv={K_conv}"
   conv_ch, hist, epl = (2 * H_k + H_v) * D_h, K_conv - 1, D_h // 32
   qs = qkv_stride or conv_ch
@@ -345,13 +345,17 @@ def gdn_conv_qknorm(H_k:int, H_v:int, D_h:int, K_conv:int, T_pad:int, *, qkv_dt:
   s0 = 5 if save_snaps > 0 else 4
   qkv, conv_w = _p(s0, (1, T_pad, qs), qkv_dt), _p(s0 + 1, (conv_ch, K_conv), w_dt)
   sp, vtok, waves = _unbind(_v(s0 + 2, "start_pos")), _vtok(T_pad, s0 + 3), min(T_pad, 8)
+  rs = _unbind(_v(s0 + (4 if T_pad > 1 else 3), "rec_slot")) if (use_rec_slot and conv_snap is not None) else None
   g = UOp.range(2 * H_k + H_v, 0, AxisType.GLOBAL)
   wave, lane = UOp.range(waves, 1, AxisType.LOCAL), UOp.range(WARP_SIZE, -1, AxisType.WARP)
   z0, o1 = UOp.const(0.0, dtypes.float32), UOp.const(1.0, dtypes.float32)
 
   st_lds, j_l, e_l = UOp.alloc((hist, D_h), dtypes.float32, addrspace=AddrSpace.LOCAL), UOp.range(hist, 2), UOp.range(epl, 3)
   lc_l = lane * epl + e_l
-  b_st = st_lds[j_l, lc_l.valid(wave.eq(0))].store(sp.eq(0).where(z0, conv_state[0, j_l, g * D_h + lc_l].load())).end(e_l, j_l).barrier()
+  st_src = (rs.eq(0).where(conv_state[0, j_l, g * D_h + lc_l].load(),
+                           conv_snap[(rs - 1).maximum(0).minimum(snap_cap - 1), 0, j_l, g * D_h + lc_l].load())
+            if (rs is not None and conv_snap is not None) else conv_state[0, j_l, g * D_h + lc_l].load())
+  b_st = st_lds[j_l, lc_l.valid(wave.eq(0))].store(sp.eq(0).where(z0, st_src)).end(e_l, j_l).barrier()
   st_r = st_lds.after(b_st)
   def _win(idx:UOp, lc:UOp) -> UOp:
     return (idx < hist).where(st_r[idx.minimum(hist - 1), lc].load(),
@@ -3612,7 +3616,7 @@ def gfx900_gdn_chunked_fp16(H_k:int, H_v:int, D_k:int, D_v:int, T_pad:int) -> UO
     arg=_nat_ki("gfx900_gdn_chunked_fp16", (0, 1)))
 
 @functools.cache
-def gdn_gated_delta_snap(H_k:int, H_v:int, D_k:int, D_v:int, T_pad:int, *, dpp:bool=False, max_snaps:int=0) -> UOp:
+def gdn_gated_delta_snap(H_k:int, H_v:int, D_k:int, D_v:int, T_pad:int, *, dpp:bool=False, max_snaps:int=0, use_rec_slot:bool=False) -> UOp:
   # Multi-token (T_pad in (2, 3)) GDN recurrence matching _gated_delta_scalar_kernel bit-for-bit,
   # while saving exact per-token intermediate states state_snap[t] for t in 0..T_pad-2 for zero-copy rollback!
   assert D_k % 32 == 0 and D_v % 4 == 0 and 2 <= T_pad <= 4
@@ -3632,8 +3636,13 @@ def gdn_gated_delta_snap(H_k:int, H_v:int, D_k:int, D_v:int, T_pad:int, *, dpp:b
   ci_u, r_init = UOp.range(k_blks, 604, AxisType.UPCAST), UOp.range(r_blk, 603, AxisType.UPCAST)
   col_sc = lane * k_blks + ci_u
   cur_sc = UOp.alloc((r_blk, k_blks), dtypes.float32, addrspace=AddrSpace.REG)
-  cur_sc = cur_sc.after(cur_sc[r_init, ci_u].store(
-    sp.eq(0).where(z0, state[0, bh_sc, row_base + r_init, col_sc].load().float())).end(ci_u, r_init))
+  if use_rec_slot:
+    rs = _unbind(_v(9, "rec_slot"))
+    st_src = rs.eq(0).where(state[0, bh_sc, row_base + r_init, col_sc].load().float(),
+                            state_snap[(rs - 1).maximum(0).minimum(snap_cap - 1), 0, bh_sc, row_base + r_init, col_sc].load().float())
+  else:
+    st_src = state[0, bh_sc, row_base + r_init, col_sc].load().float()
+  cur_sc = cur_sc.after(cur_sc[r_init, ci_u].store(sp.eq(0).where(z0, st_src)).end(ci_u, r_init))
   all_ops: list[UOp] = []
   for t in range(T_pad):
     kv_s, qv_s = k[0, bh_k, t, col_sc].load(), q[0, bh_k, t, col_sc].load()
@@ -3892,11 +3901,12 @@ def ple_conv_batch_snap(C_hc:int, D:int, ple_hist:int, ple_dil:int, ple_k:int, B
   return UOp.group(*st_ops).end(tid, blk, bi).sink(arg=KernelInfo(name=f"qwen4_ple_conv_bsnap_b{B}_t{T_ver}", opts_to_apply=()))
 
 @functools.cache
-def mtp_eh_norm_cat(C:int, D:int, T_pad:int, *, eps:float, e_dt:DType, h_dt:DType, we_dt:DType, wh_dt:DType, out_dt:DType) -> UOp:
-  # Fused Qwen4 MTP input prep: out[0, tok*C + c, 0:D] = rmsnorm(e[tok]) * w_e, out[0, tok*C + c, D:2D] = rmsnorm(h[tok, c]) * w_h[c]
+def mtp_eh_norm_cat(C:int, D:int, T_pad:int, *, eps:float, e_dt:DType, h_dt:DType, we_dt:DType, wh_dt:DType, out_dt:DType,
+                    h_T:int=0, h_off:int=0) -> UOp:
+  # Fused Qwen4 MTP input prep: out[0, tok*C + c, 0:D] = rmsnorm(e[tok]) * w_e, out[0, tok*C + c, D:2D] = rmsnorm(h[tok + h_off, c]) * w_h[c]
   assert D % 4 == 0
   out = _p(0, (1, T_pad * C, 2 * D), out_dt)
-  e_in, h_in = _p(1, (1, T_pad, D), e_dt), _p(2, (1, T_pad, C, D), h_dt)
+  e_in, h_in = _p(1, (1, T_pad, D), e_dt), _p(2, (1, h_T or T_pad, C, D), h_dt)
   w_e, w_h = _p(3, (D,), we_dt), _p(4, (C * D,), wh_dt)
   vtok = _vtok(T_pad, 5)
   n4 = D // 4
@@ -3912,7 +3922,7 @@ def mtp_eh_norm_cat(C:int, D:int, T_pad:int, *, eps:float, e_dt:DType, h_dt:DTyp
   sse, ssh = _reg((1,), 0.0), _reg((1,), 0.0)
   s1 = UOp.range(steps, 3)
   ok1, d1 = (i1 := tid + s1 * threads) < n4, i1.minimum(n4 - 1) * 4
-  ev, hv = _amd_load(e_in[0, tok, d1], 4), _amd_load(h_in[0, tok, c_i, d1], 4)
+  ev, hv = _amd_load(e_in[0, tok, d1], 4), _amd_load(h_in[0, (tok + h_off) if h_off else tok, c_i, d1], 4)
   ef = [is_v.where(ev[j].float(), z) for j in range(4)]
   hf = [is_v.where(hv[j].float(), z) for j in range(4)]
   p1 = UOp.group(

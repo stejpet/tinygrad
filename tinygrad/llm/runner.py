@@ -411,6 +411,39 @@ def _fast_host_int(t:Any) -> int:
     return int(hmv[off:off + 4].cast("i")[0])
   return int(t.item())
 
+def _fast_host_ints(ts:Sequence[Any]) -> list[int]:
+  """Fast host read of multiple scalar int32 Tensors with a SINGLE Device.synchronize() per device."""
+  synced: set[str] = set()
+  out: list[int] = []
+  for t in ts:
+    if isinstance(t, int): out.append(int(t)); continue
+    sb = t.uop.storage_base
+    if (t.uop.is_realized and sb.op is Ops.BUFFER and isinstance(t.device, str)
+        and (hmv := sb.buffer._host_mv()) is not None and t.dtype == dtypes.int32
+        and (off := t.uop.contiguous_view_offset()) is not None):
+      if t.device not in synced:
+        Device[t.device].synchronize()
+        synced.add(t.device)
+      out.append(int(hmv[off:off + 4].cast("i")[0]))
+      continue
+    out.append(int(t.item()))
+  return out
+
+class _TailSeq:
+  """O(1) zero-copy view of base[:n_a] + tail (avoids O(seq_len) history list copying on every MTP verify step)."""
+  __slots__ = ("_a", "_b", "_na")
+  def __init__(self, a:Sequence[int], n_a:int, b:Sequence[int]): self._a, self._na, self._b = a, n_a, b
+  def __len__(self) -> int: return self._na + len(self._b)
+  def __getitem__(self, i:int|slice):
+    if isinstance(i, slice):
+      n = self._na + len(self._b)
+      st, sp, step = i.indices(n)
+      if step == 1 and sp <= self._na: return self._a[st:sp]
+      if step == 1 and st >= self._na: return self._b[st - self._na:sp - self._na]
+      return [self[j] for j in range(st, sp, step)]
+    if i < 0: i += self._na + len(self._b)
+    return self._a[i] if i < self._na else self._b[i - self._na]
+
 def _fast_cands_argmax(cands:np.ndarray) -> int:
   if cands.dtype == np.uint32 and cands.ndim == 2 and cands.shape[0] == 2:
     vals = cands[0].view(np.float32)
@@ -491,6 +524,12 @@ class _DraftVocabWindow:
     return self.use_full
 
 def _unpack_draft2_out(d12_out:Any, is_greedy:bool, temperature:float) -> tuple[list[int], list[tuple[np.ndarray, np.ndarray]]]:
+  if isinstance(d12_out, (tuple, list)) and len(d12_out) == 3:
+    d12_np = _fast_host_numpy(d12_out[0]).reshape(-1)
+    toks = [int(d12_np[0]), int(d12_np[1])]
+    if is_greedy: return toks, []
+    dists = [_cands_dist(_fast_host_numpy(d12_out[1 + j]), temperature=temperature, top_k=0, top_p=1.0, min_p=0.0) for j in range(2)]
+    return toks, dists
   if isinstance(d12_out, (tuple, list)) and len(d12_out) == 2 and d12_out[1].dtype != dtypes.int32:
     d12_np = _fast_host_numpy(d12_out[0]).reshape(-1)
     toks = [int(d12_np[0]), int(d12_np[1])]
@@ -499,7 +538,7 @@ def _unpack_draft2_out(d12_out:Any, is_greedy:bool, temperature:float) -> tuple[
     dists = [_cands_dist(c12_np[j], temperature=temperature, top_k=0, top_p=1.0, min_p=0.0) for j in range(2)]
     return toks, dists
   if isinstance(d12_out, (tuple, list)):
-    toks = [_fast_host_int(d12_out[0]), _fast_host_int(d12_out[1])]
+    toks = _fast_host_ints(d12_out[:2])
   else:
     d12_np = _fast_host_numpy(d12_out).reshape(-1)
     toks = [int(d12_np[0]), int(d12_np[1])]
@@ -515,7 +554,8 @@ class MTPBundle:
                draft_full_jits:dict[int, _TinyJit]|None=None,
                draft_chain_full_jit:_TinyJit|None=None,
                draft2_full_jits:dict[int, _TinyJit]|None=None,
-               draft2_stochastic:bool=False):
+               draft2_stochastic:bool=False,
+               deferred_rollback:bool=False):
     self.max_draft = max_draft
     self.draft_jits = draft_jits
     self.draft_chain_jit = draft_chain_jit
@@ -529,6 +569,7 @@ class MTPBundle:
     self.draft_chain_full_jit = draft_chain_full_jit
     self.draft2_full_jits = draft2_full_jits
     self.draft2_stochastic = bool(draft2_stochastic)
+    self.deferred_rollback = bool(deferred_rollback)
 
   @property
   def has_full_vocab_fallback(self) -> bool:
@@ -800,6 +841,7 @@ def _clone_mtp_bundle(src:MTPBundle, buf_map:dict[UOp, UOp]) -> MTPBundle:
     draft2_full_jits=({k: _clone_jit(j, buf_map=buf_map) for k, j in src.draft2_full_jits.items() if j.captured is not None}
                       if src.draft2_full_jits is not None else None),
     draft2_stochastic=src.draft2_stochastic,
+    deferred_rollback=src.deferred_rollback,
   )
 
 class LLMRunner:
@@ -887,6 +929,9 @@ class LLMRunner:
     self._sb_sid_last: dict[int, tuple[int, ...]] = {}
     self._sb_temp_last: dict[int, tuple[float, ...]] = {}
     self._v_start_pos = UOp.variable("start_pos", 0, max(max_context - 1, 1))
+    self._v_start_pos2 = UOp.variable("start_pos2", 0, max(max_context - 1, 1))
+    self._v_rec_slot = UOp.variable("rec_slot", 0, mtp.max_draft) if (mtp is not None and mtp.deferred_rollback) else None
+    self._mtp_rec_slot: int = 0
     self.is_sharded: bool = any(isinstance(w.device, tuple) for w in weights.values()) or (
       self._slot_runners is not None and any(getattr(sr, "is_sharded", False) for sr in self._slot_runners))
     self.prefill_chunk: int = int(prefill_chunk) if prefill_chunk is not None else (256 if self.is_sharded else 512)
@@ -950,7 +995,22 @@ class LLMRunner:
     if not states: states = [t for name, t in get_state_dict(self).items() if "_state" in name]
     return states
 
+  def _flush_mtp_rollback(self):
+    """Materializes any pending deferred MTP rollback into main recurrent state buffers before non-MTP ops."""
+    if self._mtp_rec_slot > 0 and self.mtp is not None:
+      rb_slot = self._mtp_rec_slot - 1
+      self._mtp_rec_slot = 0
+      self.mtp.rollback_jits[rb_slot]()
+
+  def _flush_slot_rollbacks(self, slot_ids:Sequence[int]):
+    if self._slot_runners is not None:
+      for s in slot_ids:
+        if 0 <= s < len(self._slot_runners): self._slot_runners[s]._flush_mtp_rollback()
+    else:
+      self._flush_mtp_rollback()
+
   def _save_checkpoint(self, tokens_snapshot:list[int], media_spans:tuple[MediaSpan, ...]=()) -> None:
+    self._flush_mtp_rollback()
     if not self.recurrent or self._max_checkpoints <= 0 or not tokens_snapshot: return
     states = self._get_recurrent_states()
     if not states: return
@@ -1257,6 +1317,8 @@ class LLMRunner:
 
   def prefill_range(self, tokens:list[int], start_pos:int, end:int, temperature:float=0.0, chunk_size:int|None=None) -> Tensor:
     assert 0 <= start_pos < end <= len(tokens), f"invalid prefill_range [{start_pos}, {end}) for len={len(tokens)}"
+    if start_pos == 0: self._mtp_rec_slot = 0
+    else: self._flush_mtp_rollback()
     self._ensure_slot_pages(end)
     max_cs = self._buckets[-1] if self._buckets else 1
     chunk_size = min(chunk_size, max_cs) if chunk_size is not None else max_cs
@@ -1344,6 +1406,7 @@ class LLMRunner:
     return out
 
   def decode_one(self, token:int, start_pos:int, history:Sequence[int], temperature:float=0.0) -> Tensor:
+    self._flush_mtp_rollback()
     self._ensure_slot_pages(start_pos + 1)
     max_cs = self._buckets[-1] if self._buckets else 1
     for write in self.ple_writes: write(history, start_pos, 1, max_cs)
@@ -1369,9 +1432,9 @@ class LLMRunner:
     assert mtp is not None
     self._ensure_slot_pages(start_pos + mtp.max_draft + 2)
     max_cs = self._buckets[-1] if self._buckets else 1
-    v_start_pos = UOp.variable("start_pos", 0, self.max_context - 1)
-    v_start_pos2 = UOp.variable("start_pos2", 0, self.max_context - 1)
-    temp = self._temp_tensor(0, temperature)
+    v_start_pos = self._v_start_pos
+    v_start_pos2 = self._v_start_pos2
+    temp = self._temp_pf_tensor(temperature)
     is_greedy = (temperature <= 0.0 or top_k == 1 or top_p <= 0.0 or min_p >= 1.0)
     depth = min(mtp_ctrl.next_depth(), self.max_context - start_pos - 2)
     mtp_t0 = time.perf_counter()
@@ -1421,12 +1484,16 @@ class LLMRunner:
     T_ver = depth + 1
     ver_toks = [last_tok, *draft_toks]
     if self.ple_writes:
-      cand_seq = list(history[:start_pos + 1]) + draft_toks
+      cand_seq = _TailSeq(history, start_pos + 1, draft_toks)
       for write in self.ple_writes: write(cand_seq, start_pos, T_ver, max_cs)
     self._ring_hwm = max(self._ring_hwm, start_pos + T_ver)
     prev_cached = self._cached_tokens
     if self.recurrent: self._cached_tokens = []
-    ver_out = _realize_ret(mtp.verify_jits[T_ver](self._mtp_tok_tensor(ver_toks), temp, v_start_pos.bind(start_pos)))
+    if mtp.deferred_rollback and self._v_rec_slot is not None:
+      ver_out = _realize_ret(mtp.verify_jits[T_ver](self._mtp_tok_tensor(ver_toks), temp, v_start_pos.bind(start_pos),
+                                                    self._v_rec_slot.bind(self._mtp_rec_slot)))
+    else:
+      ver_out = _realize_ret(mtp.verify_jits[T_ver](self._mtp_tok_tensor(ver_toks), temp, v_start_pos.bind(start_pos)))
     ver_use_cands = (ver_out[0].dtype != dtypes.int32) if isinstance(ver_out, (tuple, list)) else (ver_out.dtype != dtypes.int32)
     step: list[int] = []
     n_acc = 0
@@ -1462,7 +1529,9 @@ class LLMRunner:
         if draft_toks[j] == ver_ids[j]: step.append(draft_toks[j]); n_acc += 1
         else: step.append(ver_ids[j]); break
       if n_acc == depth: step.append(ver_ids[depth])
-    if n_acc < depth:
+    if mtp.deferred_rollback:
+      self._mtp_rec_slot = (n_acc + 1) if n_acc < depth else 0
+    elif n_acc < depth:
       mtp.rollback_jits[n_acc]()
     mtp_ctrl.update(depth, n_acc, time.perf_counter() - mtp_t0)
     self.mtp_stats["steps"] += 1
@@ -1487,14 +1556,16 @@ class LLMRunner:
     if mtp is None: return 0
     self._ensure_slot_pages(last_pos + max(prev_acc, last_depth) + 2)
     v_start_pos = UOp.variable("start_pos", 0, self.max_context - 1)
-    temp = self._temp_tensor(0, temperature)
+    temp = self._temp_pf_tensor(temperature)
     if emitted_from_step < prev_acc + 1:
       keep_acc = max(0, emitted_from_step - 1)
       if keep_acc < last_depth: mtp.rollback_jits[keep_acc]()
+      self._mtp_rec_slot = 0
       if keep_acc > 0:
         _realize_ret(mtp.draft_jits[keep_acc](self._mtp_tok_tensor(prev_toks[:keep_acc]), temp, v_start_pos.bind(last_pos + 1)))
       mtp.sync_pending_jits[keep_acc]()
       return keep_acc
+    self._flush_mtp_rollback()
     if prev_acc > 0:
       _realize_ret(mtp.draft_jits[prev_acc](self._mtp_tok_tensor(prev_toks), temp, v_start_pos.bind(last_pos + 1)))
       mtp.sync_pending_jits[prev_acc]()
@@ -1511,6 +1582,7 @@ class LLMRunner:
                              ) -> list[tuple[list[int], int, list[int], int]]|None:
     bmtp = self.batch_mtp
     assert bmtp is not None and len(slot_ids) == 2
+    self._flush_slot_rollbacks(slot_ids)
     s0, s1 = slot_ids
     max_d_avail = min(bmtp.max_draft, self.max_context - max(start_poses) - 2)
     req_depth = ctrl.next_depth()
@@ -1700,6 +1772,7 @@ class LLMRunner:
 
   def decode_static_batch(self, slot_ids:tuple[int, ...], tokens:list[int], start_poses:list[int],
                           histories:Sequence[Sequence[int]], temperatures:list[float]) -> tuple[Any, ...]:
+    self._flush_slot_rollbacks(slot_ids)
     B = len(slot_ids)
     B_pad = self._static_bucket_for(B)
     assert B_pad is not None, f"no static_batch_jit available for B={B}"
@@ -1760,6 +1833,7 @@ class LLMRunner:
                    histories:list[list[int]], temperatures:list[float]) -> tuple[Tensor, ...]:
     if self.static_batch_jits and self._static_bucket_for(len(slot_ids)) is not None:
       return self.decode_static_batch(slot_ids, tokens, start_poses, histories, temperatures)
+    self._flush_slot_rollbacks(slot_ids)
     bjit = self.get_batch_decode_jit(slot_ids)
     assert bjit is not None, f"no batch_decode_jit available for slot_ids={slot_ids}"
     for bi, s in enumerate(slot_ids):
@@ -1957,7 +2031,7 @@ class LLMRunner:
     if self.mtp is not None and self.max_context >= 16:
       v_sp = UOp.variable("start_pos", 0, self.max_context - 1)
       v_sp2 = UOp.variable("start_pos2", 0, self.max_context - 1)
-      temp = Tensor([0.0])
+      temp = self._temp_pf_tensor(0.0)
       for _ in range(2):
         for k, dj in self.mtp.draft_jits.items(): _realize_ret(dj(self._mtp_tok_tensor([0] * k), temp, v_sp.bind(1)))
         if self.mtp.draft_chain_jit is not None: _realize_ret(self.mtp.draft_chain_jit(self._mtp_tok_tensor([0]), temp, v_sp.bind(2)))
@@ -1968,7 +2042,11 @@ class LLMRunner:
         if self.mtp.draft_chain_full_jit is not None: _realize_ret(self.mtp.draft_chain_full_jit(self._mtp_tok_tensor([0]), temp, v_sp.bind(2)))
         if self.mtp.draft2_full_jits is not None:
           for k, d2j in self.mtp.draft2_full_jits.items(): _realize_ret(d2j(self._mtp_tok_tensor([0] * k), temp, v_sp.bind(1), v_sp2.bind(1 + k)))
-        for T_v, vj in self.mtp.verify_jits.items(): _realize_ret(vj(self._mtp_tok_tensor([0] * T_v), temp, v_sp.bind(1)))
+        for T_v, vj in self.mtp.verify_jits.items():
+          if self.mtp.deferred_rollback and self._v_rec_slot is not None:
+            _realize_ret(vj(self._mtp_tok_tensor([0] * T_v), temp, v_sp.bind(1), self._v_rec_slot.bind(0)))
+          else:
+            _realize_ret(vj(self._mtp_tok_tensor([0] * T_v), temp, v_sp.bind(1)))
         for rj in self.mtp.rollback_jits.values(): rj()
         for sj in self.mtp.sync_pending_jits.values(): sj()
       self._cached_tokens.clear()
@@ -2002,8 +2080,9 @@ class LLMRunner:
     max_cs = self._buckets[-1] if self._buckets else 1
     chunk_size = min(chunk_size, max_cs) if chunk_size is not None else max_cs
     default_dev = Device.canonicalize(Device.DEFAULT)
-    v_start_pos = UOp.variable("start_pos", 0, self.max_context - 1)
-    v_start_pos2 = UOp.variable("start_pos2", 0, self.max_context - 1)
+    v_start_pos = self._v_start_pos
+    v_start_pos2 = self._v_start_pos2
+    self._mtp_rec_slot = 0
     v_toks = {cs: UOp.variable("toks", 1, cs) for cs in self._buckets}
     temp = Tensor([temperature])
     media_spans: tuple[MediaSpan, ...] = tuple((off, ny, nx, sha) for off, _, ny, nx, sha in images) if images else ()
@@ -2033,6 +2112,7 @@ class LLMRunner:
     default_dev = Device.canonicalize(Device.DEFAULT)
     # Native MTP state (zero overhead when self.mtp is None)
     mtp = self.mtp
+    temp_mtp = self._temp_pf_tensor(temperature) if mtp is not None else temp
     mtp_prev_acc, mtp_prev_toks, mtp_prev_pos = 0, [], 0
     mtp_in_step, mtp_step_depth, mtp_step_yielded = False, 0, 0
     mtp_adaptive = bool(MTP_ADAPTIVE.value) and not bool(getenv("MTP_FIXED", 0))
@@ -2070,10 +2150,10 @@ class LLMRunner:
           draft_dists: list[tuple[np.ndarray, np.ndarray]] = []
           if depth >= 2 and d2_jits is not None and (is_greedy or mtp.draft2_stochastic):
             d12_out = _realize_ret(d2_jits[k_catch](
-              self._mtp_tok_tensor(d_in_toks), temp, v_start_pos.bind(d_pos), v_start_pos2.bind(start_pos + 1)))
+              self._mtp_tok_tensor(d_in_toks), temp_mtp, v_start_pos.bind(d_pos), v_start_pos2.bind(start_pos + 1)))
             draft_toks, draft_dists = _unpack_draft2_out(d12_out, is_greedy, temperature)
           else:
-            d1_out = _realize_ret(d1_jits[k_catch](self._mtp_tok_tensor(d_in_toks), temp, v_start_pos.bind(d_pos)))
+            d1_out = _realize_ret(d1_jits[k_catch](self._mtp_tok_tensor(d_in_toks), temp_mtp, v_start_pos.bind(d_pos)))
             d_use_cands = d1_out.dtype != dtypes.int32
             if d_use_cands:
               d1_np = _fast_host_numpy(d1_out)
@@ -2090,7 +2170,7 @@ class LLMRunner:
               draft_toks.append(d1_tok)
             # 2. Optional chained draft token 2 (MTP=2 stochastic or fallback)
             if depth >= 2 and dchain_jit is not None:
-              d2_out = _realize_ret(dchain_jit(self._mtp_tok_tensor([d1_tok]), temp, v_start_pos.bind(start_pos + 1)))
+              d2_out = _realize_ret(dchain_jit(self._mtp_tok_tensor([d1_tok]), temp_mtp, v_start_pos.bind(start_pos + 1)))
               if d_use_cands:
                 d2_np = _fast_host_numpy(d2_out)
                 if is_greedy:
@@ -2107,11 +2187,15 @@ class LLMRunner:
           T_ver = depth + 1
           ver_toks = [tokens[-1], *draft_toks]
           if self.ple_writes:
-            cand_seq = tokens + draft_toks
+            cand_seq = _TailSeq(tokens, len(tokens), draft_toks)
             for write in self.ple_writes: write(cand_seq, start_pos, T_ver, max_cs)
           self._ring_hwm = max(self._ring_hwm, start_pos + T_ver)
           if self.recurrent: self._cached_tokens = []
-          ver_out = _realize_ret(mtp.verify_jits[T_ver](self._mtp_tok_tensor(ver_toks), temp, v_start_pos.bind(start_pos)))
+          if mtp.deferred_rollback and self._v_rec_slot is not None:
+            ver_out = _realize_ret(mtp.verify_jits[T_ver](self._mtp_tok_tensor(ver_toks), temp_mtp, v_start_pos.bind(start_pos),
+                                                          self._v_rec_slot.bind(self._mtp_rec_slot)))
+          else:
+            ver_out = _realize_ret(mtp.verify_jits[T_ver](self._mtp_tok_tensor(ver_toks), temp_mtp, v_start_pos.bind(start_pos)))
           ver_use_cands = (ver_out[0].dtype != dtypes.int32) if isinstance(ver_out, (tuple, list)) else (ver_out.dtype != dtypes.int32)
           # 4. Lossless verification (greedy exact match OR stochastic exact rejection sampling)
           step = []
@@ -2157,8 +2241,10 @@ class LLMRunner:
                 step.append(ver_ids[j]); break
             if n_acc == depth:
               step.append(ver_ids[depth])
-          # 5. Zero-copy GPU recurrent state rollback if any draft was rejected
-          if n_acc < depth:
+          # 5. Deferred rollback: next verify step reads directly from snap[n_acc] via rec_slot (0 rollback calls per step!)
+          if mtp.deferred_rollback:
+            self._mtp_rec_slot = (n_acc + 1) if n_acc < depth else 0
+          elif n_acc < depth:
             mtp.rollback_jits[n_acc]()
           # Update adaptive throughput controller & stats
           mtp_ctrl.update(depth, n_acc, time.perf_counter() - mtp_t0)
@@ -2184,6 +2270,7 @@ class LLMRunner:
           mtp_in_step = False
           continue
         else:
+          self._flush_mtp_rollback()
           pipe_cs = self._pipe_overlap_cs(chunk_size, prompt_len - start_pos) if start_pos < prompt_len else None
           if images and pipe_cs is not None and (self._pipe_stage_fxns is None or self._embd_stage0_fxn is None): pipe_cs = None
           if pipe_cs is not None:
@@ -2304,13 +2391,16 @@ class LLMRunner:
         if mtp_in_step and mtp_step_yielded < mtp_prev_acc + 1:
           keep_acc = max(0, mtp_step_yielded - 1)
           if keep_acc < mtp_step_depth: mtp.rollback_jits[keep_acc]()
+          self._mtp_rec_slot = 0
           if keep_acc > 0:
-            _realize_ret(mtp.draft_jits[keep_acc](self._mtp_tok_tensor(mtp_prev_toks[:keep_acc]), temp, v_start_pos.bind(mtp_prev_pos)))
+            _realize_ret(mtp.draft_jits[keep_acc](self._mtp_tok_tensor(mtp_prev_toks[:keep_acc]), temp_mtp, v_start_pos.bind(mtp_prev_pos)))
           mtp.sync_pending_jits[keep_acc]()
         elif mtp_prev_acc > 0:
-          _realize_ret(mtp.draft_jits[mtp_prev_acc](self._mtp_tok_tensor(mtp_prev_toks), temp, v_start_pos.bind(mtp_prev_pos)))
+          self._flush_mtp_rollback()
+          _realize_ret(mtp.draft_jits[mtp_prev_acc](self._mtp_tok_tensor(mtp_prev_toks), temp_mtp, v_start_pos.bind(mtp_prev_pos)))
           mtp.sync_pending_jits[mtp_prev_acc]()
         elif self.mtp_stats["steps"] > 0:
+          self._flush_mtp_rollback()
           mtp.sync_pending_jits[0]()
       if checkpoint and self.recurrent and self._cached_tokens and sys.meta_path is not None:
         self._save_checkpoint(self._cached_tokens, media_spans)

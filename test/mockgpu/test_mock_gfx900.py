@@ -11,7 +11,7 @@ try:
   from tinygrad.llm import ops as llm_ops
   import slopkernels.models.kernels as K
   import slopkernels.models.qwen4.kernels as QK
-  from slopkernels.src.amd_gguf import Q8_0
+  from slopkernels.src.amd_gguf import Q8_0, Q6_K
   HAS_SLOPKERNELS = True
 except ImportError:
   HAS_SLOPKERNELS = False
@@ -275,6 +275,128 @@ class TestMockGfx900Slopkernels(unittest.TestCase):
       ref_core[0, 0, t] = S @ q_np[0, 0, t]
     np.testing.assert_allclose(core_t.numpy(), ref_core, rtol=1e-2, atol=2e-3)
     np.testing.assert_allclose(state_t.numpy()[0, 0], S, rtol=1e-2, atol=2e-3)
+
+
+def _pack_q6_k(w_f32: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+  shape, K_dim = w_f32.shape, w_f32.shape[-1]
+  blocks = w_f32.reshape(-1, K_dim // 256, 256)
+  n_blk = blocks.shape[0] * blocks.shape[1]
+  raw = np.zeros((n_blk, 210), dtype=np.uint8)
+  deq = np.zeros((n_blk, 256), dtype=np.float32)
+  b2 = blocks.reshape(n_blk, 256)
+  for i in range(n_blk):
+    blk = b2[i]
+    amax = float(np.max(np.abs(blk)))
+    d = np.float16(amax / (31.0 * 127.0) if amax > 0 else 1e-4)
+    if float(d) == 0: d = np.float16(1e-4)
+    d_f = float(d)
+    raw[i, 208:210] = np.array([d], dtype=np.float16).view(np.uint8)
+    ql, qh, sc = np.zeros(128, dtype=np.uint8), np.zeros(64, dtype=np.uint8), np.zeros(16, dtype=np.int8)
+    for sb in range(16):
+      sub = blk[sb*16:(sb+1)*16]
+      sm = float(np.max(np.abs(sub)))
+      s_val = int(np.clip(round(sm / (31.0 * d_f)), -127, 127)) if sm > 0 else 1
+      if s_val == 0: s_val = 1
+      sc[sb] = s_val
+      eff = d_f * s_val
+      q = np.clip(np.round(sub / eff), -32, 31).astype(np.int32)
+      deq[i, sb*16:(sb+1)*16] = q.astype(np.float32) * eff
+      u = (q + 32).astype(np.uint8)
+      half, isb = sb // 8, sb % 8
+      ql_off, qh_off, qgrp, l_base = half * 64, half * 32, isb // 2, (isb % 2) * 16
+      for j in range(16):
+        l = l_base + j
+        lo, hi = u[j] & 0xF, (u[j] >> 4) & 0x3
+        if qgrp == 0: ql[ql_off + l] |= lo; qh[qh_off + l] |= hi
+        elif qgrp == 1: ql[ql_off + l + 32] |= lo; qh[qh_off + l] |= (hi << 2)
+        elif qgrp == 2: ql[ql_off + l] |= (lo << 4); qh[qh_off + l] |= (hi << 4)
+        else: ql[ql_off + l + 32] |= (lo << 4); qh[qh_off + l] |= (hi << 6)
+    raw[i, 0:128], raw[i, 128:192], raw[i, 192:208] = ql, qh, sc.view(np.uint8)
+  return raw.reshape(-1), deq.reshape(shape)
+
+def _repack_q6k_soa(raw_aos: np.ndarray, E: int, N: int, K_dim: int) -> np.ndarray:
+  n_be = N * (K_dim // 256)
+  b = raw_aos.reshape(E, n_be, 210)
+  out = np.empty((E, n_be * 210), dtype=np.uint8)
+  out[:, :128*n_be] = b[:, :, 0:128].reshape(E, -1)
+  out[:, 128*n_be:192*n_be] = b[:, :, 128:192].reshape(E, -1)
+  out[:, 192*n_be:208*n_be] = b[:, :, 192:208].reshape(E, -1)
+  out[:, 208*n_be:210*n_be] = b[:, :, 208:210].reshape(E, -1)
+  return out.reshape(-1)
+
+@unittest.skipUnless(IS_MOCK_GFX900 and HAS_SLOPKERNELS, "requires DEV=MOCK+AMD::gfx900 and slopkernels")
+class TestMockGfx900DeferredRollbackKernels(unittest.TestCase):
+  """Bit-accurate gfx900 mockgpu verification of deferred-rollback & zero-copy MTP kernels."""
+
+  def test_gdn_gated_delta_snap_rec_slot(self):
+    rng = np.random.default_rng(105)
+    H_k, H_v, D_k, D_v = 2, 4, 128, 128
+    for T in (2, 3):
+      q = rng.standard_normal((1, H_k, T, D_k)).astype(np.float32) * 0.1
+      k = rng.standard_normal((1, H_k, T, D_k)).astype(np.float32) * 0.1
+      v = rng.standard_normal((1, H_v, T, D_v)).astype(np.float32) * 0.1
+      beta = rng.uniform(0.05, 0.3, size=(1, H_v, T)).astype(np.float32)
+      alpha = rng.uniform(0.7, 0.99, size=(1, H_v, T, 1)).astype(np.float32)
+      state0 = rng.standard_normal((1, H_v, D_v, D_k)).astype(np.float32) * 0.1
+      snaps0 = rng.standard_normal((T - 1, 1, H_v, D_v, D_k)).astype(np.float32) * 0.1
+      for sp_val in (0, 5):
+        for rec_slot in range(T):
+          core_t = Tensor.empty(1, H_v, T, D_v, dtype=dtypes.float32)
+          st_t, sn_t = Tensor(state0.copy()).realize(), Tensor(snaps0.copy()).realize()
+          sp = UOp.variable("start_pos", 0, 1024).bind(sp_val)
+          rs = UOp.variable("rec_slot", 0, T - 1).bind(rec_slot)
+          outs = llm_ops.run_uop(QK.gdn_gated_delta_snap(H_k, H_v, D_k, D_v, T, max_snaps=T-1, use_rec_slot=True),
+                                 (core_t, st_t, sn_t), Tensor(q), Tensor(k), Tensor(v), Tensor(beta), Tensor(alpha), sp, rs)
+          Tensor.realize(*outs)
+          S = np.zeros_like(state0) if sp_val == 0 else (state0 if rec_slot == 0 else snaps0[rec_slot - 1]).copy()
+          ref_core, ref_snaps = np.zeros((1, H_v, T, D_v), dtype=np.float32), np.zeros_like(snaps0)
+          for t in range(T):
+            for hv in range(H_v):
+              hk = hv % H_k
+              S[0, hv] = alpha[0, hv, t, 0] * S[0, hv]
+              delta = beta[0, hv, t] * (v[0, hv, t] - S[0, hv] @ k[0, hk, t])
+              S[0, hv] = S[0, hv] + np.outer(delta, k[0, hk, t])
+              ref_core[0, hv, t] = S[0, hv] @ q[0, hk, t]
+            if t < T - 1: ref_snaps[t] = S.copy()
+          np.testing.assert_allclose(outs[0].numpy(), ref_core, rtol=1e-4, atol=1e-5)
+          np.testing.assert_allclose(outs[1].numpy(), S, rtol=1e-4, atol=1e-5)
+          np.testing.assert_allclose(outs[2].numpy(), ref_snaps, rtol=1e-4, atol=1e-5)
+
+  def test_gdn_conv_qknorm_rec_slot_and_mtp_eh_norm_cat_offset(self):
+    rng = np.random.default_rng(106)
+    H_k, H_v, D_h, K_conv, T = 2, 4, 128, 4, 3
+    C_qkv = (2 * H_k + H_v) * D_h
+    qkv = rng.standard_normal((1, T, C_qkv)).astype(np.float32) * 0.2
+    w_conv = rng.standard_normal((C_qkv, K_conv)).astype(np.float32) * 0.2
+    cs0 = rng.standard_normal((1, K_conv - 1, C_qkv)).astype(np.float32) * 0.2
+    sn0 = rng.standard_normal((T - 1, 1, K_conv - 1, C_qkv)).astype(np.float32) * 0.2
+    for rec_slot in (0, 1, 2):
+      q_o, k_o, v_o = (Tensor.empty(1, H_k, T, D_h), Tensor.empty(1, H_k, T, D_h), Tensor.empty(1, H_v, T, D_h))
+      cs_t, sn_t = Tensor(cs0.copy()).realize(), Tensor(sn0.copy()).realize()
+      sp, vt, rs = UOp.variable("start_pos", 0, 1024).bind(7), UOp.variable("valid_tokens", 1, T).bind(T), UOp.variable("rec_slot", 0, T - 1).bind(rec_slot)
+      outs = llm_ops.run_uop(QK.gdn_conv_qknorm(H_k, H_v, D_h, K_conv, T, qkv_dt=dtypes.float32, w_dt=dtypes.float32,
+                                                save_snaps=T-1, max_snaps=T-1, use_rec_slot=True),
+                             (q_o, k_o, v_o, cs_t, sn_t), Tensor(qkv), Tensor(w_conv), sp, vt, rs)
+      q_r, k_r, v_r = (Tensor.empty(1, H_k, T, D_h), Tensor.empty(1, H_k, T, D_h), Tensor.empty(1, H_v, T, D_h))
+      cs_ref = Tensor((cs0 if rec_slot == 0 else sn0[rec_slot - 1]).copy()).realize()
+      refs = llm_ops.run_uop(QK.gdn_conv_qknorm(H_k, H_v, D_h, K_conv, T, qkv_dt=dtypes.float32, w_dt=dtypes.float32,
+                                                save_snaps=T-1, max_snaps=T-1, use_rec_slot=False),
+                             (q_r, k_r, v_r, cs_ref, Tensor(sn0.copy()).realize()), Tensor(qkv), Tensor(w_conv), sp, vt)
+      Tensor.realize(*outs, *refs)
+      for o, r in zip(outs, refs):
+        np.testing.assert_allclose(o.numpy(), r.numpy(), rtol=1e-6, atol=1e-6)
+    C, D = 4, 256
+    e_np = rng.standard_normal((1, 2, D)).astype(np.float32) * 0.2
+    h_big = rng.standard_normal((1, 3, C, D)).astype(np.float32) * 0.2
+    we, wh = rng.standard_normal((D,)).astype(np.float32) + 1.0, rng.standard_normal((C * D,)).astype(np.float32) + 1.0
+    vt2 = UOp.variable("valid_tokens", 1, 2).bind(2)
+    (out_t,) = llm_ops.run_uop(QK.mtp_eh_norm_cat(C, D, 2, eps=1e-6, e_dt=dtypes.float32, h_dt=dtypes.float32,
+                                                  we_dt=dtypes.float32, wh_dt=dtypes.float32, out_dt=dtypes.float32, h_T=3, h_off=1),
+                               (Tensor.empty(1, 2 * C, 2 * D),), Tensor(e_np), Tensor(h_big), Tensor(we), Tensor(wh), vt2)
+    (out_ref,) = llm_ops.run_uop(QK.mtp_eh_norm_cat(C, D, 2, eps=1e-6, e_dt=dtypes.float32, h_dt=dtypes.float32,
+                                                    we_dt=dtypes.float32, wh_dt=dtypes.float32, out_dt=dtypes.float32),
+                                 (Tensor.empty(1, 2 * C, 2 * D),), Tensor(e_np), Tensor(h_big[:, 1:3].copy()), Tensor(we), Tensor(wh), vt2)
+    np.testing.assert_allclose(out_t.numpy(), out_ref.numpy(), rtol=1e-6, atol=1e-6)
 
 if __name__ == "__main__":
   unittest.main()

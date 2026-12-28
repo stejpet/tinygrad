@@ -127,7 +127,8 @@ def export_llm_jit(model:LLMRunner, fn:str, refs:dict[str, Any], *, arch:str="",
     for s, sj in mtp.sync_pending_jits.items():
       if sj.captured is not None: jits[f"mtp:sync:{s}"] = sj
     mtp_meta = {"max_draft": mtp.max_draft, "tok_dev": mtp.tok_dev,
-                "draft_vocab": mtp.draft_vocab, "draft2_stochastic": mtp.draft2_stochastic}
+                "draft_vocab": mtp.draft_vocab, "draft2_stochastic": mtp.draft2_stochastic,
+                "deferred_rollback": mtp.deferred_rollback}
   for sids, bj in model.batch_decode_jits.items():
     if bj.captured is not None: jits[f"batch:{'_'.join(map(str, sids))}"] = bj
   for b_sz, sbj in model.static_batch_jits.items():
@@ -313,7 +314,8 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
                            draft_full_jits=draft_full_jits or None,
                            draft_chain_full_jit=draft_chain_full_jit,
                            draft2_full_jits=draft2_full_jits or None,
-                           draft2_stochastic=bool(mtp_meta.get("draft2_stochastic", False)))
+                           draft2_stochastic=bool(mtp_meta.get("draft2_stochastic", False)),
+                           deferred_rollback=bool(mtp_meta.get("deferred_rollback", False)))
   batch_mtp_bundle: BatchMTPBundle|None = None
   if (bmtp_meta := ext.get("batch_mtp")) is not None:
     bd_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("bmtp:draft:")]}
