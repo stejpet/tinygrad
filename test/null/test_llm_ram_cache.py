@@ -806,5 +806,23 @@ class TestQwen4RamCacheNullGfx900(unittest.TestCase):
         if os.path.exists(fn): os.unlink(fn)
 
 
+  def test_kv_overcommit_prefill_reservation(self):
+    # 4 concurrent 160-tok requests (> 512-tok pool = 32 pages of 16) must reserve unallocated
+    # prefill pages in attach() so admission backpressures cleanly instead of raising MemoryError.
+    with Context(DEV="CPU"):
+      runner, _, _, _, _, _ = _make_paged_stateful_cpu_runner(
+        n_slots=4, num_pages=32, page_size=16, max_pages=32, max_context=512, chunk_sizes=(64,))
+      ad = RunnerAdapter(runner, ram_cache_bytes=4 * 1024 * 1024)
+      sched = Scheduler(ad, prefill_chunk=64)
+      reqs = [SchedulerRequest(list(range(10 + i * 20, 10 + i * 20 + 160)), max_tokens=4) for i in range(4)]
+      for r in reqs: sched.submit(r)
+      steps = 0
+      while not sched.idle and steps < 200:
+        sched.step()
+        steps += 1
+      self.assertTrue(sched.idle)
+      self.assertTrue(all(r.done and r.error is None and len(r.generated) == 4 for r in reqs))
+
+
 if __name__ == "__main__":
   unittest.main()
