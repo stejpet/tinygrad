@@ -1121,5 +1121,187 @@ class TestOpenAIParityP1(unittest.TestCase):
       "messages": [{"role": "user", "content": "hi"}], "continue_final_message": True, "add_generation_prompt": True,
     }).status_code, 400)
 
+class TestServeCacheHitLog(unittest.TestCase):
+  def test_format_cache_hit_alignment_and_colors(self):
+    from tinygrad.helpers import ansilen, ansistrip
+    from tinygrad.llm.serve import _format_cache_hit
+
+    colors_seen: list[tuple[str, str|None]] = []
+    def spy_color(text, color):
+      colors_seen.append((text, color))
+      return text
+
+    with patch("tinygrad.llm.serve.colored", side_effect=spy_color):
+      s_miss = _format_cache_hit(0, 555, "miss")
+      s_ram = _format_cache_hit(1582, 2137, "RAM")
+      s_vram = _format_cache_hit(1966, 2137, "VRAM")
+      s_full = _format_cache_hit(2136, 2137, "VRAM")
+      s_fallback = _format_cache_hit(50, 100, "miss")
+
+    self.assertEqual(s_miss, "cache:  0% (miss)")
+    self.assertEqual(s_ram, "cache: 74% (RAM) ")
+    self.assertEqual(s_vram, "cache: 92% (VRAM)")
+    self.assertEqual(s_full, "cache:100% (VRAM)")
+    self.assertEqual(s_fallback, "cache: 50% (VRAM)")
+    self.assertEqual({len(s) for s in (s_miss, s_ram, s_vram, s_full, s_fallback)}, {17})
+    self.assertEqual(colors_seen[0][1], "BLACK")
+    self.assertTrue(all(c == "green" for _, c in colors_seen[1:]))
+
+    # Real ANSI output preserves fixed visible column width
+    real_lens = {ansilen(_format_cache_hit(c, t, s)) for c, t, s in ((0, 555, "miss"), (1582, 2137, "RAM"), (1966, 2137, "VRAM"))}
+    self.assertEqual(real_lens, {17})
+    self.assertEqual(ansistrip(_format_cache_hit(1582, 2137, "RAM")), "cache: 74% (RAM) ")
+
+  def test_single_slot_cache_log_miss_and_vram(self):
+    import requests as req_lib
+    from tinygrad.helpers import ansistrip
+    from tinygrad.llm.cli import FallbackTemplate
+    from tinygrad.llm.serve import LLMServer
+
+    mock_tok = Mock()
+    mock_tok.encode = Mock(return_value=list(range(100, 110)))  # 10 prompt tokens
+    mock_tok.decode = Mock(return_value="ok")
+    mock_tok.stream_decoder = Mock(return_value=lambda tid=None: "ok" if tid is not None else "")
+    mock_tok._special_tokens = {}
+    mock_tok.preset = "llama3"
+    mock_tok.bos_id = 1
+    mock_tok.eos_id = 999
+    mock_tok.eot_id = None
+    mock_tok.is_end = Mock(side_effect=lambda tid: tid == 999)
+
+    mock_model = Mock()
+    mock_model.max_context = 64
+    mock_model.generate = Mock(side_effect=lambda ids, **kwargs: iter([300, 999]))
+    mock_model.get_start_pos = Mock(return_value=0)
+
+    srv = LLMServer(("127.0.0.1", 0), mock_model, "single-log-model", mock_tok, FallbackTemplate(mock_tok))
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    time.sleep(0.05)
+    try:
+      base = f"http://127.0.0.1:{srv.server_address[1]}"
+      for start_pos, expected in ((0, "cache:  0% (miss)"), (8, "cache: 80% (VRAM)")):
+        chunks: list[str] = []
+        done_ev = threading.Event()
+        def _cap(s, _chunks=chunks, _ev=done_ev):
+          _chunks.append(s)
+          if s.endswith("\n"): _ev.set()
+        with patch.object(mock_model, "get_start_pos", return_value=start_pos),              patch("tinygrad.llm.serve.stderr_log", side_effect=_cap):
+          r = req_lib.post(f"{base}/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]})
+          self.assertEqual(r.status_code, 200)
+          self.assertTrue(done_ev.wait(2))
+        line = ansistrip("".join(chunks))
+        i_in = line.index("in:")
+        i_cache = line.index(expected)
+        i_pf = line.index("prefill:")
+        self.assertLess(i_in, i_cache)
+        self.assertLess(i_cache, i_pf)
+    finally:
+      srv.shutdown()
+      th.join(5)
+      srv.server_close()
+
+  def test_parallel_cache_log_miss_vram_and_ram(self):
+    import requests as req_lib
+    from tinygrad.helpers import Context, ansistrip
+    from tinygrad.llm.runner import RunnerAdapter
+    from tinygrad.llm.scheduler import Scheduler
+    from tinygrad.llm.serve import LLMServer, Request
+    from test.null.test_llm_ram_cache import _make_paged_stateful_cpu_runner
+
+    with Context(DEV="CPU"):
+      runner, _, _, _, _, _ = _make_paged_stateful_cpu_runner(
+        n_slots=2, num_pages=64, page_size=16, max_pages=32, max_context=512, chunk_sizes=(128,))
+
+      class _ByteTok:
+        eos_id, bos_id = 0, None
+        _special_tokens: dict[str, int] = {}
+        def encode(self, s:str) -> list[int]: return [max(1, ord(c)) for c in s]
+        def decode(self, toks:list[int]) -> str: return "".join(chr(max(32, min(126, t))) for t in toks)
+        def is_end(self, tid:int) -> bool: return tid == 0
+        def stream_decoder(self): return lambda tid=None: "" if tid is None else self.decode([tid])
+
+      class _Tmpl:
+        def render(self, messages, tools=None, add_generation_prompt=True, **kwargs):
+          s = "".join(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in messages)
+          return s + ("<|im_start|>assistant\n" if add_generation_prompt else "")
+
+      logs: list[str] = []
+      log_ev = threading.Event()
+      def _cap(s:str):
+        logs.append(s)
+        if "prefill:" in s: log_ev.set()
+
+      srv = LLMServer(("127.0.0.1", 0), runner, "par-log-model", _ByteTok(), _Tmpl(), n_slots=2, prefill_chunk=128, cache_ram_mb=4)
+      th = threading.Thread(target=srv.serve_forever, daemon=True)
+      th.start()
+      time.sleep(0.05)
+      try:
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        sys_text = "S" * 280
+        with patch("tinygrad.llm.serve.stderr_log", side_effect=_cap):
+          # 1. Cold miss: snapshots system prefix to RAM and fills slot 0 VRAM
+          log_ev.clear()
+          r1 = req_lib.post(f"{base}/v1/chat/completions", json={
+            "messages": [{"role": "system", "content": sys_text}, {"role": "user", "content": "first"}],
+            "max_tokens": 2,
+          }, timeout=10).json()
+          self.assertIn("choices", r1)
+          self.assertTrue(log_ev.wait(2))
+          line1 = ansistrip(logs[-1])
+          self.assertLess(line1.index("in:"), line1.index("cache:  0% (miss)"))
+          self.assertLess(line1.index("cache:  0% (miss)"), line1.index("prefill:"))
+
+          # 2. Multi-turn continuation of r1: hits slot 0 directly in VRAM (longer than RAM system prefix)
+          log_ev.clear()
+          r1_reply = r1["choices"][0]["message"]["content"] or ""
+          r2 = req_lib.post(f"{base}/v1/chat/completions", json={
+            "messages": [
+              {"role": "system", "content": sys_text}, {"role": "user", "content": "first"},
+              {"role": "assistant", "content": r1_reply}, {"role": "user", "content": "followup"},
+            ],
+            "max_tokens": 2,
+          }, timeout=10).json()
+          self.assertIn("choices", r2)
+          self.assertTrue(log_ev.wait(2))
+          line2 = ansistrip(logs[-1])
+          self.assertIn("(VRAM)", line2)
+          self.assertLess(line2.index("in:"), line2.index("cache:"))
+          self.assertLess(line2.index("cache:"), line2.index("prefill:"))
+
+          # 3. Sibling conversation sharing only system prefix: restores from RAM cache
+          log_ev.clear()
+          r3 = req_lib.post(f"{base}/v1/chat/completions", json={
+            "messages": [{"role": "system", "content": sys_text}, {"role": "user", "content": "second"}],
+            "max_tokens": 2,
+          }, timeout=10).json()
+          self.assertIn("choices", r3)
+          self.assertTrue(log_ev.wait(2))
+          line3 = ansistrip(logs[-1])
+          self.assertIn("(RAM) ", line3)
+          self.assertLess(line3.index("in:"), line3.index("cache:"))
+          self.assertLess(line3.index("cache:"), line3.index("prefill:"))
+      finally:
+        srv.shutdown()
+        th.join(5)
+        srv.server_close()
+
+      # 4. Cold-burst try_promote_from_ram also marks cache_source="RAM" on both Request and _SlotLease
+      runner2, _, _, _, _, _ = _make_paged_stateful_cpu_runner(
+        n_slots=2, num_pages=64, page_size=16, max_pages=32, max_context=512, chunk_sizes=(128,))
+      adapter = RunnerAdapter(runner2, ram_cache_bytes=4 * 1024 * 1024)
+      sched = Scheduler(adapter, prefill_chunk=128)
+      sys_ids = [10 + (i % 50) for i in range(160)]
+      req_a = Request(sys_ids + [71, 72, 73, 74], lambda: False, max_tokens=1, system_prefix_len=len(sys_ids))
+      req_b = Request(sys_ids + [81, 82, 83, 84], lambda: False, max_tokens=1, system_prefix_len=len(sys_ids))
+      sched.submit(req_a)
+      sched.submit(req_b)
+      while not (req_a.done and req_b.done):
+        if not sched.step(): break
+      self.assertEqual(req_a.cache_source, "miss")
+      self.assertEqual(req_a.cached_tokens, 0)
+      self.assertEqual(req_b.cache_source, "RAM")
+      self.assertEqual(req_b.cached_tokens, len(sys_ids))
+
 if __name__ == '__main__':
   unittest.main()

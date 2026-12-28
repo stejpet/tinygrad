@@ -248,6 +248,12 @@ def _detect_system_prefix_len(rendered:str, ids:list[int], messages:list[dict], 
         return len(sys_ids)
   return 0
 
+def _format_cache_hit(cached:int, total_in:int, source:str="miss") -> str:
+  src = source if cached > 0 and source in ("RAM", "VRAM") else ("VRAM" if cached > 0 else "miss")
+  pct = min(100.0, max(0.0, 100.0 * cached / total_in)) if total_in > 0 else 0.0
+  tag = f"{pct:3.0f}% {f'({src})':6s}"
+  return f"cache:{colored(tag, 'green' if cached > 0 else 'BLACK')}"
+
 class Request(SchedulerRequest):
   def __init__(self, ids:list[int], disconnected:typing.Callable[[], bool], max_tokens:int|None=None, temperature:float=0.0,
                top_k:int=0, top_p:float=1.0, min_p:float=0.0, stop:list[str]|None=None, log_prefix:str="",
@@ -257,6 +263,7 @@ class Request(SchedulerRequest):
     self.stop, self.log_prefix = stop or [], log_prefix
     self.image_specs = image_specs
     self.cached_tokens = 0
+    self.cache_source = "miss"
     self.prompt_ms = 0.0
     self.predicted_ms = 0.0
     self.predicted_n = 0
@@ -921,7 +928,9 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
           gen_tok_s = n / (now - pt) if n > 1 and now > pt else 0.0
           finished = not req.disconnected() and req.error is None
           total = f"total:{now - meta.st:6.2f}s"
+          cache_s = _format_cache_hit(cached, len(req.ids), req.cache_source)
           stderr_log(f"{req.log_prefix}{slot_s}in:{colored(f'{cached:5d}', 'green')} +{new_in:5d}  {colored('--', 'BLACK')}  "
+                     f"{cache_s}  {colored('--', 'BLACK')}  "
                      f"prefill:{pf_tok_s:4.0f} tok/s  {colored('--', 'BLACK')}  "
                      f"gen:{gen_tok_s:4.0f} tok/s  {colored('--', 'BLACK')}  "
                      f"out:{n:5d}  {colored('--', 'BLACK')}  {colored(total, 'red') if not finished else total}\n")
@@ -996,7 +1005,10 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
                                              if isinstance(gen_model, LLMRunner) else gen_model.get_start_pos(req.ids))
     else:
       req.cached_tokens = cache_start_pos = gen_model.get_start_pos(req.ids)
-    stderr_log(req.log_prefix + f"in:{colored(f'{cache_start_pos:5d}', 'green')} +{len(req.ids)-cache_start_pos:5d}  {colored('--', 'BLACK')}  ")
+    req.cache_source = "VRAM" if cache_start_pos > 0 else "miss"
+    cache_s = _format_cache_hit(cache_start_pos, len(req.ids), req.cache_source)
+    stderr_log(req.log_prefix + f"in:{colored(f'{cache_start_pos:5d}', 'green')} +{len(req.ids)-cache_start_pos:5d}  "
+               f"{colored('--', 'BLACK')}  {cache_s}  {colored('--', 'BLACK')}  ")
     prompt_tokens = len(req.ids)
     stop_dec = self.tok.stream_decoder() if req.stop else None
     stop_tail, max_stop = "", max((len(s) for s in req.stop), default=0)

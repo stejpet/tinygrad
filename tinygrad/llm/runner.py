@@ -1820,6 +1820,7 @@ class LLMRunner:
 class _SlotLease:
   slot: int
   cached_tokens: int = 0
+  cache_source: str = "miss"
   base_checkpoints: int = 0
   mtp_ready: bool = False
   mtp_cands_ok: bool = False
@@ -2010,8 +2011,10 @@ class RunnerAdapter:
     lease.mtp_ready = False
     lease.mtp_ctrl = None
     lease.cached_tokens = ram_n
+    lease.cache_source = "RAM"
     req.n = ram_n
     if hasattr(req, "cached_tokens"): req.cached_tokens = ram_n
+    if hasattr(req, "cache_source"): req.cache_source = "RAM"
     return True
 
   def _find_best_slot(self, req:SchedulerRequest) -> tuple[int, int, list[list[memoryview]]|None]:
@@ -2089,8 +2092,9 @@ class RunnerAdapter:
                            if sr._max_checkpoints > 0 and ram_entry.rec_blobs else [])
       self._slot_mtp_valid[slot] = False
       req.n = ram_n
-      req.state = _SlotLease(slot=slot, cached_tokens=ram_n, base_checkpoints=0, mtp_ready=False, mtp_ctrl=None)
+      req.state = _SlotLease(slot=slot, cached_tokens=ram_n, cache_source="RAM", base_checkpoints=0, mtp_ready=False, mtp_ctrl=None)
       if hasattr(req, "cached_tokens"): req.cached_tokens = ram_n
+      if hasattr(req, "cache_source"): req.cache_source = "RAM"
       return True
 
     slot, best_n, snap = gpu_slot, gpu_n, gpu_snap
@@ -2133,10 +2137,12 @@ class RunnerAdapter:
     mtp_ready = (sr.mtp is not None) and (best_n == 0 or self._slot_mtp_valid[slot])
     mtp_adaptive = bool(MTP_ADAPTIVE.value) and not bool(getenv("MTP_FIXED", 0))
     mtp_ctrl = _AdaptiveMTP(sr.mtp.max_draft, enabled=mtp_adaptive, cost_ratio=float(MTP_COST_RATIO.value)) if (mtp_ready and sr.mtp is not None) else None
+    cache_source = "VRAM" if best_n > 0 else "miss"
     req.n = best_n
-    req.state = _SlotLease(slot=slot, cached_tokens=best_n, base_checkpoints=len(sr._checkpoints),
+    req.state = _SlotLease(slot=slot, cached_tokens=best_n, cache_source=cache_source, base_checkpoints=len(sr._checkpoints),
                            mtp_ready=mtp_ready, mtp_ctrl=mtp_ctrl)
     if hasattr(req, "cached_tokens"): req.cached_tokens = best_n
+    if hasattr(req, "cache_source"): req.cache_source = cache_source
     return True
 
   @staticmethod
