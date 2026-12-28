@@ -193,7 +193,7 @@ def export_llm_jit(model:LLMRunner, fn:str, refs:dict[str, Any], *, arch:str="",
     sb = t.uop.storage_base
     if sb not in sb_first: sb_first[sb] = idx_c
     b0 = sb.buffer.bufs[0] if isinstance(sb.buffer, MultiBuffer) else sb.buffer
-    if getattr(b0, "base", None) is None and id(b0) not in buf_owner: buf_owner[id(b0)] = idx_c
+    if getattr(b0, "_base", None) is None and id(b0) not in buf_owner: buf_owner[id(b0)] = idx_c
   cache_aliases: dict[str, list[Any]] = {}
   for idx_c, t in enumerate(caches):
     sb = t.uop.storage_base
@@ -201,7 +201,7 @@ def export_llm_jit(model:LLMRunner, fn:str, refs:dict[str, Any], *, arch:str="",
       cache_aliases[str(idx_c)] = ["same", sb_first[sb], 0]
       continue
     b0 = sb.buffer.bufs[0] if isinstance(sb.buffer, MultiBuffer) else sb.buffer
-    if (parent_b := getattr(b0, "base", None)) is not None and id(parent_b) in buf_owner:
+    if (parent_b := getattr(b0, "_base", None)) is not None and id(parent_b) in buf_owner:
       cache_aliases[str(idx_c)] = ["view", buf_owner[id(parent_b)], int(b0.offset)]
   bt_prefill_indices = [sb_first[t.uop.storage_base] for t in getattr(model, "_bt_prefill_tensors", []) if t.uop.storage_base in sb_first]
   batch_ple_indices = [sb_first[t.uop.storage_base] for t in getattr(model, "_batch_ple_rows", []) if t.uop.storage_base in sb_first]
