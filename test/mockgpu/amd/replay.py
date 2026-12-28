@@ -41,7 +41,7 @@ def replay_asm(ast:UOp, code:bytes, arch:str, dispatch:tuple, name:str="", *, ba
   compare = lift(code, arch, dispatch, name)
   good_outs, compare_outs = [], []
   for backend in backends:
-    target = Target("AMD", "HIP", {"rdna3":"gfx1100", "rdna4":"gfx1200", "cdna3":"gfx942", "cdna4":"gfx950", "cdna":"gfx950"}[arch]) \
+    target = Target("AMD", "HIP", {"rdna3":"gfx1100", "rdna4":"gfx1200", "cdna3":"gfx942", "cdna4":"gfx950", "cdna":"gfx950", "vega10":"gfx900", "gfx900":"gfx900"}[arch]) \
       if backend == "amd" else replace(Device["CPU"].renderer.target, renderer=backend.upper())
     ren = {"clang":ClangRenderer, "llvm":CPULLVMRenderer, "amd":HIPRenderer}[backend](target)
     good_outs.append(get_output(to_program(compare, ren), ren, asm))

@@ -4,10 +4,11 @@ from test.mockgpu.gpu import VirtGPU
 from tinygrad.helpers import getbits, to_mv, getenv, DEV
 from tinygrad.runtime.support import c
 
-MOCKGPU_ARCH = "cdna4" if DEV.arch == "gfx950" else "cdna3" if DEV.arch == "gfx942" else "rdna4" if DEV.arch.startswith("gfx12") else "rdna3"
+MOCKGPU_ARCH = "cdna4" if DEV.arch == "gfx950" else "cdna3" if DEV.arch == "gfx942" else "vega10" if DEV.arch == "gfx900" else \
+  "rdna4" if DEV.arch.startswith("gfx12") else "rdna3"
 assert (ma:=getenv("MOCKGPU_ARCH", "")) == "", "MOCKGPU_ARCH is deprecated, use DEV=" + \
-  str(replace(DEV.value, arch={"cdna3":"gfx942", "cdna4":"gfx950", "rdna4":"gfx1201"}.get(ma, "gfx1100"))) # type: ignore
-GFX_TARGET_VERSION = {"rdna3": 110000, "rdna4": 120000, "cdna3": 90402, "cdna4": 90500}[MOCKGPU_ARCH]
+  str(replace(DEV.value, arch={"cdna3":"gfx942", "cdna4":"gfx950", "vega10":"gfx900", "rdna4":"gfx1201"}.get(ma, "gfx1100"))) # type: ignore
+GFX_TARGET_VERSION = {"rdna3": 110000, "rdna4": 120000, "cdna3": 90402, "cdna4": 90500, "vega10": 90000}[MOCKGPU_ARCH]
 import tinygrad.runtime.autogen.amd_gpu as amd_gpu, tinygrad.runtime.autogen.am.pm4_nv as pm4
 
 SDMA_MAX_COPY_SIZE = 0x400000
@@ -19,7 +20,7 @@ regCOMPUTE_USER_DATA_0 = 0x1be0 + amd_gpu.GC_BASE__INST0_SEG0
 regCOMPUTE_NUM_THREAD_X = 0x1ba7 + amd_gpu.GC_BASE__INST0_SEG0
 regGRBM_GFX_INDEX = 0x2200 + amd_gpu.GC_BASE__INST0_SEG1
 regSQ_THREAD_TRACE_BUF0_BASE = 0x39e8 + amd_gpu.GC_BASE__INST0_SEG1
-regSQ_THREAD_TRACE_BUF0_SIZE = {"rdna3": 0x39e9, "rdna4": 0x39e6, "cdna3": 0x39e9, "cdna4": 0x39e9}[MOCKGPU_ARCH] + amd_gpu.GC_BASE__INST0_SEG1
+regSQ_THREAD_TRACE_BUF0_SIZE = {"rdna3": 0x39e9, "rdna4": 0x39e6, "cdna3": 0x39e9, "cdna4": 0x39e9, "vega10": 0x39e9}[MOCKGPU_ARCH] + amd_gpu.GC_BASE__INST0_SEG1
 regSQ_THREAD_TRACE_WPTR = 0x39ef + amd_gpu.GC_BASE__INST0_SEG1
 regSQ_THREAD_TRACE_STATUS = 0x39f4 + amd_gpu.GC_BASE__INST0_SEG1
 regCP_PERFMON_CNTL = 0x3808 + amd_gpu.GC_BASE__INST0_SEG1
@@ -190,9 +191,11 @@ class PM4Executor(AMDQueue):
     _ = self._next_dword() # flags
 
     prg_addr = (self.gpu.regs[regCOMPUTE_PGM_LO] + (self.gpu.regs[regCOMPUTE_PGM_LO + 1] << 32)) << 8
-    args_addr = self.gpu.regs[regCOMPUTE_USER_DATA_0] + (self.gpu.regs[regCOMPUTE_USER_DATA_0 + 1] << 32)
     lc = [self.gpu.regs[i] for i in range(regCOMPUTE_NUM_THREAD_X, regCOMPUTE_NUM_THREAD_X+3)]
     rsrc2 = self.gpu.regs[regCOMPUTE_PGM_RSRC2]
+    user_sgpr_cnt = (rsrc2 >> 1) & 0x1f
+    user_sgprs = tuple(self.gpu.regs.get(regCOMPUTE_USER_DATA_0 + i, 0) for i in range(user_sgpr_cnt))
+    args_addr = self.gpu.regs.get(regCOMPUTE_USER_DATA_0, 0) + (self.gpu.regs.get(regCOMPUTE_USER_DATA_0 + 1, 0) << 32)
 
     prg_sz = 0
     for st,sz in sorted(self.gpu.mapped_ranges):
@@ -205,12 +208,12 @@ class PM4Executor(AMDQueue):
     try: tmpring_size = self.gpu.regs[regCOMPUTE_TMPRING_SIZE]
     except KeyError: tmpring_size = 0
     wavesize = (tmpring_size >> 12) & 0x3FFF  # WAVESIZE field is bits 12:25
-    scratch_size = wavesize * (16 if self.gpu.arch.startswith("cdna") else 4)  # per-thread scratch size in bytes
+    scratch_size = wavesize * (16 if self.gpu.arch.startswith(("cdna", "gfx9", "vega")) else 4)  # per-thread scratch size in bytes
 
     assert 0 < self.kernel_text_size <= prg_sz, "Invalid prg ptr or text size"
     from test.mockgpu.amd.emu import run_asm
     err = run_asm(prg_addr, self.kernel_text_size, gl[0], gl[1], gl[2], lc[0], lc[1], lc[2], args_addr,
-                  rsrc2, scratch_size, self.gpu.arch, self.kernel_name)
+                  rsrc2, scratch_size, self.gpu.arch, self.kernel_name, user_sgprs=user_sgprs)
     if err != 0: raise RuntimeError("remu does not support the new instruction introduced in this kernel")
 
   def _exec_indirect_buffer(self, n):
@@ -320,6 +323,9 @@ class AMDGPURegisters:
       assert self.regs[(regCP_PERFMON_CNTL, 0)] == 0x401, "read mode should be enabled"
       return addr << 16 | self.grbm_index
     return self.regs[(addr, getbits(self.grbm_index, 16, 23))]
+  def get(self, addr:int, default:int=0) -> int:
+    try: return self[addr]
+    except KeyError: return default
   def __setitem__(self, addr:int, val:int):
     if addr == regGRBM_GFX_INDEX: self.grbm_index = val
     if getbits(self.grbm_index, 31, 31):
@@ -423,4 +429,43 @@ unique_id 11673270660693242239
 num_xcc 1
 max_engine_clk_ccompute 2100"""
 
-gpu_props = _gpu_props_cdna if MOCKGPU_ARCH.startswith("cdna") else _gpu_props_rdna
+_gpu_props_vega10 = """cpu_cores_count 0
+simd_count 256
+mem_banks_count 1
+caches_count 206
+io_links_count 1
+p2p_links_count 5
+cpu_core_id_base 0
+simd_id_base 2147488032
+max_waves_per_simd 10
+lds_size_in_kb {lds_size_in_kb}
+gds_size_in_kb 0
+num_gws 64
+wave_front_size 64
+array_count 4
+simd_arrays_per_engine 1
+cu_per_simd_array 16
+simd_per_cu 4
+max_slots_scratch_cu 32
+gfx_target_version {gfx_target_version}
+vendor_id 4098
+device_id 26751
+location_id 34304
+domain 0
+drm_render_minor {drm_render_minor}
+hive_id 0
+num_sdma_engines 2
+num_sdma_xgmi_engines 0
+num_sdma_queues_per_engine 6
+num_cp_queues 8
+max_engine_clk_fcompute 1630
+local_mem_size 0
+fw_version 2140
+capability 671588992
+debug_prop 1495
+sdma_fw_version 20
+unique_id 11673270660693242239
+num_xcc 1
+max_engine_clk_ccompute 1630"""
+
+gpu_props = _gpu_props_vega10 if MOCKGPU_ARCH == "vega10" else _gpu_props_cdna if MOCKGPU_ARCH.startswith("cdna") else _gpu_props_rdna

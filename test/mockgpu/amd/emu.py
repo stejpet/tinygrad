@@ -109,7 +109,7 @@ _VOPD_TARGETS = {
 # RDNA4 uses a _NUM_ suffix for min/max
 VOPD_TO_VOP2 = {getattr(ir3.VOPDOp, n): t for n, t in _VOPD_TARGETS.items()}
 VOPD_TO_VOP2.update({getattr(ir4.VOPDOp, n.replace('_MAX_', '_MAX_NUM_').replace('_MIN_', '_MIN_NUM_')): t for n, t in _VOPD_TARGETS.items()})
-def _wave_size(arch: str) -> int: return 64 if arch.startswith("cdna") else 32
+def _wave_size(arch: str) -> int: return 64 if arch.startswith(("cdna", "gfx9", "vega")) else 32
 def _fp8_fnuz(arch: str) -> bool: return arch == "cdna3"
 def _iattr(inst, name: str, default: int = 0) -> int:
   """Optional integer attribute of a decoded instruction (None/missing -> default)."""
@@ -742,7 +742,10 @@ def _dpp16_ctrl(lane: UOp, dpp: int, row_mask: int, bank_mask: int, wave_size: i
     elif op == 'row_ror': src_lane = row_base + ((lane_in_row - _c(arg, dtypes.int)) & _c(15, dtypes.int))
     elif op == 'row_mirror': src_lane = row_base + (_c(15, dtypes.int) - lane_in_row)
     elif op == 'row_half_mirror': src_lane = row_base + ((lane_in_row & _c(8, dtypes.int)) | (_c(7, dtypes.int) - (lane_in_row & _c(7, dtypes.int))))
-    elif op == 'row_bcast': src_lane = row_base
+    elif op == 'row_bcast':
+      if wave_size == 64:
+        src_lane, valid = (row_base - _c(1, dtypes.int), row > _c(0, dtypes.int)) if arg == 15 else (_c(31, dtypes.int), row >= _c(2, dtypes.int))
+      else: src_lane = row_base
     elif op in ('row_share', 'row_newbcast'): src_lane = row_base + _c(arg, dtypes.int)
     elif op == 'row_xmask': src_lane = row_base + (lane_in_row ^ _c(arg, dtypes.int))
     elif op == 'wave_shl': src_lane, valid = lane_i + _c(arg, dtypes.int), lane_i < _c(wave_size - arg, dtypes.int)
@@ -1331,13 +1334,16 @@ def _compile_vop3p(inst: ir3.VOP3P | ir4.VOP3P | irc.VOP3P | irc.VOP3PX2, ctx: _
   is_pk_f32 = 'PK' in op_name and 'F32' in op_name and 'MOV' not in op_name  # CDNA packed F32 ops
   is_pk_mov_b32 = 'PK_MOV_B32' in op_name  # CDNA packed MOV needs special handling
   do_cast = any(x in op_name for x in ('F16', 'F32', 'BF16')) and 'IU' not in op_name and not is_pk_f32
-  literal = ctx.optional_field(inst, 'literal')
-  src0 = ctx.rsrc_dyn(ctx.inst_field(type(inst).src0), lane, 16, literal=literal, do_cast=do_cast)
-  src1 = ctx.rsrc_dyn(ctx.inst_field(type(inst).src1), lane, 16, literal=literal, do_cast=do_cast)
-  src2 = ctx.rsrc_dyn(ctx.inst_field(type(inst).src2), lane, 16, literal=literal, do_cast=do_cast)
   opsel, opsel_hi = _iattr(inst, 'opsel'), _iattr(inst, 'opsel_hi', 3)
   opsel_hi2 = _iattr(inst, 'opsel_hi2', 1)
   neg, neg_hi = _iattr(inst, 'neg'), _iattr(inst, 'neg_hi')
+  is_mix = 'FMA_MIX' in op_name or 'MAD_MIX' in op_name
+  combined_opsel_hi = (opsel_hi & 0x3) | ((opsel_hi2 & 0x1) << 2)
+  b0, b1, b2 = ((16 if (combined_opsel_hi & (1 << i)) else 32) for i in range(3)) if is_mix else (16, 16, 16)
+  literal = ctx.optional_field(inst, 'literal')
+  src0 = ctx.rsrc_dyn(ctx.inst_field(type(inst).src0), lane, b0, literal=literal, do_cast=do_cast)
+  src1 = ctx.rsrc_dyn(ctx.inst_field(type(inst).src1), lane, b1, literal=literal, do_cast=do_cast)
+  src2 = ctx.rsrc_dyn(ctx.inst_field(type(inst).src2), lane, b2, literal=literal, do_cast=do_cast)
 
   def _pk_sel(src_lo: UOp, src_off: UOp, sel: int) -> UOp:
     """Lo (sel=0) / hi (sel!=0) half of a packed source: VGPR/SGPR pairs select from the two registers of the pair
@@ -1364,8 +1370,7 @@ def _compile_vop3p(inst: ir3.VOP3P | ir4.VOP3P | irc.VOP3P | irc.VOP3PX2, ctx: _
       if neg & bit: lo = lo ^ _c(0x80000000, dtypes.uint32)
       if neg_hi & bit: hi = hi ^ _c(0x80000000, dtypes.uint32)
       srcs[f'S{i}'] = _u64(lo, hi)
-  elif 'FMA_MIX' in op_name or 'MAD_MIX' in op_name:
-    combined_opsel_hi = (opsel_hi & 0x3) | ((opsel_hi2 & 0x1) << 2)
+  elif is_mix:
     # For FMA_MIX: neg_hi is ABS (not neg!), neg is actual negation
     def apply_abs(v, bit, opsel_hi_bit, opsel_bit):
       if not (neg_hi & bit): return v
@@ -1807,13 +1812,14 @@ PC_INSTS = ("S_GETPC", "S_SETPC")
 
 @rewrite_group(replay="emu_process_replay")
 def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
-  insts = amd_decode(code, "cdna" if arch.startswith("cdna") else arch)
+  insts = amd_decode(code, "cdna" if arch.startswith(("cdna", "gfx9", "vega")) else arch)
   assert not any(getattr(inst, "op_name", "").startswith(PC_INSTS) for inst in insts.values()), f"instruction stream cannot contain {PC_INSTS}"
   cfg = get_cfg(insts)
   regions = cfg_regions(cfg["paths"], 0)
   routed = any(body or len(cfg["paths"][pc]) > 1 for pc, body in regions)
   axes = itertools.count(sum(inst.size() for inst in insts.values()))
-  gx, gy, gz, lx, ly, lz, rsrc2, scratch_size = dispatch
+  gx, gy, gz, lx, ly, lz, rsrc2, scratch_size = dispatch[:8]
+  n_user_sgprs = dispatch[8] if len(dispatch) > 8 else 2
   # init ranges
   wave_size, total_threads = _wave_size(arch), lx*ly*lz
   n_waves = (total_threads+wave_size-1)//wave_size
@@ -1825,7 +1831,6 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
   lds = UOp.alloc(_Ctx.lds.shape, dtypes.u32, addrspace=AddrSpace.REG)
   scratch = UOp.alloc((max(scratch_size*wave_size*n_waves, 1),), dtypes.u8, addrspace=AddrSpace.REG)
   accvgpr = UOp.alloc((256*wave_size*n_waves,), dtypes.u32, addrspace=AddrSpace.REG) if wave_size == 64 else vgpr
-  args_ptr = UOp.variable("args_ptr", 0, dtypes.u64.max, dtypes.u64)
   ctx = _Ctx(wave_size)
   buffers = {ctx.sgpr:sgpr, ctx.vgpr:vgpr, ctx.vmem:ctx.vmem, ctx.lds:lds, ctx.scratch:scratch}
   if wave_size == 64: buffers[ctx.accvgpr] = accvgpr
@@ -1856,7 +1861,11 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
   consts = emu_consts(wave_sgpr, wave_size)
   gidx, gidy, gidz = wg%gx, (wg//gx)%gy, wg//(gx*gy)
   n_lanes = (total_threads-wave*wave_size).minimum(wave_size)
-  runtime_sgprs = [(0, args_ptr.cast(dtypes.u32)), (1, (args_ptr>>32).cast(dtypes.u32))]
+  if n_user_sgprs <= 2:
+    args_ptr = UOp.variable("args_ptr", 0, dtypes.u64.max, dtypes.u64)
+    runtime_sgprs = [(0, args_ptr.cast(dtypes.u32)), (1, (args_ptr>>32).cast(dtypes.u32))]
+  else:
+    runtime_sgprs = [(i, UOp.variable(f"user_sgpr_{i}", 0, dtypes.u32.max, dtypes.u32)) for i in range(n_user_sgprs)]
   if arch == "rdna4": runtime_sgprs += [(ttmp[7].offset, (gidy&0xFFFF)|((gidz&0xFFFF)<<16)), (ttmp[9].offset, gidx)]
   else:
     sgpr_id = (rsrc2 & hsa.AMD_COMPUTE_PGM_RSRC_TWO_USER_SGPR_COUNT) >> hsa.AMD_COMPUTE_PGM_RSRC_TWO_USER_SGPR_COUNT_SHIFT
@@ -1870,7 +1879,12 @@ def lift(code:bytes, arch:str, dispatch:tuple, name:str="") -> UOp:
   if wave_size == 64: runtime_sgprs.append((EXEC_LO.offset+1, ((_c(1, dtypes.u64)<<(n_lanes-32).maximum(0).cast(dtypes.u64))-1).cast(dtypes.u32)))
   lane = UOp.range(wave_size, 5, dtype=dtypes.int)
   tid = wave*wave_size+lane
-  init_vgpr = wave_vgpr.index(lane.valid(tid<total_threads)).store((((tid//(lx*ly))<<20)|(((tid//lx)%ly)<<10)|(tid%lx)).cast(dtypes.u32)).end(lane)
+  if arch in ("vega10", "gfx900"):
+    tidig = (rsrc2 >> 11) & 3
+    v_inits = [(0, tid%lx)] + ([(1, (tid//lx)%ly)] if tidig >= 1 else []) + ([(2, tid//(lx*ly))] if tidig >= 2 else [])
+    init_vgpr = UOp.group(*(wave_vgpr.index((r*wave_size+lane).valid(tid<total_threads)).store(v.cast(dtypes.u32)) for r, v in v_inits)).end(lane)
+  else:
+    init_vgpr = wave_vgpr.index(lane.valid(tid<total_threads)).store((((tid//(lx*ly))<<20)|(((tid//lx)%ly)<<10)|(tid%lx)).cast(dtypes.u32)).end(lane)
   init = UOp.group(init_vgpr, *(wave_sgpr.after(consts).index(i).store(_c(v)) for i,v in dict(runtime_sgprs).items()))
   # construct CALL graph
   initialized = (routes.after(init).index(wave).store(0) if routed else UOp.group(init, wave)).end(wave)
@@ -1898,12 +1912,14 @@ RELIFT = ContextVar("RELIFT", 0) # lift and recompile to assembly N times
 REPLAY_EMU = ContextVar("REPLAY_EMU", 0)
 
 def run_asm(lib: int, lib_sz: int, gx: int, gy: int, gz: int, lx: int, ly: int, lz: int, args_ptr: int, rsrc2: int = 0x19c,
-            scratch_size: int = 0, arch: str = "rdna3", name: str = "asm") -> int:
+            scratch_size: int = 0, arch: str = "rdna3", name: str = "asm", user_sgprs: tuple[int, ...] | None = None) -> int:
   """Execute AMD assembly program. scratch_size is private_segment_fixed_size from kernel descriptor (per-lane)."""
+  if DEV.interface.startswith("MOCK"): import tinygrad.runtime.support.system  # noqa: F401
   with Context(DEV=DEV.target('CPU', renderer='LLVM'), NOOPT=1, CHECK_OOB=0, TUPLE_ORDER=0, EMULATED_DTYPES="",
                CAPTURE_PROCESS_REPLAY=REPLAY_EMU.value, DEFAULT_FLOAT="float32", DEFAULT_INT="int32", TRANSCENDENTAL=1):
     code = bytes(to_mv(lib, lib_sz))
-    dispatch = (gx, gy, gz, lx, ly, lz, rsrc2, scratch_size)
+    n_user_sgprs = len(user_sgprs) if user_sgprs is not None else 2
+    dispatch = (gx, gy, gz, lx, ly, lz, rsrc2, scratch_size) if n_user_sgprs <= 2 else (gx, gy, gz, lx, ly, lz, rsrc2, scratch_size, n_user_sgprs)
     renderer = Device['CPU'].renderer
     if (key:=(code, arch, dispatch, name, type(renderer), renderer.target, *(x.value for x in to_program_config))) not in dispatch_cache:
       dispatch_cache[key] = to_program(lift(code, arch, dispatch, f"emu {name}"), renderer)
@@ -1918,8 +1934,14 @@ def run_asm(lib: int, lib_sz: int, gx: int, gy: int, gz: int, lx: int, ly: int, 
     prg = dispatch_cache[key]
   vmem_buf = UOp.from_buffer(Buffer('CPU', 1 << 48, options=BufferSpec(external_ptr=0), opaque=0), dtypes.u32)
   args = [vmem_buf.as_extern(0)] * (max(p.arg.slot for p in prg.kernel_params) + 1)
+  if n_user_sgprs <= 2:
+    ptr = (user_sgprs[0] | ((user_sgprs[1] if len(user_sgprs) > 1 else 0) << 32)) if user_sgprs else args_ptr
+    vals = {"args_ptr": ptr}
+  else:
+    assert user_sgprs is not None
+    vals = {f"user_sgpr_{i}": v for i, v in enumerate(user_sgprs)}
   for p in prg.kernel_params:
-    if p.addrspace is AddrSpace.ALU: args[p.arg.slot] = p.bind(args_ptr)
+    if p.addrspace is AddrSpace.ALU: args[p.arg.slot] = p.bind(vals[p.arg.name])
   with _MXCSRContext():
     linear = compile_linear(UOp(Ops.LINEAR, src=(prg.call(*args),)), cache=True)
     run_linear(link_linear(linear, inputs:=[vmem_buf]), input_uops=inputs, update_stats=False)
