@@ -2228,7 +2228,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
 
   if n_slots == 1:
     step0 = _make_step(bank0, use_mtp=has_mtp)
-    single_caches = [*caches, *bt_prefill_by_dev.values()] if use_paged_kv else caches
+    single_caches = [*caches, *bt_prefill_by_dev.values(), *frq_by_dev.values()] if use_paged_kv else [*caches, *frq_by_dev.values()]
     runner = LLMRunner({cs: TinyJit(step0) for cs in (1, *cs_list)}, runner_weights, c.max_context, recurrent=True, caches=single_caches,
                        ple_writes=ple_writes, recurrent_states=rec_state_tensors,
                        pipe_stages=n_pipe_stages, pipe_out_dev=p_out_dev, pipe_stage_fxns=pipe_stage_fxns, mtp=mtp_bundle,
@@ -2240,6 +2240,10 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     if p2p_ar_state is not None: runner._p2p_ar_state = p2p_ar_state  # type: ignore[attr-defined]
     if _host_out_bufs: runner._mtp_host_bufs = _host_out_bufs  # type: ignore[attr-defined]
     if bt_prefill_by_dev: runner._bt_prefill_tensors = list(bt_prefill_by_dev.values())  # type: ignore[attr-defined]
+    if frq_by_dev:
+      runner._mrope_frq_tensors = list(frq_by_dev.values())  # type: ignore[attr-defined]
+      runner._mrope_meta = [f_len, c.rope_dim, float(c.rope_theta), list(mrope_sections)]  # type: ignore[attr-defined]
+    runner._embd_dim = D  # type: ignore[attr-defined]
     return runner
   slot_runners: list[LLMRunner] = []
   for s, b in enumerate(banks):
@@ -2267,8 +2271,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
                         *conv_snaps_all.values(), *rec_snaps_all.values(), *ple_snaps_all.values(),
                         *([mtp_pending_h_all, mtp_verify_h_all, mtp_draft_h_all]
                           if (mtp_pending_h_all is not None and mtp_verify_h_all is not None and mtp_draft_h_all is not None) else []),
-                        *bt_prefill_by_dev.values(), *(pt.rows for pt in batch_ple_tables.values())]
-                       if use_paged_kv else [])
+                        *bt_prefill_by_dev.values(), *(pt.rows for pt in batch_ple_tables.values()), *frq_by_dev.values()]
+                       if use_paged_kv else [*frq_by_dev.values()])
   runner = LLMRunner(slot_runners[0].jits, runner_weights, c.max_context, recurrent=True, caches=root_extra_caches,
                      ple_writes=slot_runners[0].ple_writes, recurrent_states=slot_runners[0]._recurrent_states,
                      pipe_stages=n_pipe_stages, pipe_out_dev=p_out_dev, pipe_stage_fxns=slot_runners[0]._pipe_stage_fxns,
@@ -2285,4 +2289,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   if _host_out_bufs: runner._mtp_host_bufs = _host_out_bufs  # type: ignore[attr-defined]
   if bt_prefill_by_dev: runner._bt_prefill_tensors = list(bt_prefill_by_dev.values())  # type: ignore[attr-defined]
   if batch_ple_tables: runner._batch_ple_rows = [pt.rows for pt in batch_ple_tables.values()]  # type: ignore[attr-defined]
+  if frq_by_dev:
+    runner._mrope_frq_tensors = list(frq_by_dev.values())  # type: ignore[attr-defined]
+    runner._mrope_meta = [f_len, c.rope_dim, float(c.rope_theta), list(mrope_sections)]  # type: ignore[attr-defined]
+  runner._embd_dim = D  # type: ignore[attr-defined]
   return runner

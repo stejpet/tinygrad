@@ -859,7 +859,10 @@ class LLMRunner:
                sync_slot_bt_fn:Callable[[int, list[int]], None]|None=None, batch_ple_writes:list[Callable]|None=None,
                slot_idx:int=0, prefill_chunk:int|None=None, kv_cache_specs:Sequence[KVCacheSliceSpec]|None=None,
                batch_mtp:BatchMTPBundle|None=None,
-               mtp_kv_cache_specs:Sequence[KVCacheSliceSpec]|None=None, n_mtp_rec_states:int=0):
+               mtp_kv_cache_specs:Sequence[KVCacheSliceSpec]|None=None, n_mtp_rec_states:int=0,
+               embed_toks_jits:dict[int, _TinyJit]|None=None,
+               embd_stage0_jits:dict[int, list[_TinyJit]]|None=None,
+               embd_step_jits:dict[int, _TinyJit]|None=None):
     assert 1 in jits, "jits must include decode bucket 1"
     self.jits, self.weights, self.max_context = jits, weights, max_context
     self.sw, self.ring, self.recurrent = sw, ring, recurrent
@@ -890,8 +893,9 @@ class LLMRunner:
     self._set_mrope_fn = set_mrope_fn
     self.vision_kernels = vision_kernels
     self._mrope_dirty = False
-    self._embd_stage0_jits: dict[int, list[_TinyJit]] = {}
-    self._embd_step_jits: dict[int, _TinyJit] = {}
+    self._embed_toks_jits: dict[int, _TinyJit] = dict(embed_toks_jits or {})
+    self._embd_stage0_jits: dict[int, list[_TinyJit]] = dict(embd_stage0_jits or {})
+    self._embd_step_jits: dict[int, _TinyJit] = dict(embd_step_jits or {})
     self.ple_writes, self.spec_jit, self.n_draft, self.vocab_size = ple_writes or [], spec_jit, n_draft, vocab_size
     self._buckets = sorted(cs for cs in jits if cs > 1)
     self._cached_tokens: list[int] = []
@@ -1120,9 +1124,12 @@ class LLMRunner:
                       overlaps:list[tuple[int, int, Tensor]]) -> Tensor:
     if len(overlaps) == 1 and overlaps[0][0] == 0 and overlaps[0][1] == cs:
       return overlaps[0][2].float().contiguous().realize()
-    assert self._embed_toks_fn is not None, "model does not support multimodal embeddings"
+    assert self._embed_toks_fn is not None or cs in self._embed_toks_jits, "model does not support multimodal embeddings"
     t_tok = Tensor([tokens[start:start + n_toks] + [0] * (cs - n_toks)], dtype="int32")
-    x0 = self._embed_toks_fn(t_tok, n_toks)
+    if cs in self._embed_toks_jits:
+      x0 = self._embed_toks_jits[cs](t_tok, UOp.variable("toks", 1, cs).bind(n_toks) if cs > 1 else 1).realize()
+    else:
+      x0 = self._embed_toks_fn(t_tok, n_toks)
     parts: list[Tensor] = []
     pos = 0
     for dst_a, dst_b, src_slice in overlaps:
@@ -1896,6 +1903,13 @@ class LLMRunner:
       for cs in sorted(sr._pipe_jits, reverse=True):
         for pj in sr._pipe_jits[cs]:
           if _prelink_jit(pj): linked += 1
+      for cs in sorted(sr._embed_toks_jits, reverse=True):
+        if _prelink_jit(sr._embed_toks_jits[cs]): linked += 1
+      for cs in sorted(sr._embd_step_jits, reverse=True):
+        if _prelink_jit(sr._embd_step_jits[cs]): linked += 1
+      for cs in sorted(sr._embd_stage0_jits, reverse=True):
+        for es0 in sr._embd_stage0_jits[cs]:
+          if _prelink_jit(es0): linked += 1
       if sr.mtp is not None:
         for grp in (sr.mtp.verify_jits, sr.mtp.draft2_jits or {}, sr.mtp.draft_jits,
                     sr.mtp.draft2_full_jits or {}, sr.mtp.draft_full_jits or {},
@@ -2055,6 +2069,46 @@ class LLMRunner:
       self._cached_tokens.clear()
       self._cached_media = ()
       self._checkpoints.clear()
+    self.prelink_jits()
+
+  def warmup_multimodal(self) -> None:
+    """Warms multimodal embedding, embd_step, and embd_stage0 JITs on slot 0 for fast --export/--jit reload."""
+    sr0 = self._slot_runners[0] if self._slot_runners is not None else self
+    if sr0._embed_toks_fn is None or sr0._embd_step_fxn is None: return
+    embd_dim = int(getattr(self, "_embd_dim", 0) or getattr(sr0, "_embd_dim", 0))
+    if embd_dim <= 0: return
+    if self.page_manager is not None:
+      self.page_manager.allocate_for_range(0, 0, min(self.max_context - 1, max(sr0._buckets) * 2))
+      if sr0._sync_slot_bt_fn is not None: sr0._sync_slot_bt_fn(0, list(self.page_manager.get_block_table(0)))
+    v_sp = UOp.variable("start_pos", 0, sr0.max_context - 1)
+    temp_pf = sr0._temp_pf_tensor(0.0) if sr0._pipe_out_dev is not None else sr0._temp_tensor(0, 0.0)
+    max_cs = sr0._buckets[-1] if sr0._buckets else 1
+    warm_cs = [cs for cs in sr0._buckets if cs <= max_cs]
+    with Context(PIPE_OVERLAP=0):
+      for cs in reversed(warm_cs):
+        v_t = UOp.variable("toks", 1, cs)
+        if cs not in sr0._embed_toks_jits:
+          sr0._embed_toks_jits[cs] = TinyJit(lambda t_in, vt, _fn=sr0._embed_toks_fn: _fn(t_in, vt))
+        et_jit = sr0._embed_toks_jits[cs]
+        es_jit = sr0._get_embd_step_jit(cs)
+        x0 = Tensor.zeros(1, cs, embd_dim, dtype=dtypes.float32).realize()
+        for i in range(2):
+          if sr0.ple_writes:
+            for write in sr0.ple_writes: write([i] * cs, 0, cs, max_cs)
+          _ = et_jit(Tensor([[i] * cs], dtype="int32"), v_t.bind(cs)).realize()
+          _ = es_jit(x0, temp_pf, v_sp.bind(0), v_t.bind(cs)).realize()
+    if sr0._embd_stage0_fxn is not None:
+      for pcs in sorted(sr0._pipe_stage_jits.keys(), reverse=True):
+        v_t = UOp.variable("toks", 1, pcs)
+        es0_slots = sr0._get_embd_stage0_jits(pcs)
+        x0 = Tensor.zeros(1, pcs, embd_dim, dtype=dtypes.float32).realize()
+        for i in range(2):
+          if sr0.ple_writes:
+            for write in sr0.ple_writes: write([i] * pcs, 0, pcs, max_cs)
+          _ = es0_slots[0](x0, v_sp.bind(0), v_t.bind(pcs))
+        sr0._sync_single_slot_clones(es0_slots)
+    sr0._cached_tokens.clear(); sr0._cached_media = (); sr0._checkpoints.clear(); sr0._ring_hwm = 0
+    if self.page_manager is not None: self.page_manager.free_slot(0)
     self.prelink_jits()
 
   def get_start_pos(self, tokens:list[int], media_spans:tuple[MediaSpan, ...]=(), max_len:int|None=None) -> int:

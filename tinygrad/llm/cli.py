@@ -129,6 +129,15 @@ def export_llm_jit(model:LLMRunner, fn:str, refs:dict[str, Any], *, arch:str="",
     mtp_meta = {"max_draft": mtp.max_draft, "tok_dev": mtp.tok_dev,
                 "draft_vocab": mtp.draft_vocab, "draft2_stochastic": mtp.draft2_stochastic,
                 "deferred_rollback": mtp.deferred_rollback}
+  embd_s0_meta: dict[str, int] = {}
+  for cs, ej in sr0._embed_toks_jits.items():
+    if ej.captured is not None: jits[f"embd_tok:{cs}"] = ej
+  for cs, ej in sr0._embd_step_jits.items():
+    if ej.captured is not None: jits[f"embd_step:{cs}"] = ej
+  for cs, es0_list in sr0._embd_stage0_jits.items():
+    if es0_list and es0_list[0].captured is not None:
+      embd_s0_meta[str(cs)] = len(es0_list)
+      jits[f"embd_s0:{cs}"] = es0_list[0]
   for sids, bj in model.batch_decode_jits.items():
     if bj.captured is not None: jits[f"batch:{'_'.join(map(str, sids))}"] = bj
   for b_sz, sbj in model.static_batch_jits.items():
@@ -205,6 +214,8 @@ def export_llm_jit(model:LLMRunner, fn:str, refs:dict[str, Any], *, arch:str="",
       cache_aliases[str(idx_c)] = ["view", buf_owner[id(parent_b)], int(b0.offset)]
   bt_prefill_indices = [sb_first[t.uop.storage_base] for t in getattr(model, "_bt_prefill_tensors", []) if t.uop.storage_base in sb_first]
   batch_ple_indices = [sb_first[t.uop.storage_base] for t in getattr(model, "_batch_ple_rows", []) if t.uop.storage_base in sb_first]
+  mrope_frq_indices = [sb_first[t.uop.storage_base] for t in getattr(model, "_mrope_frq_tensors", []) if t.uop.storage_base in sb_first]
+  mrope_meta = getattr(model, "_mrope_meta", None)
   caches_per_slot = slot_cache_counts[0]
   rec_indices = slot_rec_indices[0]
   metadata: dict[str, str] = {"llm": str((model.max_context, model.n_draft, [(t.shape, t.dtype.name, t.device) for t in caches]))}
@@ -222,6 +233,7 @@ def export_llm_jit(model:LLMRunner, fn:str, refs:dict[str, Any], *, arch:str="",
       "page_size": pm.page_size if pm is not None else 64, "max_pages": model.max_pages,
       "max_batch_decode": model.max_batch_decode, "prefill_chunk": model.prefill_chunk,
       "cache_aliases": cache_aliases, "bt_prefill_indices": bt_prefill_indices, "batch_ple_indices": batch_ple_indices,
+      "embd_s0": embd_s0_meta, "mrope_frq_indices": mrope_frq_indices, "mrope_meta": mrope_meta,
     })
   save_refs = {**refs, "caches": caches}
   if use_ext and (pipe_splits or has_loras or arch == "qwen4exp") and isinstance(getattr(model, "weights", None), dict) and model.weights:
@@ -355,6 +367,14 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
     if f"s1_pipe:{cs}" in jits:
       pj0 = jits.pop(f"s1_pipe:{cs}")
       s1_pipe_jits[cs] = [pj0, *(_clone_jit(pj0) for _ in range(n_mb - 1))]
+  embed_toks_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("embd_tok:")]}
+  embd_step_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("embd_step:")]}
+  embd_stage0_jits: dict[int, list[Any]] = {}
+  for cs_s, n_mb in (ext.get("embd_s0") or {}).items():
+    cs = int(cs_s)
+    if f"embd_s0:{cs}" in jits:
+      es0 = jits.pop(f"embd_s0:{cs}")
+      embd_stage0_jits[cs] = [es0, *(_clone_jit(es0) for _ in range(int(n_mb) - 1))]
   base_jits = {int(cs): jit for cs, jit in jits.items()}
   n_slots = int(ext.get("n_slots", 1))
   mtp_slots = int(ext.get("mtp_slots", 1 if mtp_bundle is not None else 0))
@@ -391,6 +411,26 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
   sync_fn = _sync_slot_bt_loaded if paged_kv else None
   batch_ple_writes = (make_batch_ple_writes(kv, ple_entry, [caches[int(ci)] for ci in b_ple_idxs])
                       if (b_ple_idxs := ext.get("batch_ple_indices")) else [])
+  mrope_frq_ts = [caches[int(i)] for i in (ext.get("mrope_frq_indices") or [])]
+  mrope_meta = ext.get("mrope_meta")
+  set_mrope_fn = None
+  if mrope_frq_ts and mrope_meta:
+    from tinygrad.llm.mmproj import compute_mrope_table
+    _mr_flen, _mr_rdim, _mr_theta, _mr_secs = int(mrope_meta[0]), int(mrope_meta[1]), float(mrope_meta[2]), tuple(int(x) for x in mrope_meta[3])
+    def _set_mrope_loaded(image_spans, prompt_len:int=0) -> None:
+      if _mr_rdim <= 0: return
+      tbl = compute_mrope_table(_mr_flen, image_spans or (), rope_dim=_mr_rdim, sections=_mr_secs, theta=_mr_theta)
+      raw = memoryview(tbl).cast("B")
+      _copy_host_to_bufs([(b, raw) for ft in mrope_frq_ts for b in _tensor_buffers(ft)])
+    _set_mrope_loaded(None, 0)
+    set_mrope_fn = _set_mrope_loaded
+  vision_kernels = None
+  if arch == "qwen4exp" and Device.DEFAULT == "AMD":
+    try:
+      if getattr(Device.target_for(Device.DEFAULT), "arch", "") == "gfx900":
+        from slopkernels.models import kernels as _K
+        vision_kernels = (_K.gfx900_gemm_dense, _K.gfx900_vit_flash_attn)
+    except Exception: pass
   prefill_chunk = ext.get("prefill_chunk")
   max_batch_decode = int(ext.get("max_batch_decode", min(n_slots, 4)))
   if n_slots <= 1:
@@ -403,7 +443,9 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
                          pipe_stages=pipe_stages, pipe_out_dev=pipe_out_dev, mtp=mtp_bundle,
                          pipe_stage_jits=pipe_stage_jits, pipe_jits=pipe_jits,
                          page_manager=page_manager, max_pages=max_pages, sync_slot_bt_fn=sync_fn, prefill_chunk=prefill_chunk,
-                         kv_cache_specs=kv_specs0, mtp_kv_cache_specs=mtp_kv_specs0, n_mtp_rec_states=n_mtp_rec0)
+                         kv_cache_specs=kv_specs0, mtp_kv_cache_specs=mtp_kv_specs0, n_mtp_rec_states=n_mtp_rec0,
+                         set_mrope_fn=set_mrope_fn, vision_kernels=vision_kernels,
+                         embed_toks_jits=embed_toks_jits, embd_stage0_jits=embd_stage0_jits, embd_step_jits=embd_step_jits)
     loaded_r.prelink_jits()
     return loaded_r, max_context
 
@@ -427,7 +469,9 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
                                     pipe_out_dev=pipe_out_dev, mtp=mtp_bundle, pipe_stage_jits=pipe_stage_jits, pipe_jits=pipe_jits,
                                     page_manager=page_manager, max_pages=max_pages, sync_slot_bt_fn=sync_fn, slot_idx=s,
                                     prefill_chunk=prefill_chunk, kv_cache_specs=s_kv_specs,
-                                    mtp_kv_cache_specs=s_mtp_kv_specs, n_mtp_rec_states=s_n_mtp_rec))
+                                    mtp_kv_cache_specs=s_mtp_kv_specs, n_mtp_rec_states=s_n_mtp_rec,
+                                    set_mrope_fn=set_mrope_fn, vision_kernels=vision_kernels,
+                                    embed_toks_jits=embed_toks_jits, embd_stage0_jits=embd_stage0_jits, embd_step_jits=embd_step_jits))
     elif s == mtp_slots and s1_jits:
       slot_runners.append(LLMRunner(s1_jits, {}, max_context, recurrent=True, caches=sc, ple_writes=s_ple,
                                     vocab_size=vocab_size, recurrent_states=s_rec, pipe_stages=pipe_stages,
@@ -458,7 +502,7 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
                        static_batch_jits=static_batch_jits, max_batch_decode=max_batch_decode, share_slot_jits=True,
                        page_manager=page_manager, max_pages=max_pages, sync_slot_bt_fn=sync_fn,
                        batch_ple_writes=batch_ple_writes, prefill_chunk=prefill_chunk,
-                       kv_cache_specs=slot_runners[0]._kv_cache_specs)
+                       kv_cache_specs=slot_runners[0]._kv_cache_specs, set_mrope_fn=set_mrope_fn, vision_kernels=vision_kernels)
   loaded_r.prelink_jits()
   return loaded_r, max_context
 
@@ -692,6 +736,8 @@ def main():
     with Context(DEBUG=max(DEBUG.value, 1)): model.warmup(args.benchmark[0] if args.benchmark and not args.export else 1)
 
   if args.export:
+    if args.mmproj:
+      with Context(DEBUG=max(DEBUG.value, 1)): model.warmup_multimodal()
     arch = kv.get("general.architecture", "")
     num_blk = kv.get(f"{arch}.block_count", 0) - kv.get(f"{arch}.nextn_predict_layers", 0) if arch else 0
     pipe_splits = (tuple(args.pipeline) if isinstance(args.pipeline, tuple) else
@@ -704,6 +750,8 @@ def main():
     mm_st = time.perf_counter()
     first_dev = (next(iter(model.weights.values())) if isinstance(getattr(model, "weights", None), dict) and model.weights else nn.state.get_parameters(model)[0]).device
     mm_dev = first_dev[0] if isinstance(first_dev, tuple) else first_dev
+    if args.jit and not getattr(model.slot_runners[0], "_embed_toks_jits", None) and getattr(model.slot_runners[0], "_embed_toks_fn", None) is None:
+      print("warning: --jit file was exported without --mmproj; re-export with --mmproj to enable image requests!", file=sys.stderr)
     mmproj = Qwen3VLVisionEncoder.from_gguf(args.mmproj, device=mm_dev,
                                             min_tokens=args.image_min_tokens, max_tokens=args.image_max_tokens, gfx900_kernels=getattr(model, "vision_kernels", None))
     print(f"loaded mmproj \"{args.mmproj}\" ({mmproj.cfg.projector_type}, {mmproj.cfg.n_layers}L, dim={mmproj.cfg.dim}) "
