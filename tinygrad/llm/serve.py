@@ -1,5 +1,5 @@
 from __future__ import annotations
-import functools, hmac, html, inspect, json, os, pathlib, queue, re, socket, socketserver, threading, time, traceback, typing, urllib.parse, uuid
+import functools, hmac, html, inspect, json, os, pathlib, queue, re, shutil, socket, socketserver, sys, threading, time, traceback, typing, urllib.parse, uuid
 from tinygrad.helpers import DEBUG, colored, getenv, stderr_log
 from tinygrad.viz.serve import TCPServerWithReuse, Handler as VizHandler
 from tinygrad.llm.tokenizer import SimpleTokenizer
@@ -292,6 +292,70 @@ def _format_mtp_acc(draft_n:int, draft_n_accepted:int) -> str:
   pct = min(100.0, max(0.0, 100.0 * draft_n_accepted / draft_n))
   color = "green" if pct >= 70.0 else ("yellow" if pct >= 45.0 else "red")
   return f"mtp:{colored(f'{pct:3.0f}%', color)}  {colored('--', 'BLACK')}  "
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+def _ansi_trunc(s:str, max_w:int) -> str:
+  if max_w <= 1: return ""
+  vis, out, pos = 0, [], 0
+  for m in _ANSI_RE.finditer(s):
+    seg = s[pos:m.start()]
+    if vis + len(seg) >= max_w:
+      out.append(seg[:max_w - 1 - vis] + "…\x1b[0m")
+      return "".join(out)
+    out.append(seg); vis += len(seg)
+    out.append(m.group(0))
+    pos = m.end()
+  tail = s[pos:]
+  if vis + len(tail) > max_w:
+    out.append(tail[:max_w - 1 - vis] + "…\x1b[0m")
+    return "".join(out)
+  out.append(tail)
+  return "".join(out)
+
+class _LiveLog:
+  """In-place multi-line live status on TTYs (updates active requests on the same line, commits 1 complete line on finish)."""
+  def __init__(self, tty:bool|None=None):
+    self.tty = sys.stderr.isatty() if tty is None else tty
+    self.active: list[tuple[typing.Any, str]] = []
+    self._drawn: int = 0
+
+  def _clear(self) -> None:
+    if self.tty and self._drawn > 0:
+      stderr_log(f"\x1b[{self._drawn}A\r\x1b[J")
+      self._drawn = 0
+
+  def _redraw(self) -> None:
+    if not self.tty or not self.active: return
+    cols = max(shutil.get_terminal_size((200, 24)).columns - 1, 20)
+    stderr_log("".join(_ansi_trunc(line, cols) + "\n" for _, line in self.active))
+    self._drawn = len(self.active)
+
+  def update(self, key:typing.Any, line:str) -> None:
+    if not self.tty: return
+    for i, (k, _) in enumerate(self.active):
+      if k is key:
+        self.active[i] = (key, line)
+        break
+    else:
+      self.active.append((key, line))
+    self._clear()
+    self._redraw()
+
+  def finish(self, key:typing.Any, line:str) -> None:
+    self.active = [(k, l) for k, l in self.active if k is not key]
+    self._clear()
+    stderr_log(line + "\n")
+    self._redraw()
+
+  def emit(self, msg:str) -> None:
+    self._clear()
+    stderr_log(msg)
+    self._redraw()
+
+  def clear_all(self) -> None:
+    self.active.clear()
+    self._clear()
 
 class Request(SchedulerRequest):
   def __init__(self, ids:list[int], disconnected:typing.Callable[[], bool], max_tokens:int|None=None, temperature:float=0.0,
@@ -843,8 +907,7 @@ class _ParallelReqMeta:
   stop_tail: str = ""
   max_stop: int = 0
   stop_checked: int = 0
-  logged_in: bool = False
-  logged_pf: bool = False
+  last_live_t: float = 0.0
 
 class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
   daemon_threads = True
@@ -957,13 +1020,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     media_queue: list[Request] = []
     deferred_text: list[Request] = []
     shutting_down = False
-    open_req: Request|None = None
-
-    def _close_open() -> None:
-      nonlocal open_req
-      if open_req is not None:
-        stderr_log("\n")
-        open_req = None
+    live = _LiveLog()
 
     def _sync_slot(req:Request, meta:_ParallelReqMeta, now:float) -> str:
       if meta.slot is None and req.state is not None and hasattr(req.state, "slot"):
@@ -971,37 +1028,34 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
         if meta.attach_t is None: meta.attach_t = req._attach_t if req._attach_t is not None else now
       return f"[slot {meta.slot}] " if meta.slot is not None else ""
 
-    def _log_in(req:Request, meta:_ParallelReqMeta, now:float) -> None:
-      nonlocal open_req
-      if meta.logged_in: return
+    def _format_req_line(req:Request, meta:_ParallelReqMeta, now:float, done:bool=False) -> str:
       slot_s = _sync_slot(req, meta, now)
       cached = req.cached_tokens
       new_in = len(req.ids) - cached
       cache_s = _format_cache_hit(cached, len(req.ids), req.cache_source)
-      _close_open()
-      stderr_log(f"{req.log_prefix}{slot_s}in:{colored(f'{cached:5d}', 'green')} +{new_in:5d}  {colored('--', 'BLACK')}  "
-                 f"{cache_s}  {colored('--', 'BLACK')}  ")
-      meta.logged_in = True
-      open_req = req
-
-    def _log_pf(req:Request, meta:_ParallelReqMeta, pt:float) -> None:
-      nonlocal open_req
-      if meta.logged_pf: return
-      _log_in(req, meta, pt)
-      slot_s = _sync_slot(req, meta, pt)
+      head = f"{req.log_prefix}{slot_s}in:{colored(f'{cached:5d}', 'green')} +{new_in:5d}  {colored('--', 'BLACK')}  {cache_s}  {colored('--', 'BLACK')}  "
+      if meta.pt is None and not done:
+        pf_done = max(0, req.n - cached)
+        prog = f"prefilling {pf_done}/{new_in}..." if pf_done > 0 and new_in > 0 else "prefilling..."
+        return head + colored(prog, "yellow")
+      pt = meta.pt if meta.pt is not None else now
       pf_st = meta.attach_t if meta.attach_t is not None and meta.attach_t < pt else meta.st
-      new_in = len(req.ids) - req.cached_tokens
       pf_tok_s = new_in / max(pt - pf_st, 1e-9) if new_in > 0 else 0.0
-      if open_req is not req:
-        _close_open()
-        stderr_log(f"{req.log_prefix}{slot_s}")
-        open_req = req
-      stderr_log(f"prefill:{pf_tok_s:4.0f} tok/s  {colored('--', 'BLACK')}  ")
-      meta.logged_pf = True
+      n = len(req.generated)
+      gen_tok_s = n / (now - pt) if n > 1 and now > pt else 0.0
+      total = f"total:{now - meta.st:6.2f}s"
+      finished = not req.disconnected() and req.error is None
+      total_s = colored(total, "red") if (done and not finished) else (total if done else colored(total, "cyan"))
+      return (head + f"prefill:{pf_tok_s:4.0f} tok/s  {colored('--', 'BLACK')}  "
+              f"gen:{gen_tok_s:4.0f} tok/s  {colored('--', 'BLACK')}  "
+              f"{_format_mtp_acc(req.draft_n, req.draft_n_accepted)}"
+              f"out:{n:5d}  {colored('--', 'BLACK')}  {total_s}")
 
     def _on_prefill_start(req:Request) -> None:
-      if (meta := tracked.get(req)) is not None and not meta.logged_in:
-        _log_in(req, meta, time.perf_counter())
+      if (meta := tracked.get(req)) is not None:
+        now = time.perf_counter()
+        meta.last_live_t = now
+        live.update(req, _format_req_line(req, meta, now, done=False))
 
     sched = Scheduler(adapter, prefill_chunk=pf_chunk, is_end=self.tok.is_end, prefill_zero=True,
                       decode_burst=dec_burst, decode_prefill_chunk=dec_pf_chunk,
@@ -1009,8 +1063,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
 
     def _enqueue(req:Request) -> None:
       if req.disconnected():
-        _close_open()
-        stderr_log(req.log_prefix + f"{colored('cancelled while queued', 'red')}\n")
+        live.emit(req.log_prefix + f"{colored('cancelled while queued', 'red')}\n")
         req.out.put(None)
         return
       if req.image_specs:
@@ -1025,7 +1078,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       sched.submit(req)
 
     def _run_media(req:Request) -> None:
-      _close_open()
+      live.clear_all()
       self._slot_busy[0] = True
       try:
         if req.disconnected(): stderr_log(req.log_prefix + f"{colored('cancelled while queued', 'red')}\n")
@@ -1038,17 +1091,17 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       req.out.put(None)
 
     def _check_tracked() -> None:
-      nonlocal open_req
       now = time.perf_counter()
       busy = set()
       stopped_any = False
       for req, meta in list(tracked.items()):
-        slot_s = _sync_slot(req, meta, now)
+        _sync_slot(req, meta, now)
+        just_prefilled = False
         if meta.pt is None and (req.generated or req.done):
           meta.pt = now
           pf_st = meta.attach_t if meta.attach_t is not None and meta.attach_t < now else meta.st
           req.prompt_ms = (now - pf_st) * 1e3
-          _log_pf(req, meta, now)
+          just_prefilled = True
         if req.generated:
           req.predicted_n = len(req.generated)
           if meta.pt is not None: req.predicted_ms = (now - meta.pt) * 1e3
@@ -1064,20 +1117,11 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
           meta.stop_checked = len(req.generated)
         if req.done:
           tracked.pop(req, None)
-          n = len(req.generated)
-          pt = meta.pt if meta.pt is not None else now
-          _log_pf(req, meta, pt)
-          gen_tok_s = n / (now - pt) if n > 1 and now > pt else 0.0
-          finished = not req.disconnected() and req.error is None
-          total = f"total:{now - meta.st:6.2f}s"
-          if open_req is not req:
-            _close_open()
-            stderr_log(f"{req.log_prefix}{slot_s}")
-          stderr_log(f"gen:{gen_tok_s:4.0f} tok/s  {colored('--', 'BLACK')}  "
-                     f"{_format_mtp_acc(req.draft_n, req.draft_n_accepted)}"
-                     f"out:{n:5d}  {colored('--', 'BLACK')}  {colored(total, 'red') if not finished else total}\n")
-          open_req = None
+          live.finish(req, _format_req_line(req, meta, now, done=True))
           if req.error is not None: traceback.print_exception(type(req.error), req.error, req.error.__traceback__)
+        elif live.tty and meta.slot is not None and (just_prefilled or now - meta.last_live_t >= 0.25):
+          meta.last_live_t = now
+          live.update(req, _format_req_line(req, meta, now, done=False))
       for i in range(self.n_slots): self._slot_busy[i] = i in busy
       if stopped_any:
         sched.pending = [r for r in sched.pending if not r.done]
@@ -1126,7 +1170,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     except KeyboardInterrupt:
       pass
     finally:
-      _close_open()
+      live.clear_all()
       for req in list(tracked):
         sched._finish(req, keep=False)
         tracked.pop(req, None)

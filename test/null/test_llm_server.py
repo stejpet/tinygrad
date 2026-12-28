@@ -1249,7 +1249,7 @@ class TestServeCacheHitLog(unittest.TestCase):
           self.assertIn("choices", r1)
           self.assertTrue(log_ev.wait(2))
           line1 = ansistrip("".join(logs))
-          self.assertGreaterEqual(len(logs), 3)  # live streaming: in+cache, prefill, gen+total
+          self.assertEqual(len(logs), 1)  # non-TTY emits one clean complete line per request
           self.assertLess(line1.index("in:"), line1.index("cache:  0% (miss)"))
           self.assertLess(line1.index("cache:  0% (miss)"), line1.index("prefill:"))
 
@@ -1303,6 +1303,27 @@ class TestServeCacheHitLog(unittest.TestCase):
       self.assertEqual(req_a.cached_tokens, 0)
       self.assertEqual(req_b.cache_source, "RAM")
       self.assertEqual(req_b.cached_tokens, len(sys_ids))
+
+  def test_live_log_tty_inplace_and_concurrent(self):
+    from tinygrad.helpers import ansistrip, colored
+    from tinygrad.llm.serve import _LiveLog, _ansi_trunc
+    out: list[str] = []
+    with patch("tinygrad.llm.serve.stderr_log", side_effect=out.append):
+      ll = _LiveLog(tty=True)
+      r0, r1 = object(), object()
+      ll.update(r0, "[slot 0] prefilling...")
+      ll.update(r1, "[slot 1] prefilling...")
+      ll.update(r0, "[slot 0] prefill:2100 tok/s  --  gen:  80 tok/s  --  out:   10")
+      self.assertTrue(any("\x1b[2A\r\x1b[J" in chunk for chunk in out))
+      ll.finish(r1, "[slot 1] DONE full line")
+      self.assertEqual(len(ll.active), 1)
+      self.assertIs(ll.active[0][0], r0)
+      ll.finish(r0, "[slot 0] DONE full line")
+      self.assertEqual(len(ll.active), 0)
+      self.assertEqual(ll._drawn, 0)
+    tr = _ansi_trunc(colored("hello world", "green"), 6)
+    self.assertEqual(len(ansistrip(tr)), 6)
+    self.assertTrue(ansistrip(tr).endswith("…"))
 
 if __name__ == '__main__':
   unittest.main()
