@@ -887,7 +887,8 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
                  (int(os.environ["SCHED_DECODE_BURST"]) if "SCHED_DECODE_BURST" in os.environ
                   else getattr(adapter, "decode_burst", None)))
     sched = Scheduler(adapter, prefill_chunk=pf_chunk, is_end=self.tok.is_end, prefill_zero=True,
-                      decode_burst=dec_burst, decode_prefill_chunk=dec_pf_chunk)
+                      decode_burst=dec_burst, decode_prefill_chunk=dec_pf_chunk,
+                      external_waiting=lambda: not self.waiting.empty())
     tracked: dict[Request, _ParallelReqMeta] = {}
     media_queue: list[Request] = []
     deferred_text: list[Request] = []

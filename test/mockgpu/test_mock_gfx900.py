@@ -398,5 +398,30 @@ class TestMockGfx900DeferredRollbackKernels(unittest.TestCase):
                                  (Tensor.empty(1, 2 * C, 2 * D),), Tensor(e_np), Tensor(h_big[:, 1:3].copy()), Tensor(we), Tensor(wh), vt2)
     np.testing.assert_allclose(out_t.numpy(), out_ref.numpy(), rtol=1e-6, atol=1e-6)
 
+  def test_qwen4_gfx900_qsa_scores_tiled_parity(self):
+    import numpy as np
+    from tinygrad import Tensor, UOp, dtypes
+    from slopkernels.models import ops
+    from slopkernels.models.qwen4 import kernels as QK
+    T_pad, H_i, D_i, kpool, K_pools, N_p, max_pages = 64, 4, 128, 8, 8, 128, 16
+    rng = np.random.default_rng(42)
+    iq = Tensor((rng.standard_normal((1, T_pad, H_i, D_i)) * 0.5).astype(np.float16)).realize()
+    kp = Tensor((rng.standard_normal((1, N_p, D_i)) * 0.5).astype(np.float16)).realize()
+    bt = Tensor(rng.permutation(max_pages).astype(np.int32).reshape(1, max_pages)).realize()
+    v_sp, v_tk = UOp.variable("start_pos", 0, 4096), UOp.variable("toks", 1, T_pad)
+    for paged in (False, True):
+      k_ref = QK.qsa_scores(T_pad, H_i, D_i, N_p, kpool, K_pools, paged=paged, max_pages=max_pages, N_p_phys=N_p)
+      k_new = QK.gfx900_qsa_scores_tiled(T_pad, H_i, D_i, N_p, kpool, K_pools, paged=paged, max_pages=max_pages, N_p_phys=N_p)
+      out_ref = Tensor.full((T_pad, N_p), -99.0, dtype=dtypes.float32).realize()
+      out_new = Tensor.full((T_pad, N_p), -99.0, dtype=dtypes.float32).realize()
+      args = (bt,) if paged else ()
+      ops.run_uop(k_ref, (out_ref,), iq, kp, v_sp.bind(133), v_tk.bind(47), *args)[0].realize()
+      ops.run_uop(k_new, (out_new,), iq, kp, v_sp.bind(133), v_tk.bind(47), *args)[0].realize()
+      r = out_ref.numpy()[:47, :(133 + 47) // kpool]
+      n = out_new.numpy()[:47, :(133 + 47) // kpool]
+      self.assertTrue(np.array_equal(np.isneginf(r), np.isneginf(n)))
+      fin = np.isfinite(r) & np.isfinite(n)
+      self.assertLess(float(np.max(np.abs(r[fin] - n[fin]))), 5e-3)
+
 if __name__ == "__main__":
   unittest.main()

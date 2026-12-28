@@ -1,4 +1,4 @@
-import contextlib, functools, gc, io, mmap, os, pathlib, re, struct, threading
+import concurrent.futures, contextlib, ctypes, functools, gc, io, mmap, os, pathlib, re, struct, threading
 from typing import Any, Callable, Callable
 
 from tinygrad.tensor import Tensor
@@ -322,14 +322,45 @@ def _realize_batches(tensors:list[Tensor], max_bytes:int, max_count:int=64, free
     Tensor.realize(*batch)
     for d in free_devs: Device[d].allocator.free_cache()
 
+class _PyBuffer(ctypes.Structure):
+  _fields_ = [
+    ("buf", ctypes.c_void_p), ("obj", ctypes.py_object), ("len", ctypes.c_ssize_t),
+    ("itemsize", ctypes.c_ssize_t), ("readonly", ctypes.c_int), ("ndim", ctypes.c_int),
+    ("format", ctypes.c_char_p), ("shape", ctypes.POINTER(ctypes.c_ssize_t)),
+    ("strides", ctypes.POINTER(ctypes.c_ssize_t)), ("suboffsets", ctypes.POINTER(ctypes.c_ssize_t)),
+    ("internal", ctypes.c_void_p),
+  ]
+
+def _mv_addr(mv:memoryview) -> int|None:
+  try:
+    pb = _PyBuffer()
+    if ctypes.pythonapi.PyObject_GetBuffer(ctypes.py_object(mv), ctypes.byref(pb), 0) != 0: return None
+    addr = int(pb.buf) if pb.buf else None
+    ctypes.pythonapi.PyBuffer_Release(ctypes.byref(pb))
+    return addr
+  except Exception:
+    return None
+
+_PLE_COPY_POOL: concurrent.futures.ThreadPoolExecutor|None = None
+_PLE_COPY_POOL_LOCK = threading.Lock()
+def _get_ple_copy_pool() -> concurrent.futures.ThreadPoolExecutor:
+  global _PLE_COPY_POOL
+  if _PLE_COPY_POOL is None:
+    with _PLE_COPY_POOL_LOCK:
+      if _PLE_COPY_POOL is None:
+        _PLE_COPY_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=max(2, min(8, os.cpu_count() or 4)), thread_name_prefix="ple-copy")
+  return _PLE_COPY_POOL
+
 class GGUFPackedTable:
   """
   Quantized rows mmapped from the GGUF file: `write` copies rows into host memory slots, `read` decodes the slots on device.
   """
-  __slots__ = ("data", "width", "typ", "row_bytes", "table", "rows", "_rows_ref", "_rows_mv")
+  __slots__ = ("data", "width", "typ", "row_bytes", "table", "rows", "_rows_ref", "_rows_mv", "_tbl_addr", "_rows_addr")
   def __init__(self, entry:tuple[Tensor, tuple[int, ...], int]):
     data, (n_rows, self.width), self.typ = entry
     self.data, self.row_bytes, self.table = data, data.nbytes() // n_rows, data._buffer().as_memoryview(allow_zero_copy=True)
+    self._tbl_addr: int|None = _mv_addr(self.table)
+    self._rows_addr: int|None = None
     with contextlib.suppress(Exception):
       if isinstance(data.device, str) and data.device.startswith("DISK:"):
         mem = getattr(Device[data.device], "mem", None)
@@ -344,12 +375,34 @@ class GGUFPackedTable:
           filename = data.device[len("DISK:"):] if len(data.device) > len("DISK:") else None
           threading.Thread(target=_warm_ple_table, args=(filename, mem, off_a, length), daemon=True).start()
   def write(self, start:int, ids:list[list[int]], slots:int):
-    if not hasattr(self, "rows"): self.rows = Tensor.empty(slots, len(ids[0]), self.row_bytes, dtype=dtypes.uint8, device="CPU").realize()
+    n_tok = len(ids)
+    if n_tok == 0: return
+    n_h = len(ids[0])
+    if not hasattr(self, "rows"): self.rows = Tensor.empty(slots, n_h, self.row_bytes, dtype=dtypes.uint8, device="CPU").realize()
     if getattr(self, "_rows_ref", None) is not self.rows:
       self._rows_ref = self.rows
       self._rows_mv = self.rows._buffer().as_memoryview(allow_zero_copy=True)
+      self._rows_addr = _mv_addr(self._rows_mv)
     rows, rb = self._rows_mv, self.row_bytes
-    rows[start*len(ids[0])*rb:(start+len(ids))*len(ids[0])*rb] = b"".join(self.table[i*rb:(i+1)*rb] for slot in ids for i in slot)
+    sa, da = self._tbl_addr, self._rows_addr
+    if sa is not None and da is not None and n_tok >= 64:
+      # Parallel GIL-releasing ctypes.memmove across worker threads: eliminates temporary bytes alloc and runs NVMe page faults concurrently.
+      stride_tok = n_h * rb
+      base_d = da + start * stride_tok
+      mmv = ctypes.memmove
+      def _copy_range(lo:int, hi:int):
+        d = base_d + lo * stride_tok
+        for ti in range(lo, hi):
+          for idx in ids[ti]:
+            mmv(d, sa + idx * rb, rb)
+            d += rb
+      n_workers = min(8, max(2, n_tok // 64))
+      step = (n_tok + n_workers - 1) // n_workers
+      pool = _get_ple_copy_pool()
+      futs = [pool.submit(_copy_range, lo, min(lo + step, n_tok)) for lo in range(0, n_tok, step)]
+      for fut in futs: fut.result()
+      return
+    rows[start*n_h*rb:(start+n_tok)*n_h*rb] = b"".join(self.table[i*rb:(i+1)*rb] for slot in ids for i in slot)
   def read(self, start:int|UOp, n:int, device:str|tuple[str, ...]|None) -> Tensor:
     return ggml_data_to_tensor(self.rows[start:start+n].to(device).flatten(), n*int(self.rows.shape[1])*self.width, self.typ)
 

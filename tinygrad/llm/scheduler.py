@@ -50,7 +50,8 @@ class ModelAdapter(Protocol):
 
 class Scheduler:
   def __init__(self, adapter:ModelAdapter, prefill_chunk:int=512, is_end:Callable[[int], bool]|None=None,
-               prefill_zero:bool=False, decode_burst:int|None=None, decode_prefill_chunk:int|None=None):
+               prefill_zero:bool=False, decode_burst:int|None=None, decode_prefill_chunk:int|None=None,
+               external_waiting:Callable[[], bool]|None=None):
     if prefill_chunk <= 0: raise ValueError("prefill_chunk must be positive")
     if decode_burst is None: decode_burst = int(os.environ.get("SCHED_DECODE_BURST", "6"))
     if decode_burst < 0: raise ValueError("decode_burst must be nonnegative")
@@ -62,6 +63,7 @@ class Scheduler:
     self._decode_burst_count = decode_burst
     self.last_plan = StepPlan()
     self.waiting: queue.Queue[Request] = queue.Queue()
+    self._external_waiting = external_waiting
     self.pending: list[Request] = []
     self.filling: list[Request] = []
     self.decoding: list[Request] = []
@@ -165,13 +167,21 @@ class Scheduler:
     fill_idx = 0
     pb_fn = getattr(self.adapter, "prefill_boundary", None)
     if self.filling:
-      # Prioritize finishing an in-progress uncached system prefix so siblings can promote from RAM;
-      # otherwise shortest-remaining-first so a 64K prompt never starves a short tool call; ties keep arrival order.
+      # Priority 0: in-progress uncached system-prompt leader (so siblings promote from RAM).
+      # Priority 1: short prompts (<= fair_chunk) shortest-remaining-first (so 64K never starves a quick query).
+      # Priority 2: concurrent large prompts (> fair_chunk) round-robin in queue order so peers finish near-together
+      #             and enter batched decode (e.g. B=2 Batched MTP) simultaneously instead of staying 180 deg out of phase!
+      fair_chunk = self.decode_prefill_chunk if self.decode_prefill_chunk > 0 else self.prefill_chunk
       def _fill_key(i:int) -> tuple[int, int]:
         r = self.filling[i]
+        rem = r.prefill_target - r.n
         leader = (pb_fn is not None and r.n > 0 and pb_fn(r) is not None)
-        return (0 if leader else 1, r.prefill_target - r.n)
+        if leader: return (0, rem)
+        if rem <= fair_chunk: return (1, rem)
+        return (2, i)
       fill_idx = min(range(len(self.filling)), key=_fill_key)
+      if not decode_rows and len(self.filling) > 1 and (self.filling[fill_idx].prefill_target - self.filling[fill_idx].n) > fair_chunk:
+        eff_chunk = min(eff_chunk, fair_chunk)
       best_rem = self.filling[fill_idx].prefill_target - self.filling[fill_idx].n
       if not decode_rows:
         do_prefill = True
@@ -191,27 +201,38 @@ class Scheduler:
     if do_prefill and self.filling:
       req = self.filling.pop(fill_idx)
       target = req.prefill_target
-      end = min(req.n + eff_chunk, target)
+      # When running a solo prefill on a pipeline-overlapped adapter, stream the full prompt in one unbroken
+      # multi-GPU pipeline wave (zero mid-prompt pipeline drains!) while yielding at the next microbatch (~220 ms)
+      # the instant another request arrives in `waiting` or the client disconnects.
+      can_preempt = (not decode_rows and not self.filling and not self.pending
+                     and bool(getattr(self.adapter, "supports_preemptible_prefill", False)))
+      end = target if can_preempt else min(req.n + eff_chunk, target)
       if pb_fn is not None:
         if (b_end := pb_fn(req)) is not None and req.n < b_end < end:
           end = b_end
       start_n = req.n
-      try: result = self.adapter.prefill(req, end, replay=bool(req.generated))
+      try:
+        if can_preempt:
+          result = self.adapter.prefill(req, end, replay=bool(req.generated),
+                                        should_yield=lambda: req.disconnected() or not self.waiting.empty() or (self._external_waiting is not None and self._external_waiting()))
+        else:
+          result = self.adapter.prefill(req, end, replay=bool(req.generated))
       except Exception as e:
         self._finish(req, keep=False, error=e)
       else:
-        if result.n != end:
+        bad_n = (not (start_n < result.n <= end)) if can_preempt else (result.n != end)
+        if bad_n:
           self._finish(req, keep=False, error=RuntimeError(f"prefill advanced to {result.n}, expected {end}"))
         else:
-          prefill_tokens = end - start_n
+          prefill_tokens = result.n - start_n
           req.n = result.n
           if req.max_tokens == 0:
-            if end == target: self._finish(req, keep=True, reason="length")
+            if result.n == target: self._finish(req, keep=True, reason="length")
             else: self.filling.append(req)
           else:
             self._emit(req, result.tokens)
             if not req.done:
-              if end == target: self.decoding.append(req)
+              if result.n == target: self.decoding.append(req)
               else: self.filling.append(req)
       changed = True
 

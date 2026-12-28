@@ -827,8 +827,11 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         k_pk = QK.qsa_pool_k(c.indexer_head_dim, kp_i, c.rope_dim, T_pad, eff_kp, eff_kg, f_len, eps=c.norm_eps, wk_dt=w_ik.dtype,
                              paged=is_paged, max_pages=max_pages)
         (kp_up,) = ops.run_uop(k_pk, (kp_in,), kg_up, w_ik, frq_t, start_pos, T, *bt_arg)
-        k_sc = QK.qsa_scores(T_pad, c.indexer_n_heads, c.indexer_head_dim, N_pools, kp_i, K_pools,
-                             paged=is_paged, max_pages=max_pages, N_p_phys=eff_kp)
+        k_sc = (QK.gfx900_qsa_scores_tiled(T_pad, c.indexer_n_heads, c.indexer_head_dim, N_pools, kp_i, K_pools,
+                                           paged=is_paged, max_pages=max_pages, N_p_phys=eff_kp)
+                if (tgt == (9, 0, 0) and getenv("GFX900_QSA_SCORES_TILED", 1) and T_pad >= 32 and T_pad % 32 == 0 and c.indexer_head_dim == 128)
+                else QK.qsa_scores(T_pad, c.indexer_n_heads, c.indexer_head_dim, N_pools, kp_i, K_pools,
+                                   paged=is_paged, max_pages=max_pages, N_p_phys=eff_kp))
         (sc,) = ops.run_uop(k_sc, (_alloc((T_pad, N_pools), d=d_i),), iq, kp_up, start_pos, T, *bt_arg)
         req_sg = int(GFX900_QSA_SEL_GROUP.value)
         use_fast_sp = (C_qsa == 1) and bool(getenv("GFX900_FAST_PREFILL", 1)) and 1 <= G_qsa <= 16
@@ -881,7 +884,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
                                 iq_in, ik_in, w_iq, frq_t, start_pos, T)
         k_pk = QK.qsa_pool_k(c.indexer_head_dim, kp_i, c.rope_dim, T_pad, N_pools, N_kg, f_len, eps=c.norm_eps, wk_dt=w_ik.dtype)
         (kp_up,) = ops.run_uop(k_pk, (kp_in,), kg_up, w_ik, frq_t, start_pos, T)
-        k_sc = (QK.qsa_scores_wmma if (arch == 11 and T_pad >= 16) else QK.qsa_scores)(
+        k_sc = (QK.gfx900_qsa_scores_tiled if (tgt == (9, 0, 0) and getenv("GFX900_QSA_SCORES_TILED", 1) and T_pad >= 32 and T_pad % 32 == 0 and c.indexer_head_dim == 128)
+                else QK.qsa_scores_wmma if (arch == 11 and T_pad >= 16) else QK.qsa_scores)(
           T_pad, c.indexer_n_heads, c.indexer_head_dim, N_pools, kp_i, K_pools)
         (sc,) = ops.run_uop(k_sc, (_alloc((T_pad, N_pools), d=d_i),), iq, kp_up, start_pos, T)
         (sel_p,) = ops.run_uop(QK.qsa_indexer_topk(T_pad, N_pools, kp_i, K_pools),

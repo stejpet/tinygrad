@@ -1,6 +1,6 @@
 from __future__ import annotations
 import sys
-import array, collections, contextlib, itertools, math, os, random, time
+import array, collections, concurrent.futures, contextlib, itertools, math, os, random, time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
 import numpy as np
@@ -1325,7 +1325,15 @@ class LLMRunner:
       self._temp_pf_buf.uop.buffer.copy_from(Buffer("NPY", 4, opaque=memoryview(array.array("f", [fval])).cast("B")))
     return self._temp_pf_buf
 
-  def prefill_range(self, tokens:list[int], start_pos:int, end:int, temperature:float=0.0, chunk_size:int|None=None) -> Tensor:
+  def _get_ple_prefetch_exec(self) -> concurrent.futures.ThreadPoolExecutor:
+    ex = getattr(self, "_ple_prefetch_exec", None)
+    if ex is None:
+      ex = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="ple-prefetch")
+      self._ple_prefetch_exec = ex
+    return ex
+
+  def prefill_range(self, tokens:list[int], start_pos:int, end:int, temperature:float=0.0, chunk_size:int|None=None,
+                    should_yield:Callable[[], bool]|None=None) -> Tensor:
     assert 0 <= start_pos < end <= len(tokens), f"invalid prefill_range [{start_pos}, {end}) for len={len(tokens)}"
     if start_pos == 0: self._mtp_rec_slot = 0
     else: self._flush_mtp_rollback()
@@ -1339,7 +1347,9 @@ class LLMRunner:
       self._pipe_out_dev is not None and (end - start_pos > 1 or not self._caches)) else temp
     out: Tensor|None = None
     ple_written_to = start_pos
+    ple_fut: concurrent.futures.Future|None = None
     pipe_in_flight = False
+    yielded = False
     try:
       while start_pos < end:
         pipe_cs = self._pipe_overlap_cs(chunk_size, end - start_pos)
@@ -1347,19 +1357,38 @@ class LLMRunner:
           n_rem = end - start_pos
           n_full = n_rem // pipe_cs
           tail = n_rem - n_full * pipe_cs
-          if end > ple_written_to:
-            for write in self.ple_writes: write(tokens, start_pos, n_rem, max_cs)
-            ple_written_to = end
           stage_slots = self._get_pipe_stage_jits(pipe_cs) if (self._pipe_stage_fxns is not None or pipe_cs in self._pipe_stage_jits) else None
           slots = None if stage_slots is not None else self._get_pipe_jits(pipe_cs)
           n_pipe = len(stage_slots) if stage_slots is not None else len(slots)
           n_chunks = n_full + (1 if (tail > 0 and stage_slots is not None) else 0)
+          # Overlap per-microbatch PLE gathers behind GPU execution: gather chunk 0 synchronously (initializes CPU rows buf),
+          # then prefetch chunk k+1 in a background thread while all 3 GPUs execute chunk k.
+          use_async_ple = bool(self.ple_writes) and n_chunks >= 2 and end > ple_written_to
+          if self.ple_writes and end > ple_written_to and not use_async_ple:
+            for write in self.ple_writes: write(tokens, start_pos, n_rem, max_cs)
+            ple_written_to = end
           inp_pool = self._get_pipe_inp_bufs(pipe_cs, 2 * n_pipe) if Device.DEFAULT == "AMD" else None
           prev_replayed = [False] * n_pipe
           pipe_in_flight = True
+          def _run_ple_chunk(sp_c:int, nt_c:int):
+            for write in self.ple_writes: write(tokens, sp_c, nt_c, max_cs)
           for k in range(n_chunks):
             s = k % n_pipe
             n_t = pipe_cs if k < n_full else tail
+            if use_async_ple:
+              if k == 0:
+                if start_pos + n_t > ple_written_to:
+                  _run_ple_chunk(start_pos, n_t)
+                  ple_written_to = start_pos + n_t
+              elif ple_fut is not None:
+                ple_fut.result()
+                ple_fut = None
+              if k + 1 < n_chunks:
+                next_sp = start_pos + n_t
+                next_nt = pipe_cs if (k + 1) < n_full else tail
+                if next_sp + next_nt > ple_written_to:
+                  ple_fut = self._get_ple_prefetch_exec().submit(_run_ple_chunk, next_sp, next_nt)
+                  ple_written_to = next_sp + next_nt
             chunk_toks = tokens[start_pos:start_pos + n_t]
             if n_t < pipe_cs: chunk_toks = chunk_toks + [0] * (pipe_cs - n_t)
             if inp_pool is not None:
@@ -1391,7 +1420,11 @@ class LLMRunner:
                 out = slot_jit(inp, temp_pf, sp_b).realize()
             prev_replayed[s] = will_replay
             start_pos += n_t
-            if self.recurrent: self._cached_tokens = list(tokens[:start_pos])
+            if k + 1 < n_chunks and should_yield is not None and should_yield():
+              yielded = True
+              break
+          if self.recurrent: self._cached_tokens = list(tokens[:start_pos])
+          if yielded: break
         else:
           n_toks = min(chunk_size, end - start_pos)
           prefill = n_toks > 1 or (chunk_size > 1 and not self._caches)
@@ -1409,9 +1442,17 @@ class LLMRunner:
           out = self(inp, (v_start_pos.bind(start_pos),), temp_pf if cs > 1 else temp).realize()
           start_pos += n_toks
           if self.recurrent: self._cached_tokens = list(tokens[:start_pos])
-      pipe_in_flight = False
+          if start_pos < end and should_yield is not None and should_yield():
+            yielded = True
+            break
+      pipe_in_flight = yielded
     finally:
+      if ple_fut is not None:
+        with contextlib.suppress(Exception): ple_fut.result()
       if pipe_in_flight and Device.DEFAULT == "AMD": Device[self._pipe_out_dev or Device.DEFAULT].synchronize()
+      if self.recurrent and not self._cached_tokens and start_pos > 0:
+        self._cached_tokens = list(tokens[:start_pos])
+    self._last_prefill_end = start_pos
     assert out is not None
     return out
 
@@ -2563,8 +2604,9 @@ class RunnerAdapter:
     self.max_context = runner.max_context
     self.prefill_chunk: int = int(getattr(runner, "prefill_chunk", 256 if getattr(runner, "is_sharded", False) else 512))
     pipe_ov = getattr(runner, "_pipe_stages", 1) >= 2 and self.prefill_chunk >= 1024 and not getattr(runner, "is_sharded", False)
-    self.decode_prefill_chunk: int|None = 512 if pipe_ov else None
-    self.decode_burst: int|None = 8 if pipe_ov else None
+    self.decode_prefill_chunk: int|None = 2048 if pipe_ov else None
+    self.decode_burst: int|None = 16 if pipe_ov else None
+    self.supports_preemptible_prefill: bool = bool(pipe_ov)
     self.free_slots: list[int] = list(range(runner.n_slots))
     self.active: dict[int, SchedulerRequest] = {}
     self.batch_decode_calls: int = 0
@@ -2825,7 +2867,8 @@ class RunnerAdapter:
       has_mtp = sr.mtp is not None
       if n > best_n or (n == best_n and has_mtp and not best_has_mtp):
         best_slot, best_n, best_snap, best_has_mtp = s, n, snap, has_mtp
-    return best_slot, max(best_n, 0), best_snap
+    if best_n <= 0: return self._pick_victim_free_slot(), 0, None
+    return best_slot, best_n, best_snap
 
   def _evict_idle_pages(self, keep_slot:int, needed_pages:int, watermark:int) -> bool:
     pm = self.runner.page_manager
@@ -2968,20 +3011,22 @@ class RunnerAdapter:
     if out.dtype == dtypes.int32 and out.numel() == 1: return _fast_host_int(out)
     return sample_logits(_fast_host_numpy(out), temperature=req.temperature, top_k=req.top_k, top_p=req.top_p, min_p=req.min_p)
 
-  def prefill(self, req:SchedulerRequest, end:int, *, replay:bool=False) -> StepResult:
+  def prefill(self, req:SchedulerRequest, end:int, *, replay:bool=False, should_yield:Callable[[], bool]|None=None) -> StepResult:
     lease: _SlotLease = req.state
     sr = self.runner.slot_runners[lease.slot]
-    out = sr.prefill_range(req.history, req.n, end, temperature=req.temperature)
+    out = (sr.prefill_range(req.history, req.n, end, temperature=req.temperature, should_yield=should_yield)
+           if should_yield is not None else sr.prefill_range(req.history, req.n, end, temperature=req.temperature))
+    actual_end = getattr(sr, "_last_prefill_end", end) if should_yield is not None else end
     lease.mtp_cands_ok = (out.dtype != dtypes.int32)
     lease.mtp_prev_acc = 0
     lease.mtp_prev_toks = []
     spl = getattr(req, "system_prefix_len", 0)
-    if not replay and self.ram_cache.enabled and spl > 0 and end == spl and not self.ram_cache.contains(req.ids[:end]):
-      self._snapshot_slot_to_ram(lease.slot, req.ids[:end], (), pinned=True, reuse_checkpoint=False)
-    if end == req.prefill_target and not replay:
-      if sr.recurrent: sr._save_checkpoint(req.ids[:end])
-      return StepResult(tokens=[self._sample_out(out, req)], n=end)
-    return StepResult(tokens=[], n=end)
+    if not replay and self.ram_cache.enabled and spl > 0 and actual_end == spl and not self.ram_cache.contains(req.ids[:actual_end]):
+      self._snapshot_slot_to_ram(lease.slot, req.ids[:actual_end], (), pinned=True, reuse_checkpoint=False)
+    if actual_end == req.prefill_target and not replay:
+      if sr.recurrent: sr._save_checkpoint(req.ids[:actual_end])
+      return StepResult(tokens=[self._sample_out(out, req)], n=actual_end)
+    return StepResult(tokens=[], n=actual_end)
 
   def decode(self, reqs:list[SchedulerRequest]) -> list[StepResult]:
     if (pm := self.runner.page_manager) is not None:

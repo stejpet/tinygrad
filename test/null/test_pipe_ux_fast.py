@@ -120,8 +120,9 @@ class TestPipeUXFast(unittest.TestCase):
     self.assertEqual(r_legacy._pipe_overlap_cs(1024, 1024), 512)
     # Smooth mid-decode pacing defaults for pipeline
     adapter = RunnerAdapter(r, ram_cache_bytes=0)
-    self.assertEqual(adapter.decode_prefill_chunk, 512)
-    self.assertEqual(adapter.decode_burst, 8)
+    self.assertEqual(adapter.decode_prefill_chunk, 2048)
+    self.assertEqual(adapter.decode_burst, 16)
+    self.assertTrue(adapter.supports_preemptible_prefill)
 
   def test_mtp_draft2_with_topk_cands_verify(self):
     with Context(DEV="CPU"):
@@ -286,6 +287,49 @@ class TestPipeUXFast(unittest.TestCase):
       next_ref = next(g_ref2); g_ref2.close()
       nxt_t = r_mtp.decode_one(mtp_out[-1], len(prompt) + len(mtp_out) - 1, list(prompt) + mtp_out)
       self.assertEqual(int(nxt_t.numpy().reshape(-1)[0]), next_ref)
+
+  def test_gguf_packed_table_threaded_write_exact(self):
+    with Context(DEV="CPU"):
+      data = Tensor(np.arange(512 * 16, dtype=np.uint8) % 251, device="CPU").realize()
+      pt = GGUFPackedTable((data, (512, 16), 0))
+      ids = [[(i * 7 + h * 13) % 512 for h in range(4)] for i in range(160)]
+      pt.write(10, ids, 200)
+      got = pt.rows.numpy()
+      src_np = data.numpy().reshape(512, 16)
+      for i, row_ids in enumerate(ids):
+        for h, idx in enumerate(row_ids):
+          np.testing.assert_array_equal(got[10 + i, h], src_np[idx])
+
+  def test_scheduler_preemptible_solo_prefill_yields_on_new_arrival(self):
+    from tinygrad.llm.scheduler import Scheduler, Request, StepResult
+    class _PreemptAdapter:
+      max_context = 1024
+      supports_preemptible_prefill = True
+      def __init__(self):
+        self.calls = []
+        self.sched = None
+      def attach(self, req): req.state = object(); return True
+      def prefill(self, req, end, *, replay=False, should_yield=None):
+        self.calls.append((req.ids[0], req.n, end, should_yield is not None))
+        if should_yield is not None and req.n == 0 and end > 4:
+          # Simulate another request arriving after first microbatch!
+          self.sched.submit(Request([99, 98], max_tokens=1))
+          assert should_yield() is True
+          return StepResult(tokens=[], n=4)
+        toks = [100] if end == req.prefill_target else []
+        return StepResult(tokens=toks, n=end)
+      def decode(self, reqs): return [StepResult(tokens=[101], n=r.n + 1) for r in reqs]
+      def release(self, req, *, keep): pass
+    ad = _PreemptAdapter()
+    sched = Scheduler(ad, prefill_chunk=4, decode_prefill_chunk=4, decode_burst=2)
+    ad.sched = sched
+    r1 = Request([1] * 12, max_tokens=2)
+    sched.submit(r1)
+    while not sched.idle: sched.step()
+    self.assertTrue(r1.done and r1.error is None)
+    # First call requested unbroken end=12 with should_yield, yielded cleanly at 4, then short r2 (99) preempted!
+    self.assertEqual(ad.calls[0], (1, 0, 12, True))
+    self.assertEqual(ad.calls[1][0], 99)
 
 if __name__ == "__main__":
   unittest.main()

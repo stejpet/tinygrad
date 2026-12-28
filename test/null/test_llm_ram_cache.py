@@ -394,15 +394,16 @@ class TestRunnerAdapterRamCacheE2E(unittest.TestCase):
       committed_a = A + out_a[:1]
       self.assertEqual(runner.slot_runners[0]._cached_tokens, committed_a)
 
-      # Turn 2: Run B -> _find_best_slot picks slot 0 (lowest free slot when best_n==0) -> A MUST be offloaded to RAM!
+      # Turn 2: Run B -> prefers empty slot 1 so A stays hot in VRAM on slot 0 (no needless eviction!)
       req_b = SchedulerRequest(B, max_tokens=2)
       self._run_req(sched, req_b)
-      self.assertGreaterEqual(adapter.ram_cache_saves, 1)
-      self.assertTrue(adapter.ram_cache.contains(committed_a))
+      self.assertEqual(runner.slot_runners[0]._cached_tokens, committed_a)
 
-      # Turn 3: Run C concurrently/subsequently so both slots have non-A content
+      # Turn 3: Run C -> both slots occupied, so slot 0 (A) is evicted and offloaded to RAM!
       req_c = SchedulerRequest(C, max_tokens=2)
       self._run_req(sched, req_c)
+      self.assertGreaterEqual(adapter.ram_cache_saves, 1)
+      self.assertTrue(adapter.ram_cache.contains(committed_a))
       self.assertFalse(any(sr._cached_tokens == committed_a for sr in runner.slot_runners))
 
       # Now send follow-up for A: committed_a + [77, 88, 99]

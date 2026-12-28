@@ -722,6 +722,123 @@ def qsa_scores(T_pad:int, H_i:int, D_i:int, N_p:int, kpool:int, K_pools:int, *,
     arg=KernelInfo(name=kname, opts_to_apply=()))
 
 @functools.cache
+def gfx900_qsa_scores_tiled(T_pad:int, H_i:int, D_i:int, N_p:int, kpool:int, K_pools:int, *,
+                            paged:bool=False, max_pages:int=4096, N_p_phys:int=0) -> UOp:
+  # Vega 10 Wave64 2D-tiled (BM=32 tok x BN=32 pools, 256 thr, 2x2/thr) FP16 v_pk_fma_f16 QSA indexer score kernel.
+  # Reuses each kp pool across 32 tokens x H_i heads and each iq row across 32 pools (16.5 KiB LDS, ~32 VGPRs, 0 spills).
+  assert D_i == 128 and T_pad >= 32 and T_pad % 32 == 0
+  if paged: assert 64 % kpool == 0, f"paged gfx900_qsa_scores_tiled requires 64 % kpool == 0, got kpool={kpool}"
+  N_kp = N_p_phys if N_p_phys > 0 else N_p
+  ppp = 64 // kpool if paged else 1
+  scores = _p(0, (T_pad, N_p), dtypes.float32)
+  iq = _p(1, (1, T_pad, H_i, D_i), dtypes.half)
+  cache_kp = _p(2, (1, N_kp, D_i), dtypes.half)
+  sp_v, vt_v = _v(3, "start_pos"), _vtok(T_pad, 4)
+  block_tables = _p(5, (1, max_pages), dtypes.int32) if paged else None
+  sp_u = _unbind(sp_v).maximum(0)
+  active_p = ((sp_u + vt_v) // kpool).minimum(N_p)
+  need = active_p > K_pools
+  pb = UOp.range(need.where((active_p + 31) // 32, UOp.const(1, dtypes.weakint)), 0, AxisType.GLOBAL)
+  tb = UOp.range(T_pad // 32, 1, AxisType.GLOBAL)
+  tid = UOp.range(256, 2, AxisType.LOCAL)
+  io = 1 if paged else 0
+  scale = D_i ** -0.5
+  bt_decl = "const int* _bt = (const int*)(@2@);" if paged else ""
+  kp_idx_code = (f"int _lpg = _p / {ppp}; if (_lpg >= {max_pages}) _lpg = {max_pages - 1}; "
+                 f"int _kpi = _bt[_lpg] * {ppp} + (_p % {ppp}); "
+                 f"if (_kpi < 0) _kpi = 0; else if (_kpi >= {N_kp}) _kpi = {N_kp - 1};") if paged else "int _kpi = _p;"
+  src = f"""({{ (void)(@{8 + io}@);
+    typedef decltype(__builtin_amdgcn_cvt_pkrtz(0.0f, 0.0f)) _h2;
+    typedef unsigned int _u4 __attribute__((ext_vector_type(4)));
+    const unsigned int* _iq = (const unsigned int*)(@0@);
+    const unsigned int* _kp = (const unsigned int*)(@1@);
+    {bt_decl}
+    float* _scores = (float*)(@{2 + io}@);
+    int _pb = (int)(@{3 + io}@), _tb = (int)(@{4 + io}@), _tid = (int)(@{5 + io}@);
+    int _sp = (int)(@{6 + io}@), _vtok = (int)(@{7 + io}@);
+    if (_sp < 0) _sp = 0;
+    if (_vtok > {T_pad}) _vtok = {T_pad};
+    int _active_p = (_sp + _vtok) / {kpool};
+    if (_active_p > {N_p}) _active_p = {N_p};
+    int _t_base = _tb * 32, _p_base = _pb * 32;
+    if (_active_p > {K_pools} && _t_base < _vtok && _p_base < _active_p) {{
+      __attribute__((shared)) unsigned int _kpl[32 * 66];
+      __attribute__((shared)) unsigned int _iql[32 * 66];
+      int _lr = _tid >> 4, _lc = _tid & 15;
+      _Pragma("unroll") for (int _r = 0; _r < 2; ++_r) {{
+        int _pr = _lr + _r * 16;
+        int _p = _p_base + _pr;
+        int _ko = _pr * 66 + _lc * 4;
+        if (_p < _active_p) {{
+          {kp_idx_code}
+          _u4 _v = *(const _u4*)(_kp + (long long)_kpi * 64 + _lc * 4);
+          _kpl[_ko+0]=_v.x; _kpl[_ko+1]=_v.y; _kpl[_ko+2]=_v.z; _kpl[_ko+3]=_v.w;
+        }} else {{ _kpl[_ko+0]=0u; _kpl[_ko+1]=0u; _kpl[_ko+2]=0u; _kpl[_ko+3]=0u; }}
+      }}
+      float _a00 = 0.0f, _a01 = 0.0f, _a10 = 0.0f, _a11 = 0.0f;
+      int _m0 = _lr, _m1 = _lr + 16, _n0 = _lc, _n1 = _lc + 16;
+      int _q0_base = _m0 * 66, _q1_base = _m1 * 66, _k0_base = _n0 * 66, _k1_base = _n1 * 66;
+      _Pragma("unroll 1") for (int _hi = 0; _hi < {H_i}; ++_hi) {{
+        _Pragma("unroll") for (int _r = 0; _r < 2; ++_r) {{
+          int _tr = _lr + _r * 16;
+          int _tok = _t_base + _tr;
+          int _qo = _tr * 66 + _lc * 4;
+          if (_tok < _vtok) {{
+            _u4 _v = *(const _u4*)(_iq + ((long long)_tok * {H_i} + _hi) * 64 + _lc * 4);
+            _iql[_qo+0]=_v.x; _iql[_qo+1]=_v.y; _iql[_qo+2]=_v.z; _iql[_qo+3]=_v.w;
+          }} else {{ _iql[_qo+0]=0u; _iql[_qo+1]=0u; _iql[_qo+2]=0u; _iql[_qo+3]=0u; }}
+        }}
+        __builtin_amdgcn_s_barrier();
+        float _d00 = 0.0f, _d01 = 0.0f, _d10 = 0.0f, _d11 = 0.0f;
+        _Pragma("unroll") for (int _c = 0; _c < 2; ++_c) {{
+          _h2 _s00 = __builtin_bit_cast(_h2, 0u), _s01 = __builtin_bit_cast(_h2, 0u);
+          _h2 _s10 = __builtin_bit_cast(_h2, 0u), _s11 = __builtin_bit_cast(_h2, 0u);
+          int _kb = _c * 32;
+          _Pragma("unroll 8") for (int _k = 0; _k < 32; ++_k) {{
+            _h2 _q0 = __builtin_bit_cast(_h2, _iql[_q0_base + _kb + _k]);
+            _h2 _q1 = __builtin_bit_cast(_h2, _iql[_q1_base + _kb + _k]);
+            _h2 _k0 = __builtin_bit_cast(_h2, _kpl[_k0_base + _kb + _k]);
+            _h2 _k1 = __builtin_bit_cast(_h2, _kpl[_k1_base + _kb + _k]);
+            _s00 = __builtin_elementwise_fma(_q0, _k0, _s00);
+            _s01 = __builtin_elementwise_fma(_q0, _k1, _s01);
+            _s10 = __builtin_elementwise_fma(_q1, _k0, _s10);
+            _s11 = __builtin_elementwise_fma(_q1, _k1, _s11);
+          }}
+          _d00 += (float)_s00[0] + (float)_s00[1];
+          _d01 += (float)_s01[0] + (float)_s01[1];
+          _d10 += (float)_s10[0] + (float)_s10[1];
+          _d11 += (float)_s11[0] + (float)_s11[1];
+        }}
+        if (_d00 > 0.0f) _a00 += _d00;
+        if (_d01 > 0.0f) _a01 += _d01;
+        if (_d10 > 0.0f) _a10 += _d10;
+        if (_d11 > 0.0f) _a11 += _d11;
+        __builtin_amdgcn_s_barrier();
+      }}
+      int _t0 = _t_base + _m0, _t1 = _t_base + _m1;
+      int _p0 = _p_base + _n0, _p1 = _p_base + _n1;
+      int _pe0 = (_p0 + 1) * {kpool}, _pe1 = (_p1 + 1) * {kpool};
+      float _ninf = -__builtin_inff();
+      if (_t0 < _vtok) {{
+        int _qe0 = _sp + _t0 + 1;
+        if (_p0 < _active_p) _scores[(long long)_t0 * {N_p} + _p0] = (_pe0 <= _qe0) ? (_a00 * {scale!r}f) : _ninf;
+        if (_p1 < _active_p) _scores[(long long)_t0 * {N_p} + _p1] = (_pe1 <= _qe0) ? (_a01 * {scale!r}f) : _ninf;
+      }}
+      if (_t1 < _vtok) {{
+        int _qe1 = _sp + _t1 + 1;
+        if (_p0 < _active_p) _scores[(long long)_t1 * {N_p} + _p0] = (_pe0 <= _qe1) ? (_a10 * {scale!r}f) : _ninf;
+        if (_p1 < _active_p) _scores[(long long)_t1 * {N_p} + _p1] = (_pe1 <= _qe1) ? (_a11 * {scale!r}f) : _ninf;
+      }}
+    }}
+    0; }})"""
+  tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+  nat_args = (iq[0,0,0,0], cache_kp[0,0,0], *(() if not paged else (block_tables[0,0],)),
+              scores[0,0], pb, tb, tid, sp_v, vt_v, UOp.const(0.0, dtypes.half))
+  kname = f"gfx900_qsa_scores_tiled_t{T_pad}_h{H_i}" + ("_paged" if paged else "")
+  return tok_r[0].store(_g9_nat(src, *nat_args)).end(tid, tb, pb).sink(
+    arg=_nat_ki(kname, (0,)))
+
+@functools.cache
 def qsa_scores_wmma(T_pad:int, H_i:int, D_i:int, N_p:int, kpool:int, K_pools:int) -> UOp:
   assert D_i % 64 == 0
   scores, iq, cache_kp = _p(0, (T_pad, N_p), dtypes.float32), _p(1, (1, T_pad, H_i, D_i), dtypes.half), _p(2, (1, N_p, D_i), dtypes.half)
