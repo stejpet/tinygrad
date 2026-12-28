@@ -1123,7 +1123,7 @@ class LLMRunner:
   def _build_chunk_x0(self, tokens:list[int], start:int, n_toks:int, cs:int,
                       overlaps:list[tuple[int, int, Tensor]]) -> Tensor:
     if len(overlaps) == 1 and overlaps[0][0] == 0 and overlaps[0][1] == cs:
-      return overlaps[0][2].float().contiguous().realize()
+      return overlaps[0][2].float().clone().realize()
     assert self._embed_toks_fn is not None or cs in self._embed_toks_jits, "model does not support multimodal embeddings"
     t_tok = Tensor([tokens[start:start + n_toks] + [0] * (cs - n_toks)], dtype="int32")
     if cs in self._embed_toks_jits:
@@ -1137,7 +1137,7 @@ class LLMRunner:
       parts.append(src_slice.to(x0.device).cast(x0.dtype) if src_slice.device != x0.device or src_slice.dtype != x0.dtype else src_slice)
       pos = dst_b
     if pos < cs: parts.append(x0[:, pos:cs, :])
-    return (parts[0].contiguous() if len(parts) == 1 else Tensor.cat(*parts, dim=1).contiguous()).realize()
+    return (parts[0].clone() if len(parts) == 1 else Tensor.cat(*parts, dim=1).contiguous()).realize()
 
   def _get_pipe_inp_bufs(self, cs:int, count:int) -> list[Buffer]:
     bufs = self._pipe_inp_bufs.setdefault(cs, [])
