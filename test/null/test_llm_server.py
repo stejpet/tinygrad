@@ -1230,7 +1230,7 @@ class TestServeCacheHitLog(unittest.TestCase):
       log_ev = threading.Event()
       def _cap(s:str):
         logs.append(s)
-        if "prefill:" in s: log_ev.set()
+        if "total:" in s: log_ev.set()
 
       srv = LLMServer(("127.0.0.1", 0), runner, "par-log-model", _ByteTok(), _Tmpl(), n_slots=2, prefill_chunk=128, cache_ram_mb=4)
       th = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -1241,19 +1241,20 @@ class TestServeCacheHitLog(unittest.TestCase):
         sys_text = "S" * 280
         with patch("tinygrad.llm.serve.stderr_log", side_effect=_cap):
           # 1. Cold miss: snapshots system prefix to RAM and fills slot 0 VRAM
-          log_ev.clear()
+          logs.clear(); log_ev.clear()
           r1 = req_lib.post(f"{base}/v1/chat/completions", json={
             "messages": [{"role": "system", "content": sys_text}, {"role": "user", "content": "first"}],
             "max_tokens": 2,
           }, timeout=10).json()
           self.assertIn("choices", r1)
           self.assertTrue(log_ev.wait(2))
-          line1 = ansistrip(logs[-1])
+          line1 = ansistrip("".join(logs))
+          self.assertGreaterEqual(len(logs), 3)  # live streaming: in+cache, prefill, gen+total
           self.assertLess(line1.index("in:"), line1.index("cache:  0% (miss)"))
           self.assertLess(line1.index("cache:  0% (miss)"), line1.index("prefill:"))
 
           # 2. Multi-turn continuation of r1: hits slot 0 directly in VRAM (longer than RAM system prefix)
-          log_ev.clear()
+          logs.clear(); log_ev.clear()
           r1_reply = r1["choices"][0]["message"]["content"] or ""
           r2 = req_lib.post(f"{base}/v1/chat/completions", json={
             "messages": [
@@ -1264,20 +1265,20 @@ class TestServeCacheHitLog(unittest.TestCase):
           }, timeout=10).json()
           self.assertIn("choices", r2)
           self.assertTrue(log_ev.wait(2))
-          line2 = ansistrip(logs[-1])
+          line2 = ansistrip("".join(logs))
           self.assertIn("(VRAM)", line2)
           self.assertLess(line2.index("in:"), line2.index("cache:"))
           self.assertLess(line2.index("cache:"), line2.index("prefill:"))
 
           # 3. Sibling conversation sharing only system prefix: restores from RAM cache
-          log_ev.clear()
+          logs.clear(); log_ev.clear()
           r3 = req_lib.post(f"{base}/v1/chat/completions", json={
             "messages": [{"role": "system", "content": sys_text}, {"role": "user", "content": "second"}],
             "max_tokens": 2,
           }, timeout=10).json()
           self.assertIn("choices", r3)
           self.assertTrue(log_ev.wait(2))
-          line3 = ansistrip(logs[-1])
+          line3 = ansistrip("".join(logs))
           self.assertIn("(RAM) ", line3)
           self.assertLess(line3.index("in:"), line3.index("cache:"))
           self.assertLess(line3.index("cache:"), line3.index("prefill:"))

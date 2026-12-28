@@ -843,6 +843,8 @@ class _ParallelReqMeta:
   stop_tail: str = ""
   max_stop: int = 0
   stop_checked: int = 0
+  logged_in: bool = False
+  logged_pf: bool = False
 
 class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
   daemon_threads = True
@@ -948,16 +950,63 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     dec_burst = (self.decode_burst if self.decode_burst is not None else
                  (int(os.environ["SCHED_DECODE_BURST"]) if "SCHED_DECODE_BURST" in os.environ
                   else getattr(adapter, "decode_burst", None)))
-    sched = Scheduler(adapter, prefill_chunk=pf_chunk, is_end=self.tok.is_end, prefill_zero=True,
-                      decode_burst=dec_burst, decode_prefill_chunk=dec_pf_chunk,
-                      external_waiting=lambda: not self.waiting.empty())
     tracked: dict[Request, _ParallelReqMeta] = {}
     media_queue: list[Request] = []
     deferred_text: list[Request] = []
     shutting_down = False
+    open_req: Request|None = None
+
+    def _close_open() -> None:
+      nonlocal open_req
+      if open_req is not None:
+        stderr_log("\n")
+        open_req = None
+
+    def _sync_slot(req:Request, meta:_ParallelReqMeta, now:float) -> str:
+      if meta.slot is None and req.state is not None and hasattr(req.state, "slot"):
+        meta.slot = req.state.slot
+        if meta.attach_t is None: meta.attach_t = req._attach_t if req._attach_t is not None else now
+      return f"[slot {meta.slot}] " if meta.slot is not None else ""
+
+    def _log_in(req:Request, meta:_ParallelReqMeta, now:float) -> None:
+      nonlocal open_req
+      if meta.logged_in: return
+      slot_s = _sync_slot(req, meta, now)
+      cached = req.cached_tokens
+      new_in = len(req.ids) - cached
+      cache_s = _format_cache_hit(cached, len(req.ids), req.cache_source)
+      _close_open()
+      stderr_log(f"{req.log_prefix}{slot_s}in:{colored(f'{cached:5d}', 'green')} +{new_in:5d}  {colored('--', 'BLACK')}  "
+                 f"{cache_s}  {colored('--', 'BLACK')}  ")
+      meta.logged_in = True
+      open_req = req
+
+    def _log_pf(req:Request, meta:_ParallelReqMeta, pt:float) -> None:
+      nonlocal open_req
+      if meta.logged_pf: return
+      _log_in(req, meta, pt)
+      slot_s = _sync_slot(req, meta, pt)
+      pf_st = meta.attach_t if meta.attach_t is not None and meta.attach_t < pt else meta.st
+      new_in = len(req.ids) - req.cached_tokens
+      pf_tok_s = new_in / max(pt - pf_st, 1e-9) if new_in > 0 else 0.0
+      if open_req is not req:
+        _close_open()
+        stderr_log(f"{req.log_prefix}{slot_s}")
+        open_req = req
+      stderr_log(f"prefill:{pf_tok_s:4.0f} tok/s  {colored('--', 'BLACK')}  ")
+      meta.logged_pf = True
+
+    def _on_prefill_start(req:Request) -> None:
+      if (meta := tracked.get(req)) is not None and not meta.logged_in:
+        _log_in(req, meta, time.perf_counter())
+
+    sched = Scheduler(adapter, prefill_chunk=pf_chunk, is_end=self.tok.is_end, prefill_zero=True,
+                      decode_burst=dec_burst, decode_prefill_chunk=dec_pf_chunk,
+                      external_waiting=lambda: not self.waiting.empty(), on_prefill_start=_on_prefill_start)
 
     def _enqueue(req:Request) -> None:
       if req.disconnected():
+        _close_open()
         stderr_log(req.log_prefix + f"{colored('cancelled while queued', 'red')}\n")
         req.out.put(None)
         return
@@ -973,6 +1022,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       sched.submit(req)
 
     def _run_media(req:Request) -> None:
+      _close_open()
       self._slot_busy[0] = True
       try:
         if req.disconnected(): stderr_log(req.log_prefix + f"{colored('cancelled while queued', 'red')}\n")
@@ -985,17 +1035,17 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       req.out.put(None)
 
     def _check_tracked() -> None:
+      nonlocal open_req
       now = time.perf_counter()
       busy = set()
       stopped_any = False
       for req, meta in list(tracked.items()):
-        if meta.slot is None and req.state is not None and hasattr(req.state, "slot"):
-          meta.slot = req.state.slot
-          if meta.attach_t is None: meta.attach_t = req._attach_t if req._attach_t is not None else now
+        slot_s = _sync_slot(req, meta, now)
         if meta.pt is None and (req.generated or req.done):
           meta.pt = now
           pf_st = meta.attach_t if meta.attach_t is not None and meta.attach_t < now else meta.st
           req.prompt_ms = (now - pf_st) * 1e3
+          _log_pf(req, meta, now)
         if req.generated:
           req.predicted_n = len(req.generated)
           if meta.pt is not None: req.predicted_ms = (now - meta.pt) * 1e3
@@ -1013,21 +1063,17 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
           tracked.pop(req, None)
           n = len(req.generated)
           pt = meta.pt if meta.pt is not None else now
-          pf_st = meta.attach_t if meta.attach_t is not None and meta.attach_t < pt else meta.st
-          slot_s = f"[slot {meta.slot}] " if meta.slot is not None else ""
-          cached = req.cached_tokens
-          new_in = len(req.ids) - cached
-          pf_tok_s = new_in / max(pt - pf_st, 1e-9) if new_in > 0 else 0.0
+          _log_pf(req, meta, pt)
           gen_tok_s = n / (now - pt) if n > 1 and now > pt else 0.0
           finished = not req.disconnected() and req.error is None
           total = f"total:{now - meta.st:6.2f}s"
-          cache_s = _format_cache_hit(cached, len(req.ids), req.cache_source)
-          stderr_log(f"{req.log_prefix}{slot_s}in:{colored(f'{cached:5d}', 'green')} +{new_in:5d}  {colored('--', 'BLACK')}  "
-                     f"{cache_s}  {colored('--', 'BLACK')}  "
-                     f"prefill:{pf_tok_s:4.0f} tok/s  {colored('--', 'BLACK')}  "
-                     f"gen:{gen_tok_s:4.0f} tok/s  {colored('--', 'BLACK')}  "
+          if open_req is not req:
+            _close_open()
+            stderr_log(f"{req.log_prefix}{slot_s}")
+          stderr_log(f"gen:{gen_tok_s:4.0f} tok/s  {colored('--', 'BLACK')}  "
                      f"{_format_mtp_acc(req.draft_n, req.draft_n_accepted)}"
                      f"out:{n:5d}  {colored('--', 'BLACK')}  {colored(total, 'red') if not finished else total}\n")
+          open_req = None
           if req.error is not None: traceback.print_exception(type(req.error), req.error, req.error.__traceback__)
       for i in range(self.n_slots): self._slot_busy[i] = i in busy
       if stopped_any:

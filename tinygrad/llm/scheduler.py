@@ -51,7 +51,8 @@ class ModelAdapter(Protocol):
 class Scheduler:
   def __init__(self, adapter:ModelAdapter, prefill_chunk:int=512, is_end:Callable[[int], bool]|None=None,
                prefill_zero:bool=False, decode_burst:int|None=None, decode_prefill_chunk:int|None=None,
-               external_waiting:Callable[[], bool]|None=None):
+               external_waiting:Callable[[], bool]|None=None,
+               on_prefill_start:Callable[[Request], None]|None=None):
     if prefill_chunk <= 0: raise ValueError("prefill_chunk must be positive")
     if decode_burst is None: decode_burst = int(os.environ.get("SCHED_DECODE_BURST", "6"))
     if decode_burst < 0: raise ValueError("decode_burst must be nonnegative")
@@ -64,6 +65,7 @@ class Scheduler:
     self.last_plan = StepPlan()
     self.waiting: queue.Queue[Request] = queue.Queue()
     self._external_waiting = external_waiting
+    self._on_prefill_start = on_prefill_start
     self.pending: list[Request] = []
     self.filling: list[Request] = []
     self.decoding: list[Request] = []
@@ -211,6 +213,7 @@ class Scheduler:
         if (b_end := pb_fn(req)) is not None and req.n < b_end < end:
           end = b_end
       start_n = req.n
+      if self._on_prefill_start is not None: self._on_prefill_start(req)
       try:
         if can_preempt:
           result = self.adapter.prefill(req, end, replay=bool(req.generated),
