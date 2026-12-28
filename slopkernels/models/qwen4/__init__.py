@@ -676,8 +676,14 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
           return ops.run_uop(k_up, (_alloc((1, 1, D), d=d),), pu[1], down_in, xn)[0], inj_out
     (ds,) = ops.run_uop(QK.hc_down_silu(R_hc, C_hc, T_k, int(down_in.shape[-1]), di_dt=down_in.dtype, out_dt=h_dt),
                         (_alloc((1, T_k, R_hc), h_dt, ax=ax_sp, d=d),), down_in, vt_k)
-    up = _lin(up_k, ds, vt_k)
     h_out_dt = h_dt if (tgt == (9, 0, 0) and getenv("GFX900_FAST_PREFILL", 1)) else dtypes.float32
+    if (tgt == (9, 0, 0) and getenv("GFX900_FAST_PREFILL", 1) and T_k >= 16 and T_k % 16 == 0 and C_hc == 4 and 32 <= R_hc <= 256 and R_hc % 32 == 0 and D % 64 == 0
+        and up_k not in loras and (pu := q8_up.get(up_k)) is not None and ds.dtype == dtypes.half and xn.dtype == dtypes.half):
+      rb_u = int(prod(int(d0) for d0 in pu[1].uop.max_shard_shape))
+      k_up_pf = QK.gfx900_hc_up_mix_q8_prefill(C_hc, D, R_hc, T_k, rb_u, out_dt=h_out_dt)
+      (h,) = ops.run_uop(k_up_pf, (_alloc((1, T_k, D), h_out_dt, ax=ax_sp, d=d),), pu[1], ds, xn, vt_k)
+      return h, inj_out
+    up = _lin(up_k, ds, vt_k)
     (h,) = ops.run_uop(QK.hc_up_mix(C_hc, D, T_k, up_dt=up.dtype, xn_dt=xn.dtype, out_dt=h_out_dt),
                        (_alloc((1, T_k, D), h_out_dt, ax=ax_sp, d=d),), up, xn, vt_k)
     return h, inj_out
