@@ -2212,6 +2212,19 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
             *(KVCacheSliceSpec(b.kv_scales[i], 3) for i in sorted(b.kv_scales) if i < c.n_blk),
             *(KVCacheSliceSpec(b.kgs[i], 1) for i in sorted(b.kgs) if i < c.n_blk),
             *(KVCacheSliceSpec(b.kps[i], 1, 0, kp_i) for i in sorted(b.kps) if i < c.n_blk)]
+  def _bank_mtp_kv_specs(b:_SlotBank) -> list[KVCacheSliceSpec]:
+    if not has_mtp: return []
+    if use_paged_kv:
+      return [*(KVCacheSliceSpec(shared_kvs[i], 3, PAGE_SIZE) for i in sorted(shared_kvs) if i == c.n_blk),
+              *(KVCacheSliceSpec(shared_kv_scales[i], 3, PAGE_SIZE) for i in sorted(shared_kv_scales) if i == c.n_blk),
+              *(KVCacheSliceSpec(shared_kgs[i], 1, PAGE_SIZE) for i in sorted(shared_kgs) if i == c.n_blk),
+              *(KVCacheSliceSpec(shared_kps[i], 1, PAGE_SIZE // kp_i) for i in sorted(shared_kps) if i == c.n_blk)]
+    return [*(KVCacheSliceSpec(b.kvs[i], 3) for i in sorted(b.kvs) if i == c.n_blk),
+            *(KVCacheSliceSpec(b.kv_scales[i], 3) for i in sorted(b.kv_scales) if i == c.n_blk),
+            *(KVCacheSliceSpec(b.kgs[i], 1) for i in sorted(b.kgs) if i == c.n_blk),
+            *(KVCacheSliceSpec(b.kps[i], 1, 0, kp_i) for i in sorted(b.kps) if i == c.n_blk)]
+  def _bank_n_mtp_rec(b:_SlotBank) -> int:
+    return 2 if (b.mtp_pending_h is not None and b.mtp_verify_h is not None) else 0
 
   if n_slots == 1:
     step0 = _make_step(bank0, use_mtp=has_mtp)
@@ -2223,7 +2236,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
                        vision_kernels=vision_kernels,
                        page_manager=page_manager, max_pages=max_pages if use_paged_kv else 0,
                        sync_slot_bt_fn=_sync_slot_bt if use_paged_kv else None, slot_idx=0, prefill_chunk=default_pf_chunk,
-                       kv_cache_specs=_bank_kv_specs(bank0))
+                       kv_cache_specs=_bank_kv_specs(bank0), mtp_kv_cache_specs=_bank_mtp_kv_specs(bank0), n_mtp_rec_states=_bank_n_mtp_rec(bank0))
     if p2p_ar_state is not None: runner._p2p_ar_state = p2p_ar_state  # type: ignore[attr-defined]
     if _host_out_bufs: runner._mtp_host_bufs = _host_out_bufs  # type: ignore[attr-defined]
     if bt_prefill_by_dev: runner._bt_prefill_tensors = list(bt_prefill_by_dev.values())  # type: ignore[attr-defined]
@@ -2245,7 +2258,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
                                   vision_kernels=vision_kernels,
                                   page_manager=page_manager, max_pages=max_pages if use_paged_kv else 0,
                                   sync_slot_bt_fn=_sync_slot_bt if use_paged_kv else None, slot_idx=s, prefill_chunk=default_pf_chunk,
-                                  kv_cache_specs=_bank_kv_specs(b)))
+                                  kv_cache_specs=_bank_kv_specs(b), mtp_kv_cache_specs=(_bank_mtp_kv_specs(b) if s_use_mtp else None), n_mtp_rec_states=(_bank_n_mtp_rec(b) if s_use_mtp else 0)))
   max_b_dec = min(n_slots, 4)
   static_batch_jits = ({B: TinyJit(_make_static_batch_step(B)) for B in range(1, max_b_dec + 1)} if use_paged_kv else {})
   batch_decode_jits = {} if use_paged_kv else {(0, 1): TinyJit(_make_batch_step((0, 1)))}

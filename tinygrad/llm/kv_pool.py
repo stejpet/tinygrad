@@ -1,7 +1,7 @@
 from __future__ import annotations
 import array, hashlib, json, os, queue, struct, sys, threading, time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
 
 DISK_CACHE_MAGIC = b"TGKV"
@@ -226,7 +226,7 @@ class KVCacheSliceSpec:
 
 @dataclass
 class RamPrefixEntry:
-  """Immutable host-RAM snapshot of a cached token prefix (KV/indexer slices + optional recurrent states)."""
+  """Immutable host-RAM snapshot of a cached token prefix (KV/indexer slices + optional recurrent & MTP states)."""
   tokens: tuple[int, ...]
   media_spans: tuple[Any, ...]
   n_pages: int
@@ -236,6 +236,8 @@ class RamPrefixEntry:
   pinned: bool = False
   hits: int = 0
   persisted: bool = False
+  mtp_kv_blobs: list[list[memoryview]] = field(default_factory=list)
+  mtp_rec_blobs: list[list[memoryview]] = field(default_factory=list)
 
 
 class _CorruptCacheFile(Exception):
@@ -414,7 +416,9 @@ class DiskPrefixStore:
     if not isinstance(data_sha, str) or len(data_sha) != 64: raise _CorruptCacheFile("invalid data_sha256")
     _, kv_sum = self._validate_shapes(meta.get("kv_shapes"))
     _, rec_sum = self._validate_shapes(meta.get("rec_shapes"))
-    if kv_sum + rec_sum != data_bytes: raise _CorruptCacheFile("blob shape sum != data_bytes")
+    _, mkv_sum = self._validate_shapes(meta.get("mtp_kv_shapes", []))
+    _, mrec_sum = self._validate_shapes(meta.get("mtp_rec_shapes", []))
+    if kv_sum + rec_sum + mkv_sum + mrec_sum != data_bytes: raise _CorruptCacheFile("blob shape sum != data_bytes")
     expected_file_size = _DISK_HEADER_STRUCT.size + meta_len + data_bytes
     if file_size != expected_file_size:
       raise _CorruptCacheFile(f"file size mismatch: {file_size} != {expected_file_size}")
@@ -459,6 +463,20 @@ class DiskPrefixStore:
             r_blobs.append(mv[off:off + sz])
             off += sz
           rec_blobs.append(r_blobs)
+        mtp_kv_blobs: list[list[memoryview]] = []
+        for row in meta.get("mtp_kv_shapes", ()):
+          r_blobs = []
+          for sz in row:
+            r_blobs.append(mv[off:off + sz])
+            off += sz
+          mtp_kv_blobs.append(r_blobs)
+        mtp_rec_blobs: list[list[memoryview]] = []
+        for row in meta.get("mtp_rec_shapes", ()):
+          r_blobs = []
+          for sz in row:
+            r_blobs.append(mv[off:off + sz])
+            off += sz
+          mtp_rec_blobs.append(r_blobs)
         entry = RamPrefixEntry(
           tokens=tuple(meta["tokens"]),
           media_spans=(),
@@ -469,6 +487,8 @@ class DiskPrefixStore:
           pinned=True,
           hits=max(self.min_hits, 2),
           persisted=True,
+          mtp_kv_blobs=mtp_kv_blobs,
+          mtp_rec_blobs=mtp_rec_blobs,
         )
         return "loaded", entry
     except _CorruptCacheFile as e:
@@ -542,18 +562,19 @@ class DiskPrefixStore:
     os.makedirs(self.cache_dir, exist_ok=True)
     kv_views: list[list[memoryview]] = [[memoryview(mv).cast("B") for mv in row] for row in entry.kv_blobs]
     rec_views: list[list[memoryview]] = [[memoryview(mv).cast("B") for mv in row] for row in entry.rec_blobs]
+    mkv_views: list[list[memoryview]] = [[memoryview(mv).cast("B") for mv in row] for row in entry.mtp_kv_blobs]
+    mrec_views: list[list[memoryview]] = [[memoryview(mv).cast("B") for mv in row] for row in entry.mtp_rec_blobs]
     kv_shapes = [[mv.nbytes for mv in row] for row in kv_views]
     rec_shapes = [[mv.nbytes for mv in row] for row in rec_views]
+    mkv_shapes = [[mv.nbytes for mv in row] for row in mkv_views]
+    mrec_shapes = [[mv.nbytes for mv in row] for row in mrec_views]
     h = hashlib.sha256()
     data_bytes = 0
-    for row in kv_views:
-      for mv in row:
-        if mv.nbytes: h.update(mv)
-        data_bytes += mv.nbytes
-    for row in rec_views:
-      for mv in row:
-        if mv.nbytes: h.update(mv)
-        data_bytes += mv.nbytes
+    for group in (kv_views, rec_views, mkv_views, mrec_views):
+      for row in group:
+        for mv in row:
+          if mv.nbytes: h.update(mv)
+          data_bytes += mv.nbytes
     meta = {
       "version": DISK_CACHE_VERSION,
       "fingerprint": self.fingerprint,
@@ -562,6 +583,8 @@ class DiskPrefixStore:
       "pinned": bool(entry.pinned),
       "kv_shapes": kv_shapes,
       "rec_shapes": rec_shapes,
+      **({"mtp_kv_shapes": mkv_shapes} if mkv_shapes else {}),
+      **({"mtp_rec_shapes": mrec_shapes} if mrec_shapes else {}),
       "data_bytes": data_bytes,
       "data_sha256": h.hexdigest(),
       "last_used": time.time(),
@@ -577,12 +600,10 @@ class DiskPrefixStore:
       with open(tmp_path, "wb") as f:
         f.write(_DISK_HEADER_STRUCT.pack(DISK_CACHE_MAGIC, DISK_CACHE_VERSION, len(meta_bytes)))
         f.write(meta_bytes)
-        for row in kv_views:
-          for mv in row:
-            if mv.nbytes: f.write(mv)
-        for row in rec_views:
-          for mv in row:
-            if mv.nbytes: f.write(mv)
+        for group in (kv_views, rec_views, mkv_views, mrec_views):
+          for row in group:
+            for mv in row:
+              if mv.nbytes: f.write(mv)
         f.flush()
         os.fsync(f.fileno())
       os.replace(tmp_path, final_path)
@@ -780,7 +801,8 @@ class RamPrefixCache:
       return False
     if pinned != entry.pinned or hits != entry.hits or persisted != entry.persisted:
       entry = RamPrefixEntry(entry.tokens, entry.media_spans, entry.n_pages, entry.kv_blobs, entry.rec_blobs,
-                             entry.nbytes, pinned=pinned, hits=hits, persisted=persisted)
+                             entry.nbytes, pinned=pinned, hits=hits, persisted=persisted,
+                             mtp_kv_blobs=entry.mtp_kv_blobs, mtp_rec_blobs=entry.mtp_rec_blobs)
     self._entries[key] = entry
     self._total_bytes += entry.nbytes
     if count_save: self.saves += 1

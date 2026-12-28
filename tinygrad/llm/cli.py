@@ -167,6 +167,15 @@ def export_llm_jit(model:LLMRunner, fn:str, refs:dict[str, Any], *, arch:str="",
     slot_kv_specs_meta.append([[cidx[sp.tensor.uop.storage_base], list(int(x) for x in (sp.shape or sp.tensor.shape)),
                                 sp.seq_axis, sp.elems_per_page, sp.token_divisor]
                                for sp in sr._kv_cache_specs if sp.tensor.uop.storage_base in cidx])
+  slot_mtp_kv_specs_meta: list[list[list[Any]]] = []
+  slot_n_mtp_rec: list[int] = []
+  for sr in model.slot_runners:
+    sc = [t.uop.storage_base for t in sr._cache_tensors] if sr._cache_tensors else [u.storage_base for u in sr.caches]
+    cidx = {b: i for i, b in enumerate(sc)}
+    slot_mtp_kv_specs_meta.append([[cidx[sp.tensor.uop.storage_base], list(int(x) for x in (sp.shape or sp.tensor.shape)),
+                                    sp.seq_axis, sp.elems_per_page, sp.token_divisor]
+                                   for sp in sr._mtp_kv_cache_specs if sp.tensor.uop.storage_base in cidx])
+    slot_n_mtp_rec.append(sr._n_mtp_rec_states)
   mtp_slots = sum(1 for sr in model.slot_runners if sr.mtp is not None)
   if n_slots > mtp_slots and mtp_slots > 0:
     sr_nm = model.slot_runners[mtp_slots]
@@ -206,7 +215,7 @@ def export_llm_jit(model:LLMRunner, fn:str, refs:dict[str, Any], *, arch:str="",
     metadata["llm_ext"] = json.dumps({
       "arch": arch, "pipe_splits": list(pipe_splits), "pipe_stages": sr0._pipe_stages, "pipe_out_dev": sr0._pipe_out_dev,
       "n_slots": n_slots, "caches_per_slot": caches_per_slot, "slot_cache_counts": slot_cache_counts,
-      "rec_indices": rec_indices, "slot_rec_indices": slot_rec_indices, "slot_kv_specs": slot_kv_specs_meta,
+      "rec_indices": rec_indices, "slot_rec_indices": slot_rec_indices, "slot_kv_specs": slot_kv_specs_meta, "slot_mtp_kv_specs": slot_mtp_kv_specs_meta, "slot_n_mtp_rec": slot_n_mtp_rec,
       "pipe_s": pipe_s_meta, "pipe_j": pipe_j_meta, "mtp": mtp_meta, "mtp_slots": mtp_slots, "batch_mtp": batch_mtp_meta, "has_loras": has_loras,
       "use_weight_refs": bool(pipe_splits or has_loras or arch == "qwen4exp"),
       "paged_kv": pm is not None, "kv_pool_pages": pm.num_pages if pm is not None else 0,
@@ -354,6 +363,8 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
   rec_indices = [int(i) for i in (ext.get("rec_indices") or [])]
   slot_rec_indices = [[int(i) for i in lst] for lst in ext.get("slot_rec_indices", [rec_indices] * n_slots)]
   slot_kv_specs_raw = ext.get("slot_kv_specs") or [[] for _ in range(n_slots)]
+  slot_mtp_kv_specs_raw = ext.get("slot_mtp_kv_specs") or [[] for _ in range(n_slots)]
+  slot_n_mtp_rec_raw = ext.get("slot_n_mtp_rec") or [0] * n_slots
   arch = ext.get("arch", "")
 
   def _build_ple(slot_caches:list[Tensor]) -> list[Callable]:
@@ -385,12 +396,14 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
   if n_slots <= 1:
     rec_states = [caches[i] for i in rec_indices] if rec_indices else None
     kv_specs0 = [KVCacheSliceSpec(caches[int(ci)], int(ax), int(epp), int(td), shape=tuple(int(x) for x in sh)) for ci, sh, ax, epp, td in (slot_kv_specs_raw[0] if slot_kv_specs_raw else ())]
+    mtp_kv_specs0 = [KVCacheSliceSpec(caches[int(ci)], int(ax), int(epp), int(td), shape=tuple(int(x) for x in sh)) for ci, sh, ax, epp, td in (slot_mtp_kv_specs_raw[0] if slot_mtp_kv_specs_raw else ())]
+    n_mtp_rec0 = int(slot_n_mtp_rec_raw[0]) if slot_n_mtp_rec_raw else 0
     loaded_r = LLMRunner(base_jits, runner_weights, max_context, recurrent=True, caches=caches, ple_writes=_build_ple(caches),
                          spec_jit=spec_jit, n_draft=n_draft, vocab_size=vocab_size, recurrent_states=rec_states,
                          pipe_stages=pipe_stages, pipe_out_dev=pipe_out_dev, mtp=mtp_bundle,
                          pipe_stage_jits=pipe_stage_jits, pipe_jits=pipe_jits,
                          page_manager=page_manager, max_pages=max_pages, sync_slot_bt_fn=sync_fn, prefill_chunk=prefill_chunk,
-                         kv_cache_specs=kv_specs0)
+                         kv_cache_specs=kv_specs0, mtp_kv_cache_specs=mtp_kv_specs0, n_mtp_rec_states=n_mtp_rec0)
     loaded_r.prelink_jits()
     return loaded_r, max_context
 
@@ -404,19 +417,24 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
     s_rec = [sc[i] for i in s_rec_idx] if s_rec_idx else None
     s_kv_raw = slot_kv_specs_raw[s] if s < len(slot_kv_specs_raw) else ()
     s_kv_specs = [KVCacheSliceSpec(sc[int(ci)], int(ax), int(epp), int(td), shape=tuple(int(x) for x in sh)) for ci, sh, ax, epp, td in s_kv_raw]
+    s_mkv_raw = slot_mtp_kv_specs_raw[s] if s < len(slot_mtp_kv_specs_raw) else ()
+    s_mtp_kv_specs = [KVCacheSliceSpec(sc[int(ci)], int(ax), int(epp), int(td), shape=tuple(int(x) for x in sh)) for ci, sh, ax, epp, td in s_mkv_raw]
+    s_n_mtp_rec = int(slot_n_mtp_rec_raw[s]) if s < len(slot_n_mtp_rec_raw) else 0
     s_ple = _build_ple(sc)
     if s == 0:
       slot_runners.append(LLMRunner(base_jits, {}, max_context, recurrent=True, caches=sc, ple_writes=s_ple,
                                     vocab_size=vocab_size, recurrent_states=s_rec, pipe_stages=pipe_stages,
                                     pipe_out_dev=pipe_out_dev, mtp=mtp_bundle, pipe_stage_jits=pipe_stage_jits, pipe_jits=pipe_jits,
                                     page_manager=page_manager, max_pages=max_pages, sync_slot_bt_fn=sync_fn, slot_idx=s,
-                                    prefill_chunk=prefill_chunk, kv_cache_specs=s_kv_specs))
+                                    prefill_chunk=prefill_chunk, kv_cache_specs=s_kv_specs,
+                                    mtp_kv_cache_specs=s_mtp_kv_specs, n_mtp_rec_states=s_n_mtp_rec))
     elif s == mtp_slots and s1_jits:
       slot_runners.append(LLMRunner(s1_jits, {}, max_context, recurrent=True, caches=sc, ple_writes=s_ple,
                                     vocab_size=vocab_size, recurrent_states=s_rec, pipe_stages=pipe_stages,
                                     pipe_out_dev=pipe_out_dev, pipe_stage_jits=s1_pipe_stage_jits, pipe_jits=s1_pipe_jits,
                                     page_manager=page_manager, max_pages=max_pages, sync_slot_bt_fn=sync_fn, slot_idx=s,
-                                    prefill_chunk=prefill_chunk, kv_cache_specs=s_kv_specs))
+                                    prefill_chunk=prefill_chunk, kv_cache_specs=s_kv_specs,
+                                    mtp_kv_cache_specs=s_mtp_kv_specs, n_mtp_rec_states=s_n_mtp_rec))
     else:
       src = slot_runners[mtp_slots] if (s > mtp_slots and s1_jits and mtp_slots < len(slot_runners)) else slot_runners[0]
       buf_map = {a.uop.storage_base: b.uop.storage_base for a, b in zip(src._cache_tensors, sc)}
@@ -430,7 +448,8 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
                                     vocab_size=vocab_size, recurrent_states=s_rec, pipe_stages=pipe_stages,
                                     pipe_out_dev=pipe_out_dev, mtp=s_mtp, pipe_stage_jits=s_ps, pipe_jits=s_pj,
                                     page_manager=page_manager, max_pages=max_pages, sync_slot_bt_fn=sync_fn, slot_idx=s,
-                                    prefill_chunk=prefill_chunk, kv_cache_specs=s_kv_specs))
+                                    prefill_chunk=prefill_chunk, kv_cache_specs=s_kv_specs,
+                                    mtp_kv_cache_specs=s_mtp_kv_specs, n_mtp_rec_states=s_n_mtp_rec))
   root_extra = caches[c_off:]
   loaded_r = LLMRunner(slot_runners[0].jits, runner_weights, max_context, recurrent=True, caches=root_extra,
                        ple_writes=slot_runners[0].ple_writes, vocab_size=vocab_size,

@@ -858,7 +858,8 @@ class LLMRunner:
                static_batch_jits:dict[int, _TinyJit]|None=None, page_manager:PageManager|None=None, max_pages:int=0,
                sync_slot_bt_fn:Callable[[int, list[int]], None]|None=None, batch_ple_writes:list[Callable]|None=None,
                slot_idx:int=0, prefill_chunk:int|None=None, kv_cache_specs:Sequence[KVCacheSliceSpec]|None=None,
-               batch_mtp:BatchMTPBundle|None=None):
+               batch_mtp:BatchMTPBundle|None=None,
+               mtp_kv_cache_specs:Sequence[KVCacheSliceSpec]|None=None, n_mtp_rec_states:int=0):
     assert 1 in jits, "jits must include decode bucket 1"
     self.jits, self.weights, self.max_context = jits, weights, max_context
     self.sw, self.ring, self.recurrent = sw, ring, recurrent
@@ -919,6 +920,8 @@ class LLMRunner:
     self._sync_slot_bt_fn = sync_slot_bt_fn
     self.batch_ple_writes: list[Callable] = list(batch_ple_writes or [])
     self._kv_cache_specs: list[KVCacheSliceSpec] = list(kv_cache_specs or [])
+    self._mtp_kv_cache_specs: list[KVCacheSliceSpec] = list(mtp_kv_cache_specs or [])
+    self._n_mtp_rec_states: int = max(0, int(n_mtp_rec_states))
     self._slot_idx: int = slot_idx
     self._sb_tok_bufs: dict[int, Tensor] = {}
     self._sb_sid_bufs: dict[int, Tensor] = {}
@@ -2520,7 +2523,7 @@ class RunnerAdapter:
       _JointAdaptiveMTP(runner.batch_mtp.max_draft, enabled=mtp_adaptive, cost_ratio=float(MTP_COST_RATIO.value))
       if runner.batch_mtp is not None else None)
     self._batch2_mtp_pair: tuple[int, int]|None = None
-    rec_counts = [len(sr._get_recurrent_states()) for sr in runner.slot_runners if sr.recurrent]
+    rec_counts = [max(0, len(sr._get_recurrent_states()) - sr._n_mtp_rec_states) for sr in runner.slot_runners if sr.recurrent]
     self._n_base_rec_states: int = min(rec_counts) if rec_counts else 0
     ram_bytes = int(getenv("CACHE_RAM_MB", 0)) * 1024 * 1024 if ram_cache_bytes is None else max(0, int(ram_cache_bytes))
     self.disk_store: DiskPrefixStore|None = None
@@ -2557,6 +2560,14 @@ class RunnerAdapter:
     states = sr._get_recurrent_states()
     return states[:self._n_base_rec_states] if self._n_base_rec_states > 0 else states
 
+  def _slot_mtp_kv_specs(self, sr:LLMRunner) -> list[KVCacheSliceSpec]:
+    return sr._mtp_kv_cache_specs if sr.mtp is not None else []
+
+  def _slot_mtp_rec_states(self, sr:LLMRunner) -> list[Tensor]:
+    if not sr.recurrent or sr.mtp is None or sr._n_mtp_rec_states <= 0: return []
+    states = sr._get_recurrent_states()
+    return states[self._n_base_rec_states:self._n_base_rec_states + sr._n_mtp_rec_states]
+
   def _snapshot_slot_to_ram(self, slot:int, tokens:Sequence[int], media_spans:tuple[MediaSpan, ...]=(), *,
                             pinned:bool=False, reuse_checkpoint:bool=True) -> bool:
     if not self.ram_cache.enabled or not tokens: return False
@@ -2580,8 +2591,13 @@ class RunnerAdapter:
       pages = list(slot_pages[:need_pages])
     kv_specs = self._slot_kv_specs(sr)
     rec_states = self._slot_rec_states(sr)
+    save_mtp = self._slot_mtp_valid[slot] and sr.mtp is not None
+    mtp_kv_specs = self._slot_mtp_kv_specs(sr) if save_mtp else []
+    mtp_rec_states = self._slot_mtp_rec_states(sr) if save_mtp else []
     if not kv_specs and not rec_states: return False
     est_bytes = _estimate_ram_entry_bytes(kv_specs, rec_states, n_tokens=n_toks, n_pages=len(pages))
+    if mtp_kv_specs or mtp_rec_states:
+      est_bytes += _estimate_ram_entry_bytes(mtp_kv_specs, mtp_rec_states, n_tokens=n_toks, n_pages=len(pages))
     if est_bytes <= 0: return False
     if est_bytes > self.ram_cache.max_bytes:
       self.ram_cache.skipped_oversize += 1
@@ -2589,23 +2605,34 @@ class RunnerAdapter:
     # Evict LRU entries BEFORE allocating host bytearrays so peak RAM stays <= max_bytes.
     if not self.ram_cache.evict_for(est_bytes, allow_pinned=pinned): return False
     kv_blobs, kv_bytes = _read_kv_slices(kv_specs, n_tokens=n_toks, pages=pages)
+    mtp_kv_blobs, mtp_kv_bytes = (_read_kv_slices(mtp_kv_specs, n_tokens=n_toks, pages=pages) if mtp_kv_specs else ([], 0))
     rec_blobs: list[list[memoryview]] = []
+    mtp_rec_blobs: list[list[memoryview]] = []
     rec_bytes = 0
-    if rec_states:
-      reused: list[list[memoryview]]|None = None
+    mtp_rec_bytes = 0
+    if rec_states or mtp_rec_states:
+      reused_all: list[list[memoryview]]|None = None
+      need_rec = len(rec_states) + len(mtp_rec_states)
       if reuse_checkpoint:
         for cp_toks, cp_media, cp_snap in reversed(sr._checkpoints):
-          if len(cp_toks) == n_toks and tuple(cp_toks) == tok_t and cp_media == m_pref and len(cp_snap) >= len(rec_states):
-            reused = cp_snap[:len(rec_states)]
+          if len(cp_toks) == n_toks and tuple(cp_toks) == tok_t and cp_media == m_pref and len(cp_snap) >= need_rec:
+            reused_all = cp_snap[:need_rec]
             break
-      if reused is not None:
-        rec_blobs = reused
+      if reused_all is not None:
+        rec_blobs = reused_all[:len(rec_states)]
+        mtp_rec_blobs = reused_all[len(rec_states):]
       else:
-        _sync_devices(rec_states)
-        rec_blobs = _snapshot_states(rec_states)
+        all_rec = [*rec_states, *mtp_rec_states]
+        _sync_devices(all_rec)
+        snapped = _snapshot_states(all_rec)
+        rec_blobs = snapped[:len(rec_states)]
+        mtp_rec_blobs = snapped[len(rec_states):]
       rec_bytes = sum(mv.nbytes for row in rec_blobs for mv in row)
+      mtp_rec_bytes = sum(mv.nbytes for row in mtp_rec_blobs for mv in row)
     entry = RamPrefixEntry(tokens=tok_t, media_spans=m_pref, n_pages=len(pages),
-                           kv_blobs=kv_blobs, rec_blobs=rec_blobs, nbytes=kv_bytes + rec_bytes, pinned=pinned)
+                           kv_blobs=kv_blobs, rec_blobs=rec_blobs,
+                           nbytes=kv_bytes + rec_bytes + mtp_kv_bytes + mtp_rec_bytes, pinned=pinned,
+                           mtp_kv_blobs=mtp_kv_blobs, mtp_rec_blobs=mtp_rec_blobs)
     return self.ram_cache.put(entry)
 
   def _offload_slot_to_ram(self, slot:int) -> bool:
@@ -2613,11 +2640,18 @@ class RunnerAdapter:
     if not self.ram_cache.enabled or not sr._cached_tokens: return False
     return self._snapshot_slot_to_ram(slot, sr._cached_tokens, sr._cached_media, pinned=False, reuse_checkpoint=True)
 
-  def _restore_slot_from_ram(self, slot:int, entry:RamPrefixEntry, restore_n:int, dst_pages:list[int]) -> None:
+  def _restore_slot_from_ram(self, slot:int, entry:RamPrefixEntry, restore_n:int, dst_pages:list[int]) -> bool:
     sr = self.runner.slot_runners[slot]
     kv_specs = self._slot_kv_specs(sr)
     rec_states = self._slot_rec_states(sr)
-    all_ts = [*(s.tensor for s in kv_specs), *rec_states]
+    mtp_kv_specs = self._slot_mtp_kv_specs(sr)
+    mtp_rec_states = self._slot_mtp_rec_states(sr)
+    can_mtp = (sr.mtp is not None and restore_n == len(entry.tokens)
+               and (bool(entry.mtp_kv_blobs) or bool(entry.mtp_rec_blobs))
+               and len(entry.mtp_kv_blobs) == len(mtp_kv_specs)
+               and len(entry.mtp_rec_blobs) == len(mtp_rec_states))
+    all_ts = [*(s.tensor for s in kv_specs), *rec_states,
+              *(s.tensor for s in (mtp_kv_specs if can_mtp else ())), *(mtp_rec_states if can_mtp else ())]
     if all_ts: _sync_devices(all_ts)
     by_dev: dict[Any, list[tuple[Buffer, int, memoryview, int]]] = {}
     if kv_specs and entry.kv_blobs:
@@ -2625,18 +2659,27 @@ class RunnerAdapter:
                        restore_tokens=restore_n, dst_pages=dst_pages, by_dev=by_dev, sync=False)
     if rec_states and entry.rec_blobs:
       _restore_states(rec_states, entry.rec_blobs, by_dev=by_dev)
+    if can_mtp:
+      if mtp_kv_specs and entry.mtp_kv_blobs:
+        _write_kv_slices(mtp_kv_specs, entry.mtp_kv_blobs, entry_tokens=len(entry.tokens), entry_pages=entry.n_pages,
+                         restore_tokens=restore_n, dst_pages=dst_pages, by_dev=by_dev, sync=False)
+      if mtp_rec_states and entry.mtp_rec_blobs:
+        _restore_states(mtp_rec_states, entry.mtp_rec_blobs, by_dev=by_dev)
     if by_dev: _run_batch_copy_host(by_dev, to_device=True)
     if all_ts: _sync_devices(all_ts)
     if self.runner.page_manager is not None and sr._sync_slot_bt_fn is not None:
       if (inv := getattr(sr._sync_slot_bt_fn, "invalidate", None)) is not None: inv()
       sr._sync_slot_bt_fn(slot, dst_pages)
+    return can_mtp
 
   def _pick_victim_free_slot(self) -> int:
     pm = self.runner.page_manager
-    for s in self.free_slots:
+    def _rank(s:int) -> tuple[int, int, int]:
       sr = self.runner.slot_runners[s]
-      if not sr._cached_tokens and (pm is None or len(pm.get_block_table(s)) == 0): return s
-    return self.free_slots[0]
+      is_non_empty = 0 if (not sr._cached_tokens and (pm is None or len(pm.get_block_table(s)) == 0)) else 1
+      no_mtp = 0 if sr.mtp is not None else 1
+      return (no_mtp, is_non_empty, s)
+    return min(self.free_slots, key=_rank)
 
   def _reclaimable_free_slot_pages(self, *, exclude_slot:int|None=None) -> int:
     pm = self.runner.page_manager
@@ -2680,17 +2723,23 @@ class RunnerAdapter:
         if not self._evict_idle_pages(slot, extra, watermark=0): return False
       pm.allocate_for_range(slot, 0, max(ram_n, 1))
       dst_pages = list(pm.get_block_table(slot))
-    self._restore_slot_from_ram(slot, ram_entry, ram_n, dst_pages)
+    mtp_restored = self._restore_slot_from_ram(slot, ram_entry, ram_n, dst_pages)
     self.ram_cache.record_hit(ram_entry)
     sr._cached_tokens = list(req.history[:ram_n])
     sr._cached_media = _media_in_prefix(media_spans, ram_n)
     sr._ring_hwm = max(sr._ring_hwm, ram_n)
     if sr.recurrent:
-      sr._checkpoints = ([(list(req.history[:ram_n]), sr._cached_media, ram_entry.rec_blobs)]
-                         if sr._max_checkpoints > 0 and ram_entry.rec_blobs else [])
-    self._slot_mtp_valid[slot] = False
-    lease.mtp_ready = False
-    lease.mtp_ctrl = None
+      cp_blobs = ([*ram_entry.rec_blobs, *ram_entry.mtp_rec_blobs] if mtp_restored else ram_entry.rec_blobs)
+      sr._checkpoints = ([(list(req.history[:ram_n]), sr._cached_media, cp_blobs)]
+                         if sr._max_checkpoints > 0 and cp_blobs else [])
+    self._slot_mtp_valid[slot] = mtp_restored
+    lease.mtp_ready = mtp_restored and (sr.mtp is not None)
+    mtp_adaptive = bool(MTP_ADAPTIVE.value) and not bool(getenv("MTP_FIXED", 0))
+    lease.mtp_ctrl = (_AdaptiveMTP(sr.mtp.max_draft, enabled=mtp_adaptive, cost_ratio=float(MTP_COST_RATIO.value))
+                      if (lease.mtp_ready and sr.mtp is not None) else None)
+    lease.mtp_vocab_win = (_DraftVocabWindow(sr.mtp.draft_vocab)
+                           if (lease.mtp_ready and sr.mtp is not None and sr.mtp.has_full_vocab_fallback) else None)
+    if lease.mtp_vocab_win is not None and req.ids: lease.mtp_vocab_win.observe(req.ids[-64:])
     lease.cached_tokens = ram_n
     lease.cache_source = "RAM"
     req.n = ram_n
@@ -2761,7 +2810,7 @@ class RunnerAdapter:
       else:
         self.ram_cache.touch_entry(ram_entry)
         if sr._cached_tokens: self._offload_slot_to_ram(slot)
-      self._restore_slot_from_ram(slot, ram_entry, ram_n, dst_pages)
+      mtp_restored = self._restore_slot_from_ram(slot, ram_entry, ram_n, dst_pages)
       self.ram_cache.record_hit(ram_entry)
       self.free_slots.remove(slot)
       self.active[slot] = req
@@ -2769,11 +2818,20 @@ class RunnerAdapter:
       sr._cached_media = _media_in_prefix(media_spans, ram_n)
       sr._ring_hwm = ram_n
       if sr.recurrent:
-        sr._checkpoints = ([(list(req.history[:ram_n]), sr._cached_media, ram_entry.rec_blobs)]
-                           if sr._max_checkpoints > 0 and ram_entry.rec_blobs else [])
-      self._slot_mtp_valid[slot] = False
+        cp_blobs = ([*ram_entry.rec_blobs, *ram_entry.mtp_rec_blobs] if mtp_restored else ram_entry.rec_blobs)
+        sr._checkpoints = ([(list(req.history[:ram_n]), sr._cached_media, cp_blobs)]
+                           if sr._max_checkpoints > 0 and cp_blobs else [])
+      self._slot_mtp_valid[slot] = mtp_restored
+      mtp_ready = mtp_restored and (sr.mtp is not None)
+      mtp_adaptive = bool(MTP_ADAPTIVE.value) and not bool(getenv("MTP_FIXED", 0))
+      mtp_ctrl = (_AdaptiveMTP(sr.mtp.max_draft, enabled=mtp_adaptive, cost_ratio=float(MTP_COST_RATIO.value))
+                  if (mtp_ready and sr.mtp is not None) else None)
+      mtp_vocab_win = (_DraftVocabWindow(sr.mtp.draft_vocab)
+                       if (mtp_ready and sr.mtp is not None and sr.mtp.has_full_vocab_fallback) else None)
+      if mtp_vocab_win is not None and req.ids: mtp_vocab_win.observe(req.ids[-64:])
       req.n = ram_n
-      req.state = _SlotLease(slot=slot, cached_tokens=ram_n, cache_source="RAM", base_checkpoints=0, mtp_ready=False, mtp_ctrl=None)
+      req.state = _SlotLease(slot=slot, cached_tokens=ram_n, cache_source="RAM", base_checkpoints=0,
+                             mtp_ready=mtp_ready, mtp_ctrl=mtp_ctrl, mtp_vocab_win=mtp_vocab_win)
       if hasattr(req, "cached_tokens"): req.cached_tokens = ram_n
       if hasattr(req, "cache_source"): req.cache_source = "RAM"
       return True

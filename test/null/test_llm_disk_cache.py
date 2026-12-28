@@ -609,5 +609,115 @@ class TestDiskPrefixCacheIntegration(unittest.TestCase):
         assert ad2.disk_store is not None
         ad2.disk_store.close()
 
+  def test_ram_and_disk_cache_preserve_mtp_and_prefer_mtp_slots(self):
+    """Verifies RAM/Disk prefix cache preserves blk.40 KV + MTP recurrent states, prefers MTP slots (0, 1), and stays safe for non-MTP entries."""
+    from tinygrad.llm.runner import MTPBundle
+    from tinygrad.llm.kv_pool import KVCacheSliceSpec
+    with Context(DEV="CPU"), tempfile.TemporaryDirectory() as td:
+      model_file = pathlib.Path(td) / "mtp_model.gguf"
+      model_file.write_bytes(b"M" * 64)
+      cache_dir = pathlib.Path(td) / "disk_cache"
+      SYS = [10 + (i % 60) for i in range(32)]
+
+      def _make_mtp_4slot():
+        r, _, _, _, _, _ = _make_paged_stateful_cpu_runner(n_slots=4, num_pages=64, page_size=16, max_pages=16, max_context=256, chunk_sizes=(16,))
+        shared_mtp_kv = Tensor.zeros(2, 1, 1, 64 * 16, 4, dtype=dtypes.float32).realize()
+        dummy_mtp = MTPBundle(2, {}, None, {}, {}, {}, "CPU")
+        mtp_recs: dict[int, list[Tensor]] = {}
+        for s_idx, sr in enumerate(r.slot_runners):
+          sr._recurrent_states = [Tensor.full((4,), float(s_idx + 1), dtype=dtypes.float32).realize()]
+          if s_idx < 2:
+            m1 = Tensor.full((4,), 10.0 + s_idx, dtype=dtypes.float32).realize()
+            m2 = Tensor.full((4,), 20.0 + s_idx, dtype=dtypes.float32).realize()
+            sr._recurrent_states.extend([m1, m2])
+            sr._n_mtp_rec_states = 2
+            sr.mtp = dummy_mtp
+            sr._mtp_kv_cache_specs = [KVCacheSliceSpec(shared_mtp_kv, 3, 16)]
+            mtp_recs[s_idx] = [m1, m2]
+          else:
+            sr._n_mtp_rec_states = 0
+            sr.mtp = None
+            sr._mtp_kv_cache_specs = []
+        r.mtp = dummy_mtp
+        return r, shared_mtp_kv, mtp_recs
+
+      # 1. Snapshot from MTP-valid slot 0 -> verify both RAM & Disk carry blk.40 KV + MTP rec states
+      r1, mtp_kv1, mtp_recs1 = _make_mtp_4slot()
+      ad1 = RunnerAdapter(r1, ram_cache_bytes=8 * 1024 * 1024, disk_cache_dir=cache_dir, disk_cache_bytes=16 * 1024 * 1024,
+                          disk_cache_min_hits=1, disk_cache_min_tokens=16, model_path=model_file)
+      r1.page_manager.allocate_for_range(0, 0, len(SYS))
+      pgs0 = list(r1.page_manager.get_block_table(0))
+      # Write known sentinel into blk.40 pages for slot 0 and MTP rec states
+      kv_np = mtp_kv1.numpy()
+      for pg in pgs0: kv_np[:, :, :, pg * 16:(pg + 1) * 16, :] = 42.5
+      mtp_kv1.assign(Tensor(kv_np)).realize()
+      mtp_recs1[0][0].assign(Tensor.full((4,), 77.25, dtype=dtypes.float32)).realize()
+      mtp_recs1[0][1].assign(Tensor.full((4,), 88.75, dtype=dtypes.float32)).realize()
+      r1.slot_runners[0]._cached_tokens = list(SYS)
+
+      ok = ad1._snapshot_slot_to_ram(0, SYS, pinned=True, reuse_checkpoint=False)
+      self.assertTrue(ok)
+      entry, _ = ad1.ram_cache.find_longest_match(SYS, (), max_len=len(SYS), recurrent=True)
+      self.assertIsNotNone(entry)
+      self.assertEqual(len(entry.mtp_kv_blobs), 1)
+      self.assertEqual(len(entry.mtp_rec_blobs), 2)
+      ad1.ram_cache.mark_reused(SYS, (), pin=True)
+      ad1.disk_store.flush(timeout=5.0)
+      self.assertEqual(ad1.disk_store.saves, 1)
+      ad1.disk_store.close()
+
+      # Verify _pick_victim_free_slot prefers MTP slots (0, 1) even when slot 0 is non-empty and slot 2 is empty
+      ad1.free_slots = [2, 3, 0, 1]
+      self.assertEqual(ad1._pick_victim_free_slot(), 1)  # empty MTP slot 1 first
+      ad1.free_slots = [2, 3, 0]
+      self.assertEqual(ad1._pick_victim_free_slot(), 0)  # idle MTP slot 0 before empty non-MTP slot 2!
+      ad1.free_slots = [2, 3]
+      self.assertEqual(ad1._pick_victim_free_slot(), 2)  # falls back to non-MTP slot 2 when 0 & 1 busy
+
+      # 2. Restart -> preload from disk -> attach 2 concurrent requests -> BOTH land on MTP slots (0, 1) with mtp_ready=True!
+      r2, mtp_kv2, mtp_recs2 = _make_mtp_4slot()
+      ad2 = RunnerAdapter(r2, ram_cache_bytes=8 * 1024 * 1024, disk_cache_dir=cache_dir, disk_cache_bytes=16 * 1024 * 1024,
+                          disk_cache_min_hits=1, disk_cache_min_tokens=16, model_path=model_file)
+      try:
+        self.assertEqual(ad2.disk_preload_summary[:2], (1, 1))
+        req_a = SchedulerRequest(list(SYS + [99, 100]), max_tokens=2, system_prefix_len=len(SYS))
+        req_b = SchedulerRequest(list(SYS + [101, 102]), max_tokens=2, system_prefix_len=len(SYS))
+        req_c = SchedulerRequest(list(SYS + [103, 104]), max_tokens=2, system_prefix_len=len(SYS))
+        self.assertTrue(ad2.attach(req_a))
+        self.assertTrue(ad2.attach(req_b))
+        self.assertTrue(ad2.attach(req_c))
+        # Users A & B must get MTP slots 0 & 1 with mtp_ready=True, restored blk.40 KV & MTP rec states!
+        self.assertEqual(req_a.state.slot, 0)
+        self.assertEqual(req_b.state.slot, 1)
+        self.assertEqual(req_c.state.slot, 2)
+        self.assertTrue(req_a.state.mtp_ready and ad2._slot_mtp_valid[0] and req_a.state.mtp_ctrl is not None)
+        self.assertTrue(req_b.state.mtp_ready and ad2._slot_mtp_valid[1] and req_b.state.mtp_ctrl is not None)
+        self.assertFalse(req_c.state.mtp_ready or ad2._slot_mtp_valid[2])
+        # Verify exact values restored to GPU/CPU buffers on slot 1 (from disk!)
+        self.assertTrue(all(abs(x - 77.25) < 1e-5 for x in mtp_recs2[1][0].numpy().tolist()))
+        self.assertTrue(all(abs(x - 88.75) < 1e-5 for x in mtp_recs2[1][1].numpy().tolist()))
+        pgs1 = list(r2.page_manager.get_block_table(1))
+        kv2_np = mtp_kv2.numpy()
+        for pg in pgs1:
+          self.assertTrue((kv2_np[:, :, :, pg * 16:(pg + 1) * 16, :] == 42.5).all())
+        # Checkpoints on slot 1 must keep full rec + mtp_rec blobs (3 states)
+        self.assertEqual(len(r2.slot_runners[1]._checkpoints[0][2]), 3)
+
+        # 3. Safety check: an entry saved from non-MTP slot 2 (empty mtp blobs) restores on slot 0 with mtp_ready=False
+        SYS2 = [70 + (i % 50) for i in range(32)]
+        ad2.release(req_a, keep=False)
+        r2.page_manager.allocate_for_range(2, 0, len(SYS2))
+        self.assertTrue(ad2._snapshot_slot_to_ram(2, SYS2, pinned=True, reuse_checkpoint=False))
+        e2, _ = ad2.ram_cache.find_longest_match(SYS2, (), max_len=len(SYS2), recurrent=True)
+        self.assertEqual(e2.mtp_kv_blobs, [])
+        self.assertEqual(e2.mtp_rec_blobs, [])
+        req_d = SchedulerRequest(list(SYS2 + [111]), max_tokens=2)
+        self.assertTrue(ad2.attach(req_d))
+        self.assertEqual(req_d.state.slot, 0)
+        self.assertFalse(req_d.state.mtp_ready)
+        self.assertFalse(ad2._slot_mtp_valid[0])
+      finally:
+        ad2.disk_store.close()
+
 if __name__ == "__main__":
   unittest.main()
