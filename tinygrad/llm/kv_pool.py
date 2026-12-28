@@ -1,8 +1,20 @@
 from __future__ import annotations
-import array
+import array, hashlib, json, os, queue, struct, sys, threading, time
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
+
+DISK_CACHE_MAGIC = b"TGKV"
+DISK_CACHE_VERSION = 1
+DISK_CACHE_EXT = ".kvcache"
+_DISK_HEADER_STRUCT = struct.Struct("<4sII")
+_MAX_DISK_META_BYTES = 64 * 1024 * 1024
+
+def compute_disk_cache_fingerprint(meta:dict[str, Any]) -> str:
+  """Computes a deterministic SHA-256 compatibility fingerprint for persistent disk prefix cache entries."""
+  payload = {"format_version": DISK_CACHE_VERSION, **meta}
+  raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+  return hashlib.sha256(raw).hexdigest()
 
 class PageManager:
   """Unified fixed-size physical KV page allocator with O(1) free-list and radix-ready refcounting."""
@@ -222,12 +234,439 @@ class RamPrefixEntry:
   rec_blobs: list[list[memoryview]]
   nbytes: int
   pinned: bool = False
+  hits: int = 0
+  persisted: bool = False
+
+
+class _CorruptCacheFile(Exception):
+  pass
+
+
+class DiskPrefixStore:
+  """Crash-safe, bounded, TTL-expiring persistent on-disk store for recurring system-prompt KV prefixes (stdlib only)."""
+  def __init__(self, cache_dir:str|os.PathLike[str], fingerprint:str, *,
+               max_bytes:int=4096 * 1024 * 1024, ttl_days:float=14.0,
+               min_hits:int|None=None, min_tokens:int|None=None, cache_disk_all:bool|None=None,
+               warn_fn:Callable[[str], None]|None=None):
+    if max_bytes < 0: raise ValueError(f"max_bytes must be nonnegative, got {max_bytes}")
+    if ttl_days < 0: raise ValueError(f"ttl_days must be nonnegative, got {ttl_days}")
+    self.cache_dir: str = os.path.expanduser(os.fspath(cache_dir))
+    self.fingerprint: str = str(fingerprint)
+    self.max_bytes: int = int(max_bytes)
+    self.ttl_days: float = float(ttl_days)
+    self.ttl_seconds: float = self.ttl_days * 86400.0 if self.ttl_days > 0 else 0.0
+    self.min_hits: int = max(1, int(os.environ.get("CACHE_DISK_MIN_HITS", "2")) if min_hits is None else int(min_hits))
+    self.min_tokens: int = max(1, int(os.environ.get("CACHE_DISK_MIN_TOKENS", "256")) if min_tokens is None else int(min_tokens))
+    self.cache_disk_all: bool = (bool(int(os.environ.get("CACHE_DISK_ALL", "0"))) if cache_disk_all is None else bool(cache_disk_all))
+    self._warn_fn: Callable[[str], None] = warn_fn or (lambda msg: sys.stderr.write(msg + "\n"))
+    self._lock = threading.Lock()
+    self._write_q: queue.Queue[tuple[str, RamPrefixEntry]|None] = queue.Queue()
+    self._pending_keys: set[str] = set()
+    self._writer_thread: threading.Thread|None = None
+    self._closed: bool = False
+    self.loaded: int = 0
+    self.saves: int = 0
+    self.evictions: int = 0
+    self.expired: int = 0
+    self._disk_entries: int = 0
+    self._disk_bytes: int = 0
+    if self.enabled:
+      os.makedirs(self.cache_dir, exist_ok=True)
+      self._refresh_disk_usage()
+
+  @property
+  def enabled(self) -> bool: return bool(self.cache_dir) and self.max_bytes > 0
+
+  @property
+  def total_bytes(self) -> int:
+    with self._lock: return self._disk_bytes
+
+  @property
+  def num_entries(self) -> int:
+    with self._lock: return self._disk_entries
+
+  def entry_key(self, tokens:Sequence[int]) -> str:
+    h = hashlib.sha256()
+    h.update(self.fingerprint.encode("utf-8"))
+    h.update(b"\x00")
+    arr = array.array("q", tokens)
+    if sys.byteorder != "little": arr.byteswap()
+    h.update(arr.tobytes())
+    return h.hexdigest()[:32]
+
+  def entry_path(self, tokens:Sequence[int]) -> str:
+    return os.path.join(self.cache_dir, f"{self.entry_key(tokens)}{DISK_CACHE_EXT}")
+
+  def is_eligible(self, entry:RamPrefixEntry) -> bool:
+    if not self.enabled or entry.persisted or entry.media_spans: return False
+    if not self.cache_disk_all and not entry.pinned: return False
+    if len(entry.tokens) < self.min_tokens: return False
+    if entry.hits < self.min_hits: return False
+    if entry.nbytes <= 0 or entry.nbytes > self.max_bytes: return False
+    return True
+
+  def _warn(self, msg:str) -> None:
+    try: self._warn_fn(msg)
+    except Exception: pass
+
+  def _unlink_safe(self, path:str) -> bool:
+    try:
+      os.unlink(path)
+      return True
+    except FileNotFoundError: return False
+    except OSError: return False
+
+  def _iter_cache_files(self) -> list[tuple[str, str, int, float]]:
+    """Returns `(name, full_path, size_bytes, mtime)` for all `.kvcache` files in `cache_dir`."""
+    out: list[tuple[str, str, int, float]] = []
+    if not os.path.isdir(self.cache_dir): return out
+    try:
+      with os.scandir(self.cache_dir) as it:
+        for de in it:
+          if not de.name.endswith(DISK_CACHE_EXT) or not de.is_file(): continue
+          try:
+            st = de.stat()
+            out.append((de.name, de.path, int(st.st_size), float(st.st_mtime)))
+          except OSError: continue
+    except OSError: pass
+    return out
+
+  def _cleanup_stale_temps(self) -> None:
+    if not os.path.isdir(self.cache_dir): return
+    tmp_suffix = DISK_CACHE_EXT + ".tmp"
+    try:
+      with os.scandir(self.cache_dir) as it:
+        for de in it:
+          if de.name.endswith(tmp_suffix) and de.is_file():
+            self._unlink_safe(de.path)
+    except OSError: pass
+
+  def _refresh_disk_usage(self) -> tuple[int, int]:
+    files = self._iter_cache_files()
+    n = len(files)
+    total = sum(sz for _, _, sz, _ in files)
+    with self._lock:
+      self._disk_entries = n
+      self._disk_bytes = total
+    return n, total
+
+  def prune_expired(self, now:float|None=None) -> int:
+    """Deletes `.kvcache` files whose `mtime` is older than `ttl_days`."""
+    if not self.enabled or self.ttl_seconds <= 0.0: return 0
+    cur_t = time.time() if now is None else float(now)
+    cutoff = cur_t - self.ttl_seconds
+    pruned = 0
+    for _, path, _, mtime in self._iter_cache_files():
+      if mtime < cutoff and self._unlink_safe(path):
+        pruned += 1
+    if pruned > 0:
+      with self._lock: self.expired += pruned
+      self._refresh_disk_usage()
+    return pruned
+
+  def touch(self, tokens:Sequence[int]) -> bool:
+    """Updates file `mtime` on disk so active system prompts stay fresh against TTL expiry and LRU eviction."""
+    if not self.enabled: return False
+    path = self.entry_path(tokens)
+    try:
+      os.utime(path, None)
+      return True
+    except OSError: return False
+
+  @staticmethod
+  def _validate_shapes(shapes:Any) -> tuple[list[list[int]], int]:
+    if not isinstance(shapes, list): raise _CorruptCacheFile("invalid blob shapes")
+    out: list[list[int]] = []
+    total = 0
+    for row in shapes:
+      if not isinstance(row, list): raise _CorruptCacheFile("invalid blob shape row")
+      r_out: list[int] = []
+      for sz in row:
+        if not isinstance(sz, int) or isinstance(sz, bool) or sz < 0: raise _CorruptCacheFile("invalid blob size")
+        r_out.append(sz)
+        total += sz
+      out.append(r_out)
+    return out, total
+
+  def _read_header(self, f:Any, file_size:int) -> tuple[dict[str, Any], int]:
+    hdr = f.read(_DISK_HEADER_STRUCT.size)
+    if len(hdr) != _DISK_HEADER_STRUCT.size: raise _CorruptCacheFile("truncated header")
+    magic, ver, meta_len = _DISK_HEADER_STRUCT.unpack(hdr)
+    if magic != DISK_CACHE_MAGIC: raise _CorruptCacheFile(f"bad magic {magic!r}")
+    if ver != DISK_CACHE_VERSION: raise _CorruptCacheFile(f"unsupported version {ver}")
+    if meta_len == 0 or meta_len > _MAX_DISK_META_BYTES: raise _CorruptCacheFile(f"invalid metadata length {meta_len}")
+    if _DISK_HEADER_STRUCT.size + meta_len > file_size: raise _CorruptCacheFile("truncated metadata")
+    raw_meta = f.read(meta_len)
+    if len(raw_meta) != meta_len: raise _CorruptCacheFile("short metadata read")
+    try: meta = json.loads(raw_meta.decode("utf-8"))
+    except Exception as e: raise _CorruptCacheFile(f"invalid JSON metadata: {e}") from e
+    if not isinstance(meta, dict): raise _CorruptCacheFile("metadata is not a JSON object")
+    fp = meta.get("fingerprint")
+    toks = meta.get("tokens")
+    n_pages = meta.get("n_pages")
+    data_bytes = meta.get("data_bytes")
+    data_sha = meta.get("data_sha256")
+    if not isinstance(fp, str) or not fp: raise _CorruptCacheFile("missing fingerprint")
+    if not isinstance(toks, list) or not toks or not all(isinstance(t, int) and not isinstance(t, bool) for t in toks):
+      raise _CorruptCacheFile("invalid tokens")
+    if not isinstance(n_pages, int) or isinstance(n_pages, bool) or n_pages < 0: raise _CorruptCacheFile("invalid n_pages")
+    if not isinstance(data_bytes, int) or isinstance(data_bytes, bool) or data_bytes < 0: raise _CorruptCacheFile("invalid data_bytes")
+    if not isinstance(data_sha, str) or len(data_sha) != 64: raise _CorruptCacheFile("invalid data_sha256")
+    _, kv_sum = self._validate_shapes(meta.get("kv_shapes"))
+    _, rec_sum = self._validate_shapes(meta.get("rec_shapes"))
+    if kv_sum + rec_sum != data_bytes: raise _CorruptCacheFile("blob shape sum != data_bytes")
+    expected_file_size = _DISK_HEADER_STRUCT.size + meta_len + data_bytes
+    if file_size != expected_file_size:
+      raise _CorruptCacheFile(f"file size mismatch: {file_size} != {expected_file_size}")
+    return meta, _DISK_HEADER_STRUCT.size + meta_len
+
+  def _peek_fingerprint(self, path:str, file_size:int) -> str|None:
+    try:
+      with open(path, "rb") as f:
+        meta, _ = self._read_header(f, file_size)
+        return str(meta["fingerprint"])
+    except Exception:
+      return None
+
+  def _load_entry_if_matching(self, path:str, file_size:int, *, max_entry_bytes:int|None=None) -> tuple[str, RamPrefixEntry|None]:
+    """Returns `(status, entry)` where status is `'loaded'`, `'mismatch'`, `'over_cap'`, or `'corrupt'`."""
+    try:
+      with open(path, "rb") as f:
+        meta, _ = self._read_header(f, file_size)
+        if meta["fingerprint"] != self.fingerprint:
+          return "mismatch", None
+        data_bytes = int(meta["data_bytes"])
+        if max_entry_bytes is not None and data_bytes > max_entry_bytes:
+          return "over_cap", None
+        buf = bytearray(data_bytes)
+        got = f.readinto(buf) if data_bytes > 0 else 0
+        if got != data_bytes: raise _CorruptCacheFile(f"short payload read: {got} != {data_bytes}")
+        if hashlib.sha256(buf).hexdigest() != meta["data_sha256"]:
+          raise _CorruptCacheFile("payload SHA-256 mismatch")
+        mv = memoryview(buf)
+        off = 0
+        kv_blobs: list[list[memoryview]] = []
+        for row in meta["kv_shapes"]:
+          r_blobs: list[memoryview] = []
+          for sz in row:
+            r_blobs.append(mv[off:off + sz])
+            off += sz
+          kv_blobs.append(r_blobs)
+        rec_blobs: list[list[memoryview]] = []
+        for row in meta["rec_shapes"]:
+          r_blobs = []
+          for sz in row:
+            r_blobs.append(mv[off:off + sz])
+            off += sz
+          rec_blobs.append(r_blobs)
+        entry = RamPrefixEntry(
+          tokens=tuple(meta["tokens"]),
+          media_spans=(),
+          n_pages=int(meta["n_pages"]),
+          kv_blobs=kv_blobs,
+          rec_blobs=rec_blobs,
+          nbytes=data_bytes,
+          pinned=True,
+          hits=max(self.min_hits, 2),
+          persisted=True,
+        )
+        return "loaded", entry
+    except _CorruptCacheFile as e:
+      self._unlink_safe(path)
+      self._warn(f"warning: removed corrupt disk prefix cache file {path} ({e})")
+      return "corrupt", None
+    except OSError as e:
+      self._warn(f"warning: failed reading disk prefix cache file {path} ({e})")
+      return "corrupt", None
+
+  def preload_into(self, ram_cache:RamPrefixCache, *, max_preload_bytes:int|None=None) -> tuple[int, int, int, int]:
+    """Preloads matching non-expired entries (MRU first) into `ram_cache` up to `min(ram_cache.max_bytes // 2, self.max_bytes)`.
+    Returns `(loaded_count, matching_count, loaded_bytes, pruned_expired_count)`."""
+    if not self.enabled: return 0, 0, 0, 0
+    os.makedirs(self.cache_dir, exist_ok=True)
+    self._cleanup_stale_temps()
+    pruned = self.prune_expired()
+    cap = min(ram_cache.max_bytes // 2, self.max_bytes)
+    if max_preload_bytes is not None: cap = min(cap, max(0, int(max_preload_bytes)))
+    files = sorted(self._iter_cache_files(), key=lambda x: x[3], reverse=True)
+    matching = 0
+    selected_bytes = 0
+    selected: list[tuple[str, RamPrefixEntry]] = []
+    for _, path, sz, _ in files:
+      remaining = max(0, cap - selected_bytes) if ram_cache.enabled and cap > 0 else 0
+      status, entry = self._load_entry_if_matching(path, sz, max_entry_bytes=remaining)
+      if status == "mismatch" or status == "corrupt": continue
+      matching += 1
+      if status == "loaded" and entry is not None and ram_cache.enabled and selected_bytes + entry.nbytes <= cap:
+        selected.append((path, entry))
+        selected_bytes += entry.nbytes
+    # Insert oldest-selected first so the most-recently-used entry ends up at the MRU end of RamPrefixCache.
+    loaded = 0
+    loaded_bytes = 0
+    for path, entry in reversed(selected):
+      if ram_cache.put(entry, count_save=False):
+        loaded += 1
+        loaded_bytes += entry.nbytes
+        try: os.utime(path, None)
+        except OSError: pass
+    with self._lock: self.loaded = loaded
+    self._refresh_disk_usage()
+    return loaded, matching, loaded_bytes, pruned
+
+  def _enforce_quota(self, needed_bytes:int, *, exclude_name:str="") -> bool:
+    if needed_bytes > self.max_bytes: return False
+    self.prune_expired()
+    files = [f for f in self._iter_cache_files() if f[0] != exclude_name]
+    total = sum(sz for _, _, sz, _ in files)
+    if total + needed_bytes <= self.max_bytes: return True
+    # Prefer evicting mismatched-fingerprint (or corrupt) files first, then oldest-mtime matching files.
+    classified: list[tuple[int, float, str, int]] = []
+    for _, path, sz, mtime in files:
+      fp = self._peek_fingerprint(path, sz)
+      priority = 0 if fp != self.fingerprint else 1
+      classified.append((priority, mtime, path, sz))
+    classified.sort(key=lambda x: (x[0], x[1]))
+    evicted = 0
+    for _, _, path, sz in classified:
+      if total + needed_bytes <= self.max_bytes: break
+      if self._unlink_safe(path):
+        total -= sz
+        evicted += 1
+    if evicted > 0:
+      with self._lock: self.evictions += evicted
+      self._refresh_disk_usage()
+    return total + needed_bytes <= self.max_bytes
+
+  def _write_entry_sync(self, key:str, entry:RamPrefixEntry) -> bool:
+    if not self.enabled: return False
+    os.makedirs(self.cache_dir, exist_ok=True)
+    kv_views: list[list[memoryview]] = [[memoryview(mv).cast("B") for mv in row] for row in entry.kv_blobs]
+    rec_views: list[list[memoryview]] = [[memoryview(mv).cast("B") for mv in row] for row in entry.rec_blobs]
+    kv_shapes = [[mv.nbytes for mv in row] for row in kv_views]
+    rec_shapes = [[mv.nbytes for mv in row] for row in rec_views]
+    h = hashlib.sha256()
+    data_bytes = 0
+    for row in kv_views:
+      for mv in row:
+        if mv.nbytes: h.update(mv)
+        data_bytes += mv.nbytes
+    for row in rec_views:
+      for mv in row:
+        if mv.nbytes: h.update(mv)
+        data_bytes += mv.nbytes
+    meta = {
+      "version": DISK_CACHE_VERSION,
+      "fingerprint": self.fingerprint,
+      "tokens": list(entry.tokens),
+      "n_pages": int(entry.n_pages),
+      "pinned": bool(entry.pinned),
+      "kv_shapes": kv_shapes,
+      "rec_shapes": rec_shapes,
+      "data_bytes": data_bytes,
+      "data_sha256": h.hexdigest(),
+      "last_used": time.time(),
+    }
+    meta_bytes = json.dumps(meta, separators=(",", ":")).encode("utf-8")
+    est_size = _DISK_HEADER_STRUCT.size + len(meta_bytes) + data_bytes
+    final_name = f"{key}{DISK_CACHE_EXT}"
+    if not self._enforce_quota(est_size, exclude_name=final_name):
+      return False
+    final_path = os.path.join(self.cache_dir, final_name)
+    tmp_path = os.path.join(self.cache_dir, f"{final_name}.tmp")
+    try:
+      with open(tmp_path, "wb") as f:
+        f.write(_DISK_HEADER_STRUCT.pack(DISK_CACHE_MAGIC, DISK_CACHE_VERSION, len(meta_bytes)))
+        f.write(meta_bytes)
+        for row in kv_views:
+          for mv in row:
+            if mv.nbytes: f.write(mv)
+        for row in rec_views:
+          for mv in row:
+            if mv.nbytes: f.write(mv)
+        f.flush()
+        os.fsync(f.fileno())
+      os.replace(tmp_path, final_path)
+    except Exception as e:
+      self._unlink_safe(tmp_path)
+      entry.persisted = False
+      self._warn(f"warning: failed writing disk prefix cache file {final_path} ({e})")
+      return False
+    with self._lock: self.saves += 1
+    self._refresh_disk_usage()
+    return True
+
+  def _writer_loop(self) -> None:
+    while True:
+      item = self._write_q.get()
+      if item is None:
+        self._write_q.task_done()
+        return
+      key, entry = item
+      try:
+        self._write_entry_sync(key, entry)
+      finally:
+        with self._lock: self._pending_keys.discard(key)
+        self._write_q.task_done()
+
+  def _ensure_writer_locked(self) -> None:
+    if self._writer_thread is None or not self._writer_thread.is_alive():
+      self._writer_thread = threading.Thread(target=self._writer_loop, daemon=True, name="DiskPrefixStoreWriter")
+      self._writer_thread.start()
+
+  def enqueue_save(self, entry:RamPrefixEntry) -> bool:
+    """Asynchronously enqueues `entry` for crash-safe atomic disk write (0 ms caller latency)."""
+    if not self.enabled or entry.nbytes > self.max_bytes: return False
+    key = self.entry_key(entry.tokens)
+    with self._lock:
+      if self._closed or key in self._pending_keys: return False
+      self._pending_keys.add(key)
+      self._ensure_writer_locked()
+    entry.persisted = True
+    self._write_q.put_nowait((key, entry))
+    return True
+
+  def flush(self, timeout:float|None=None) -> bool:
+    """Blocks until all queued async disk writes have completed (returns False if timeout elapsed)."""
+    if self._writer_thread is None: return True
+    if timeout is None:
+      self._write_q.join()
+      return True
+    deadline = time.monotonic() + timeout
+    with self._write_q.all_tasks_done:
+      while self._write_q.unfinished_tasks:
+        rem = deadline - time.monotonic()
+        if rem <= 0: return False
+        self._write_q.all_tasks_done.wait(rem)
+    return True
+
+  def close(self, timeout:float|None=5.0) -> None:
+    """Flushes pending writes and stops the background writer thread cleanly."""
+    with self._lock:
+      if self._closed: return
+      self._closed = True
+      th = self._writer_thread
+    if th is not None and th.is_alive():
+      self._write_q.put(None)
+      th.join(timeout)
+
+  def stats(self) -> dict[str, int]:
+    with self._lock:
+      return {
+        "disk_cache_entries": self._disk_entries,
+        "disk_cache_bytes": self._disk_bytes,
+        "disk_cache_loaded": self.loaded,
+        "disk_cache_saves": self.saves,
+        "disk_cache_evictions": self.evictions,
+        "disk_cache_expired": self.expired,
+      }
+
 
 class RamPrefixCache:
   """Bounded host-RAM LRU prefix cache for idle slots and shared system prompts (stdlib only)."""
-  def __init__(self, max_bytes:int=0):
+  def __init__(self, max_bytes:int=0, *, disk_store:DiskPrefixStore|None=None):
     if max_bytes < 0: raise ValueError(f"max_bytes must be nonnegative, got {max_bytes}")
     self.max_bytes: int = int(max_bytes)
+    self.disk_store: DiskPrefixStore|None = disk_store
     self._entries: OrderedDict[tuple[tuple[int, ...], tuple[Any, ...]], RamPrefixEntry] = OrderedDict()
     self._total_bytes: int = 0
     self.hits: int = 0
@@ -264,9 +703,37 @@ class RamPrefixCache:
   def touch_entry(self, entry:RamPrefixEntry) -> bool:
     return self.touch(entry.tokens, entry.media_spans)
 
+  def _maybe_persist(self, entry:RamPrefixEntry) -> bool:
+    if self.disk_store is None or not self.disk_store.is_eligible(entry): return False
+    return self.disk_store.enqueue_save(entry)
+
+  def _on_entry_reuse(self, entry:RamPrefixEntry) -> None:
+    if self.disk_store is None or not self.disk_store.enabled: return
+    if entry.persisted:
+      self.disk_store.touch(entry.tokens)
+    else:
+      self._maybe_persist(entry)
+
   def record_hit(self, entry:RamPrefixEntry) -> None:
     self.hits += 1
-    self.touch_entry(entry)
+    key = self._key(entry.tokens, entry.media_spans)
+    cur = self._entries.get(key)
+    target = cur if cur is not None else entry
+    target.hits += 1
+    if cur is not None: self._entries.move_to_end(key)
+    self._on_entry_reuse(target)
+
+  def mark_reused(self, tokens:Sequence[int], media_spans:tuple[Any, ...]=(), *, pin:bool=False) -> bool:
+    """Marks an already-cached prefix as reused (e.g. VRAM hit matching system_prefix_len) for 2-hit disk admission."""
+    if not self.enabled: return False
+    key = self._key(tokens, media_spans)
+    cur = self._entries.get(key)
+    if cur is None: return False
+    if pin and not cur.pinned: cur.pinned = True
+    cur.hits += 1
+    self._entries.move_to_end(key)
+    self._on_entry_reuse(cur)
+    return True
 
   def evict_for(self, needed_bytes:int, *, allow_pinned:bool=False) -> bool:
     """Evicts LRU entries (unpinned first) so `total_bytes + needed_bytes <= max_bytes`. Returns True if room is available."""
@@ -291,7 +758,7 @@ class RamPrefixCache:
         self.evictions += 1
     return self._total_bytes + needed_bytes <= self.max_bytes
 
-  def put(self, entry:RamPrefixEntry) -> bool:
+  def put(self, entry:RamPrefixEntry, *, count_save:bool=True) -> bool:
     """Inserts or updates `entry` under strict byte budget with LRU eviction. Returns True if cached."""
     if not self.enabled: return False
     if entry.nbytes < 0: raise ValueError(f"entry.nbytes must be nonnegative, got {entry.nbytes}")
@@ -301,6 +768,8 @@ class RamPrefixCache:
     key = self._key(entry.tokens, entry.media_spans)
     old = self._entries.get(key)
     pinned = entry.pinned or (old.pinned if old is not None else False)
+    hits = max(entry.hits if entry.hits > 0 else 1, old.hits if old is not None else 0)
+    persisted = entry.persisted or (old.persisted if old is not None else False)
     if old is not None:
       del self._entries[key]
       self._total_bytes -= old.nbytes
@@ -309,11 +778,13 @@ class RamPrefixCache:
         self._entries[key] = old
         self._total_bytes += old.nbytes
       return False
-    if pinned != entry.pinned:
-      entry = RamPrefixEntry(entry.tokens, entry.media_spans, entry.n_pages, entry.kv_blobs, entry.rec_blobs, entry.nbytes, pinned=pinned)
+    if pinned != entry.pinned or hits != entry.hits or persisted != entry.persisted:
+      entry = RamPrefixEntry(entry.tokens, entry.media_spans, entry.n_pages, entry.kv_blobs, entry.rec_blobs,
+                             entry.nbytes, pinned=pinned, hits=hits, persisted=persisted)
     self._entries[key] = entry
     self._total_bytes += entry.nbytes
-    self.saves += 1
+    if count_save: self.saves += 1
+    self._maybe_persist(entry)
     return True
 
   def find_longest_match(self, history:Sequence[int], media_spans:tuple[Any, ...]=(), *,
@@ -364,7 +835,7 @@ class RamPrefixCache:
     self._total_bytes = 0
 
   def stats(self) -> dict[str, int]:
-    return {
+    d = {
       "ram_cache_max_bytes": self.max_bytes,
       "ram_cache_bytes": self._total_bytes,
       "ram_cache_entries": len(self._entries),
@@ -373,3 +844,11 @@ class RamPrefixCache:
       "ram_cache_evictions": self.evictions,
       "ram_cache_skipped_oversize": self.skipped_oversize,
     }
+    if self.disk_store is not None:
+      d.update(self.disk_store.stats())
+    else:
+      d.update({
+        "disk_cache_entries": 0, "disk_cache_bytes": 0, "disk_cache_loaded": 0,
+        "disk_cache_saves": 0, "disk_cache_evictions": 0, "disk_cache_expired": 0,
+      })
+    return d

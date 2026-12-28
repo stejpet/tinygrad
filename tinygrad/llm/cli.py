@@ -448,9 +448,10 @@ def _coerce_config_defaults(cfg:dict[str, Any], valid_dests:set[str]) -> tuple[d
     elif k == "jit": defaults[k] = pathlib.Path(v) if v is not None else None
     elif k == "chat_template_kwargs": defaults[k] = json.dumps(v) if isinstance(v, dict) else str(v)
     elif k in ("warmup", "no_chat_template"): defaults[k] = bool(v)
-    elif k in ("max_context", "shard", "draft_tokens", "mtp", "top_k", "predict", "parallel", "cache_ram", "image_min_tokens", "image_max_tokens"):
+    elif k in ("max_context", "shard", "draft_tokens", "mtp", "top_k", "predict", "parallel", "cache_ram", "cache_disk_mb",
+               "image_min_tokens", "image_max_tokens"):
       defaults[k] = int(v) if v is not None else None
-    elif k in ("temp", "top_p", "min_p"): defaults[k] = float(v)
+    elif k in ("temp", "top_p", "min_p", "cache_disk_ttl_days"): defaults[k] = float(v)
     elif k == "kv_quant":
       if v is not None and v not in ("f16", "q8_0"): raise ValueError(f"invalid kv_quant config value: {v!r}")
       defaults[k] = v
@@ -493,6 +494,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
                       help="Number of parallel request slots for continuous batching (default 1)")
   parser.add_argument("--cache_ram", "--cache-ram", dest="cache_ram", type=int, default=None,
                       help="Host RAM budget in MiB for idle-slot & system-prompt prefix caching (0=off; defaults to CACHE_RAM_MB)")
+  parser.add_argument("--cache_dir", "--cache-dir", dest="cache_dir", default=None, metavar="PATH",
+                      help="Directory for persistent on-disk system-prompt prefix cache across restarts (supports ~; disabled if unset)")
+  parser.add_argument("--cache_disk_mb", "--cache-disk-mb", dest="cache_disk_mb", type=int, default=4096,
+                      help="Disk quota in MiB for persistent prefix cache (default 4096)")
+  parser.add_argument("--cache_disk_ttl_days", "--cache-disk-ttl-days", dest="cache_disk_ttl_days", type=float, default=14.0,
+                      help="Automatically expire unused on-disk prefix cache entries after N days (default 14.0; 0 disables)")
   parser.add_argument("--mmproj", default=None, metavar="PATH",
                       help="Multimodal vision projector GGUF file (e.g. mmproj-F16.gguf)")
   parser.add_argument("--image-min-tokens", dest="image_min_tokens", type=int, default=1024,
@@ -527,6 +534,8 @@ def main():
   args = parse_args()
   if args.parallel < 1: parser.error("--parallel/-np must be at least 1")
   if args.cache_ram is not None and args.cache_ram < 0: parser.error("--cache_ram must be >= 0")
+  if args.cache_disk_mb < 0: parser.error("--cache_disk_mb must be >= 0")
+  if args.cache_disk_ttl_days < 0: parser.error("--cache_disk_ttl_days must be >= 0")
   chat_template_kwargs: dict[str, Any] = {}
   if args.chat_template_kwargs:
     chat_template_kwargs = json.loads(args.chat_template_kwargs)
@@ -624,10 +633,14 @@ def main():
 
   # start server
   if args.serve:
+    model._model_path = str(path)
+    model._lora_specs = loras
     LLMServer((args.host, args.serve), model, model_name, tok, template,
               default_temp=args.temp, default_top_p=args.top_p, default_top_k=args.top_k, default_min_p=args.min_p,
               default_max_tokens=args.predict, api_key=args.api_key, chat_template_kwargs=chat_template_kwargs,
-              n_slots=args.parallel, mmproj=mmproj, cache_ram_mb=args.cache_ram).serve_forever()
+              n_slots=args.parallel, mmproj=mmproj, cache_ram_mb=args.cache_ram,
+              cache_dir=args.cache_dir, cache_disk_mb=args.cache_disk_mb,
+              cache_disk_ttl_days=args.cache_disk_ttl_days, model_path=str(path), lora_specs=loras).serve_forever()
 
   # do benchmark
   if args.benchmark is not None:

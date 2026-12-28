@@ -175,5 +175,52 @@ lora = ["/loras/a.gguf", "/loras/b.gguf"]
         parse_args(["--config", str(p_bad)], reexec=False)
 
 
+  def test_disk_cache_cli_and_toml(self):
+    # Defaults
+    d = parse_args([], reexec=False)
+    self.assertIsNone(d.cache_dir)
+    self.assertEqual(d.cache_disk_mb, 4096)
+    self.assertEqual(d.cache_disk_ttl_days, 14.0)
+
+    # CLI flags (both underscore and hyphen variants)
+    a1 = parse_args(["--cache_dir", "~/kv-cache", "--cache_disk_mb", "2048", "--cache_disk_ttl_days", "7.5"], reexec=False)
+    self.assertEqual(a1.cache_dir, "~/kv-cache")
+    self.assertEqual(a1.cache_disk_mb, 2048)
+    self.assertEqual(a1.cache_disk_ttl_days, 7.5)
+
+    a2 = parse_args(["--cache-dir", "/tmp/kvc", "--cache-disk-mb", "1024", "--cache-disk-ttl-days", "0"], reexec=False)
+    self.assertEqual(a2.cache_dir, "/tmp/kvc")
+    self.assertEqual(a2.cache_disk_mb, 1024)
+    self.assertEqual(a2.cache_disk_ttl_days, 0.0)
+
+    # TOML config + CLI override
+    with tempfile.TemporaryDirectory() as td:
+      p1 = self._write(td, "disk.toml", """
+cache_dir = "~/.cache/tg-kv"
+cache_disk_mb = 8192
+cache_disk_ttl_days = 30
+""")
+      t1 = parse_args(["--config", str(p1)], reexec=False)
+      self.assertEqual(t1.cache_dir, "~/.cache/tg-kv")
+      self.assertEqual(t1.cache_disk_mb, 8192)
+      self.assertEqual(t1.cache_disk_ttl_days, 30.0)
+
+      # Hyphen keys in TOML + CLI override
+      p2 = self._write(td, "disk2.toml", """
+cache-dir = "/var/tmp/tg-kv"
+cache-disk-mb = 512
+cache-disk-ttl-days = 3.5
+""")
+      t2 = parse_args(["--config", str(p2), "--cache_disk_mb", "1024", "--cache_disk_ttl_days", "0"], reexec=False)
+      self.assertEqual(t2.cache_dir, "/var/tmp/tg-kv")
+      self.assertEqual(t2.cache_disk_mb, 1024)
+      self.assertEqual(t2.cache_disk_ttl_days, 0.0)
+
+      # Misplaced under [env] is rejected
+      p_bad = self._write(td, "bad_disk.toml", "[env]\ncache_dir = \"/tmp/x\"\n")
+      with self.assertRaises(ValueError):
+        parse_args(["--config", str(p_bad)], reexec=False)
+
+
 if __name__ == "__main__":
   unittest.main()

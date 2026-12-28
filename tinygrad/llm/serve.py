@@ -792,7 +792,9 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
                default_temp:float=0.0, default_top_p:float=1.0, default_top_k:int=0, default_min_p:float=0.0,
                default_max_tokens:int|None=None, api_key:str|None=None, chat_template_kwargs:dict[str, typing.Any]|None=None,
                n_slots:int|None=None, prefill_chunk:int|None=None, decode_burst:int|None=None,
-               mmproj:Qwen3VLVisionEncoder|None=None, image_pad_id:int|None=None, cache_ram_mb:int|None=None):
+               mmproj:Qwen3VLVisionEncoder|None=None, image_pad_id:int|None=None, cache_ram_mb:int|None=None,
+               cache_dir:str|os.PathLike[str]|None=None, cache_disk_mb:int=4096, cache_disk_ttl_days:float=14.0,
+               model_path:str|os.PathLike[str]|None=None, lora_specs:typing.Sequence[typing.Any]|None=None):
     self.model, self.model_name, self.tok, self.template = model, model_name, tok, template
     self.default_temp, self.default_top_p, self.default_top_k, self.default_min_p = default_temp, default_top_p, default_top_k, default_min_p
     self.default_max_tokens = default_max_tokens
@@ -813,7 +815,17 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     self.created = int(time.time())
     self.system_fingerprint = f"fp_tinygrad_{self.created}"
     self.sse_ping_interval = float(os.environ.get("SSE_PING_INTERVAL", "15.0"))
-    ram_mb = int(getenv("CACHE_RAM_MB", 0)) if cache_ram_mb is None else max(0, int(cache_ram_mb))
+    self.cache_dir: str|None = os.path.expanduser(os.fspath(cache_dir)) if cache_dir else None
+    self.cache_disk_bytes: int = max(0, int(cache_disk_mb)) * 1024 * 1024 if self.cache_dir is not None else 0
+    self.cache_disk_ttl_days: float = max(0.0, float(cache_disk_ttl_days))
+    self.model_path: str|None = os.fspath(model_path) if model_path is not None else getattr(model, "_model_path", None)
+    self.lora_specs = lora_specs if lora_specs is not None else getattr(model, "_lora_specs", None)
+    if cache_ram_mb is None:
+      if "CACHE_RAM_MB" in os.environ: ram_mb = max(0, int(os.environ["CACHE_RAM_MB"]))
+      elif self.cache_dir is not None and self.cache_disk_bytes > 0: ram_mb = 2048
+      else: ram_mb = 0
+    else:
+      ram_mb = max(0, int(cache_ram_mb))
     self.cache_ram_bytes: int = ram_mb * 1024 * 1024
     self._adapter: typing.Any = None
     self._slot_busy = [False] * self.n_slots
@@ -826,12 +838,31 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     return {
       "ram_cache_max_bytes": self.cache_ram_bytes, "ram_cache_bytes": 0, "ram_cache_entries": 0,
       "ram_cache_hits": 0, "ram_cache_saves": 0, "ram_cache_evictions": 0, "ram_cache_skipped_oversize": 0,
+      "disk_cache_entries": 0, "disk_cache_bytes": 0, "disk_cache_loaded": 0,
+      "disk_cache_saves": 0, "disk_cache_evictions": 0, "disk_cache_expired": 0,
     }
 
+  def _ensure_parallel_adapter(self) -> typing.Any:
+    if self._adapter is not None: return self._adapter
+    adapter = (self.model if (hasattr(self.model, "attach") and hasattr(self.model, "decode"))
+               else RunnerAdapter(self.model, ram_cache_bytes=self.cache_ram_bytes,
+                                  disk_cache_dir=self.cache_dir, disk_cache_bytes=self.cache_disk_bytes,
+                                  disk_cache_ttl_days=self.cache_disk_ttl_days,
+                                  model_path=self.model_path, lora_specs=self.lora_specs))
+    self._adapter = adapter
+    if getattr(adapter, "disk_store", None) is not None and getattr(adapter, "disk_preload_summary", None) is not None:
+      loaded, matching, loaded_bytes, pruned = adapter.disk_preload_summary
+      pruned_s = f" (pruned {pruned} expired)" if pruned > 0 else ""
+      stderr_log(f"*** disk prefix cache: loaded {loaded}/{matching} system prompts "
+                 f"({loaded_bytes / (1024 * 1024):.1f} MB) from {adapter.disk_store.cache_dir}{pruned_s}\n")
+    return adapter
+
   def serve_forever(self, poll_interval:float=0.5):
+    use_parallel = self.n_slots > 1 or (self.cache_ram_bytes > 0 and isinstance(self.model, LLMRunner))
+    if use_parallel: self._ensure_parallel_adapter()
     # inference runs on the caller's thread: BEAM with PARALLEL=0 uses SIGALRM, which only works on the main thread
     threading.Thread(target=super().serve_forever, args=(poll_interval,), daemon=True, name="HTTPServer").start()
-    if self.n_slots > 1 or (self.cache_ram_bytes > 0 and isinstance(self.model, LLMRunner)):
+    if use_parallel:
       self._serve_parallel()
       return
     while (req := self.waiting.get()) is not None:
@@ -847,9 +878,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       req.out.put(None)
 
   def _serve_parallel(self):
-    adapter = (self.model if (hasattr(self.model, "attach") and hasattr(self.model, "decode"))
-               else RunnerAdapter(self.model, ram_cache_bytes=self.cache_ram_bytes))
-    self._adapter = adapter
+    adapter = self._ensure_parallel_adapter()
     pf_chunk = self.prefill_chunk if self._explicit_prefill_chunk is not None else int(getattr(adapter, "prefill_chunk", self.prefill_chunk))
     dec_pf_chunk = (int(os.environ["SCHED_DECODE_PREFILL_CHUNK"]) if "SCHED_DECODE_PREFILL_CHUNK" in os.environ
                     else getattr(adapter, "decode_prefill_chunk", None))
@@ -984,6 +1013,8 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       tracked.pop(req, None)
     for req in [*media_queue, *deferred_text]:
       req.out.put(None)
+    if getattr(adapter, "disk_store", None) is not None:
+      adapter.disk_store.close()
 
   def shutdown(self):
     # a request queued after the sentinel is never picked up, so its handler thread waits forever. fine since handlers are daemon threads

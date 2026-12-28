@@ -1,8 +1,8 @@
 from __future__ import annotations
 import sys
-import array, contextlib, itertools, math, random, time
+import array, contextlib, itertools, math, os, random, time
 from dataclasses import dataclass, field
-from typing import Callable, Sequence
+from typing import Any, Callable, Sequence
 import numpy as np
 from tinygrad import Device, Tensor, UOp, dtypes
 from tinygrad.device import Buffer, BufferSpec
@@ -11,7 +11,8 @@ from tinygrad.engine.realize import link_linear
 from tinygrad.helpers import Context, ContextVar, getenv
 from tinygrad.nn.state import get_state_dict
 from tinygrad.uop.ops import Ops
-from tinygrad.llm.kv_pool import KVCacheSliceSpec, PageManager, RamPrefixCache, RamPrefixEntry, coalesce_page_runs
+from tinygrad.llm.kv_pool import (DiskPrefixStore, KVCacheSliceSpec, PageManager, RamPrefixCache, RamPrefixEntry,
+                                    coalesce_page_runs, compute_disk_cache_fingerprint)
 from tinygrad.llm.scheduler import Request as SchedulerRequest, StepResult
 
 PIPE_OVERLAP = ContextVar("PIPE_OVERLAP", 1)
@@ -1833,9 +1834,83 @@ class _SlotLease:
   mtp_drafts: int = 0
   mtp_accepted: int = 0
 
+def _path_identity(path:str|os.PathLike[str]|None) -> tuple[str, int]:
+  if not path: return ("", 0)
+  p_str = os.path.expanduser(os.fspath(path))
+  base = os.path.basename(p_str.rstrip("/\\")) or p_str
+  try:
+    if os.path.isfile(p_str): return (base, int(os.path.getsize(p_str)))
+    if os.path.isdir(p_str):
+      return (base, sum(int(de.stat().st_size) for de in os.scandir(p_str) if de.is_file()))
+  except OSError: pass
+  return (base, 0)
+
+def _lora_identity(lora_specs:Sequence[Any]|None, weights:dict[str, Tensor]|None=None) -> list[Any]:
+  out: list[Any] = []
+  if lora_specs:
+    for item in lora_specs:
+      if isinstance(item, (tuple, list)) and len(item) >= 2:
+        src, scale = item[0], float(item[1])
+        if isinstance(src, (str, os.PathLike)):
+          base, sz = _path_identity(src)
+          out.append([base, sz, round(scale, 8)])
+        elif isinstance(src, Tensor):
+          out.append(["tensor", [int(x) for x in src.shape], str(src.dtype), round(scale, 8)])
+        else:
+          out.append([str(src), 0, round(scale, 8)])
+      else:
+        out.append([str(item)])
+  if isinstance(weights, dict):
+    for k in sorted(k for k in weights if k.startswith("__lora__.")):
+      t = weights[k]
+      out.append(["weight", k, [int(x) for x in t.shape], str(t.dtype)])
+  out.sort(key=str)
+  return out
+
+def _runner_disk_fingerprint(runner:LLMRunner, kv_specs:Sequence[KVCacheSliceSpec], rec_states:Sequence[Tensor], *,
+                             model_path:str|os.PathLike[str]|None=None, lora_specs:Sequence[Any]|None=None) -> str:
+  sr0 = runner.slot_runners[0]
+  mp = model_path if model_path is not None else getattr(runner, "_model_path", None)
+  ls = lora_specs if lora_specs is not None else getattr(runner, "_lora_specs", None)
+  kv_meta = []
+  for spec in kv_specs:
+    t = spec.tensor
+    sh = list(spec.shape) if spec.shape is not None else [int(x) for x in t.shape]
+    dev = list(t.device) if isinstance(t.device, tuple) else str(t.device)
+    kv_meta.append({
+      "shape": sh, "dtype": str(t.dtype), "device": dev,
+      "seq_axis": int(spec.seq_axis), "elems_per_page": int(spec.elems_per_page),
+      "token_divisor": int(spec.token_divisor), "buf_nbytes": [int(b.nbytes) for b in _tensor_buffers(t)],
+    })
+  rec_meta = []
+  for t in rec_states:
+    dev = list(t.device) if isinstance(t.device, tuple) else str(t.device)
+    rec_meta.append({
+      "shape": [int(x) for x in t.shape], "dtype": str(t.dtype), "device": dev,
+      "buf_nbytes": [int(b.nbytes) for b in _tensor_buffers(t)],
+    })
+  return compute_disk_cache_fingerprint({
+    "model": list(_path_identity(mp)),
+    "max_context": int(getattr(runner, "max_context", 0)),
+    "vocab_size": int(getattr(runner, "vocab_size", 0)),
+    "page_size": int(runner.page_manager.page_size) if runner.page_manager is not None else 0,
+    "ring": int(getattr(sr0, "ring", 0)),
+    "recurrent": bool(getattr(sr0, "recurrent", False)),
+    "kv_specs": kv_meta,
+    "rec_states": rec_meta,
+    "loras": _lora_identity(ls, getattr(runner, "weights", None)),
+    "n_pipe_stages": int(getattr(runner, "_pipe_stages", 1)),
+    "is_sharded": bool(getattr(runner, "is_sharded", False)),
+    "kv_quant": int(ContextVar._cache["KV_Q8"].value) if "KV_Q8" in ContextVar._cache else int(getenv("KV_Q8", 0)),
+  })
+
 class RunnerAdapter:
   """ModelAdapter bridging a single- or multi-slot LLMRunner to tinygrad.llm.scheduler.Scheduler."""
-  def __init__(self, runner:LLMRunner, ram_cache_bytes:int|None=None):
+  def __init__(self, runner:LLMRunner, ram_cache_bytes:int|None=None, *,
+               disk_cache_dir:str|os.PathLike[str]|None=None, disk_cache_bytes:int=4096*1024*1024,
+               disk_cache_ttl_days:float=14.0, disk_cache_min_hits:int|None=None,
+               disk_cache_min_tokens:int|None=None, disk_cache_all:bool|None=None,
+               model_path:str|os.PathLike[str]|None=None, lora_specs:Sequence[Any]|None=None):
     self.runner = runner
     self.n_slots = runner.n_slots
     self.max_context = runner.max_context
@@ -1849,10 +1924,21 @@ class RunnerAdapter:
     self.single_decode_calls: int = 0
     self.mtp_decode_calls: int = 0
     self._slot_mtp_valid: list[bool] = [sr.mtp is not None for sr in runner.slot_runners]
-    ram_bytes = int(getenv("CACHE_RAM_MB", 0)) * 1024 * 1024 if ram_cache_bytes is None else max(0, int(ram_cache_bytes))
-    self.ram_cache: RamPrefixCache = RamPrefixCache(ram_bytes)
     rec_counts = [len(sr._get_recurrent_states()) for sr in runner.slot_runners if sr.recurrent]
     self._n_base_rec_states: int = min(rec_counts) if rec_counts else 0
+    ram_bytes = int(getenv("CACHE_RAM_MB", 0)) * 1024 * 1024 if ram_cache_bytes is None else max(0, int(ram_cache_bytes))
+    self.disk_store: DiskPrefixStore|None = None
+    self.disk_preload_summary: tuple[int, int, int, int]|None = None
+    if disk_cache_dir and disk_cache_bytes > 0 and ram_bytes > 0:
+      sr0 = runner.slot_runners[0]
+      fp = _runner_disk_fingerprint(runner, self._slot_kv_specs(sr0), self._slot_rec_states(sr0),
+                                    model_path=model_path, lora_specs=lora_specs)
+      self.disk_store = DiskPrefixStore(disk_cache_dir, fp, max_bytes=disk_cache_bytes, ttl_days=disk_cache_ttl_days,
+                                        min_hits=disk_cache_min_hits, min_tokens=disk_cache_min_tokens,
+                                        cache_disk_all=disk_cache_all)
+    self.ram_cache: RamPrefixCache = RamPrefixCache(ram_bytes, disk_store=self.disk_store)
+    if self.disk_store is not None:
+      self.disk_preload_summary = self.disk_store.preload_into(self.ram_cache)
 
   @property
   def ram_cache_entries(self) -> int: return self.ram_cache.num_entries
@@ -1885,10 +1971,9 @@ class RunnerAdapter:
     m_pref = _media_in_prefix(media_spans, n_toks)
     if self.ram_cache.contains(tok_t, m_pref):
       if pinned:
-        # Upgrade existing entry to pinned if needed
-        cur = self.ram_cache._entries.get((tok_t, m_pref))
-        if cur is not None and not cur.pinned: cur.pinned = True
-      self.ram_cache.touch(tok_t, m_pref)
+        self.ram_cache.mark_reused(tok_t, m_pref, pin=True)
+      else:
+        self.ram_cache.touch(tok_t, m_pref)
       return True
     pm = self.runner.page_manager
     pages: list[int] = []
@@ -2137,6 +2222,9 @@ class RunnerAdapter:
     mtp_ready = (sr.mtp is not None) and (best_n == 0 or self._slot_mtp_valid[slot])
     mtp_adaptive = bool(MTP_ADAPTIVE.value) and not bool(getenv("MTP_FIXED", 0))
     mtp_ctrl = _AdaptiveMTP(sr.mtp.max_draft, enabled=mtp_adaptive, cost_ratio=float(MTP_COST_RATIO.value)) if (mtp_ready and sr.mtp is not None) else None
+    spl = getattr(req, "system_prefix_len", 0)
+    if self.ram_cache.enabled and spl > 0 and best_n >= spl:
+      self.ram_cache.mark_reused(req.ids[:spl], _media_in_prefix(media_spans, spl), pin=True)
     cache_source = "VRAM" if best_n > 0 else "miss"
     req.n = best_n
     req.state = _SlotLease(slot=slot, cached_tokens=best_n, cache_source=cache_source, base_checkpoints=len(sr._checkpoints),
