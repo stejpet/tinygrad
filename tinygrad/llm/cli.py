@@ -10,7 +10,7 @@ from tinygrad.llm.gguf import gguf_copy, gguf_parse, GGUFPackedTable
 from tinygrad.llm.kv_pool import KVCacheSliceSpec, PageManager
 from tinygrad.llm.lora import parse_lora_specs
 from tinygrad.llm.model import PLEConfig, Transformer, default_pipe_splits, load_gguf_weights, make_batch_ple_writes, make_ple_writes, prepare_model_weights
-from tinygrad.llm.runner import LLMRunner, MTPBundle, _clone_jit, _clone_slot_jits, _tensor_buffers, _copy_host_to_bufs
+from tinygrad.llm.runner import BatchMTPBundle, LLMRunner, MTPBundle, _clone_jit, _clone_mtp_bundle, _clone_slot_jits, _tensor_buffers, _copy_host_to_bufs
 from tinygrad.llm.tokenizer import SimpleTokenizer
 if TYPE_CHECKING:
   import jinja2
@@ -132,6 +132,27 @@ def export_llm_jit(model:LLMRunner, fn:str, refs:dict[str, Any], *, arch:str="",
     if bj.captured is not None: jits[f"batch:{'_'.join(map(str, sids))}"] = bj
   for b_sz, sbj in model.static_batch_jits.items():
     if sbj.captured is not None: jits[f"sbatch:{b_sz}"] = sbj
+  batch_mtp_meta: dict[str, Any]|None = None
+  if model.batch_mtp is not None:
+    bmtp = model.batch_mtp
+    for k, dj in bmtp.draft_jits.items():
+      if dj.captured is not None: jits[f"bmtp:draft:{k}"] = dj
+    if bmtp.draft_chain_jit is not None and bmtp.draft_chain_jit.captured is not None: jits["bmtp:draft_chain"] = bmtp.draft_chain_jit
+    if bmtp.draft2_jits is not None:
+      for k, d2j in bmtp.draft2_jits.items():
+        if d2j.captured is not None: jits[f"bmtp:draft2:{k}"] = d2j
+    if bmtp.draft_full_jits is not None:
+      for k, dj in bmtp.draft_full_jits.items():
+        if dj.captured is not None: jits[f"bmtp:draft_full:{k}"] = dj
+    if bmtp.draft_chain_full_jit is not None and bmtp.draft_chain_full_jit.captured is not None:
+      jits["bmtp:draft_chain_full"] = bmtp.draft_chain_full_jit
+    if bmtp.draft2_full_jits is not None:
+      for k, d2j in bmtp.draft2_full_jits.items():
+        if d2j.captured is not None: jits[f"bmtp:draft2_full:{k}"] = d2j
+    for T_v, vj in bmtp.verify_jits.items():
+      if vj.captured is not None: jits[f"bmtp:verify:{T_v}"] = vj
+    batch_mtp_meta = {"max_draft": bmtp.max_draft, "mtp_slots": bmtp.mtp_slots, "tok_dev": bmtp.tok_dev,
+                      "draft_vocab": bmtp.draft_vocab, "draft2_stochastic": bmtp.draft2_stochastic}
 
   n_slots = model.n_slots
   slot_cache_counts: list[int] = []
@@ -145,14 +166,15 @@ def export_llm_jit(model:LLMRunner, fn:str, refs:dict[str, Any], *, arch:str="",
     slot_kv_specs_meta.append([[cidx[sp.tensor.uop.storage_base], list(int(x) for x in (sp.shape or sp.tensor.shape)),
                                 sp.seq_axis, sp.elems_per_page, sp.token_divisor]
                                for sp in sr._kv_cache_specs if sp.tensor.uop.storage_base in cidx])
-  if n_slots > 1 and sr0.mtp is not None:
-    sr1 = model.slot_runners[1]
-    for cs, jit in sr1.jits.items():
+  mtp_slots = sum(1 for sr in model.slot_runners if sr.mtp is not None)
+  if n_slots > mtp_slots and mtp_slots > 0:
+    sr_nm = model.slot_runners[mtp_slots]
+    for cs, jit in sr_nm.jits.items():
       if jit.captured is not None: jits[f"s1:{cs}"] = jit
-    for cs, mb_list in sr1._pipe_stage_jits.items():
+    for cs, mb_list in sr_nm._pipe_stage_jits.items():
       if mb_list and all(sj.captured is not None for sj in mb_list[0]):
         for st, sj in enumerate(mb_list[0]): jits[f"s1_pipe_s:{cs}:{st}"] = sj
-    for cs, pj_list in sr1._pipe_jits.items():
+    for cs, pj_list in sr_nm._pipe_jits.items():
       if pj_list and pj_list[0].captured is not None: jits[f"s1_pipe:{cs}"] = pj_list[0]
   # Record exact storage-base sharing and Buffer.view aliasing so paged KV pools & stacked GDN/PLE reload zero-copy
   sb_first: dict[UOp, int] = {}
@@ -184,7 +206,7 @@ def export_llm_jit(model:LLMRunner, fn:str, refs:dict[str, Any], *, arch:str="",
       "arch": arch, "pipe_splits": list(pipe_splits), "pipe_stages": sr0._pipe_stages, "pipe_out_dev": sr0._pipe_out_dev,
       "n_slots": n_slots, "caches_per_slot": caches_per_slot, "slot_cache_counts": slot_cache_counts,
       "rec_indices": rec_indices, "slot_rec_indices": slot_rec_indices, "slot_kv_specs": slot_kv_specs_meta,
-      "pipe_s": pipe_s_meta, "pipe_j": pipe_j_meta, "mtp": mtp_meta, "has_loras": has_loras,
+      "pipe_s": pipe_s_meta, "pipe_j": pipe_j_meta, "mtp": mtp_meta, "mtp_slots": mtp_slots, "batch_mtp": batch_mtp_meta, "has_loras": has_loras,
       "use_weight_refs": bool(pipe_splits or has_loras or arch == "qwen4exp"),
       "paged_kv": pm is not None, "kv_pool_pages": pm.num_pages if pm is not None else 0,
       "page_size": pm.page_size if pm is not None else 64, "max_pages": model.max_pages,
@@ -292,6 +314,22 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
                            draft_chain_full_jit=draft_chain_full_jit,
                            draft2_full_jits=draft2_full_jits or None,
                            draft2_stochastic=bool(mtp_meta.get("draft2_stochastic", False)))
+  batch_mtp_bundle: BatchMTPBundle|None = None
+  if (bmtp_meta := ext.get("batch_mtp")) is not None:
+    bd_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("bmtp:draft:")]}
+    bdc_jit = jits.pop("bmtp:draft_chain", None)
+    bd2_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("bmtp:draft2:")]}
+    bd_full_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("bmtp:draft_full:")]}
+    bdc_full_jit = jits.pop("bmtp:draft_chain_full", None)
+    bd2_full_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("bmtp:draft2_full:")]}
+    bv_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("bmtp:verify:")]}
+    batch_mtp_bundle = BatchMTPBundle(bmtp_meta["max_draft"], bmtp_meta["mtp_slots"], bd_jits, bdc_jit, bv_jits,
+                                      bmtp_meta["tok_dev"], draft2_jits=bd2_jits or None,
+                                      draft_vocab=int(bmtp_meta.get("draft_vocab", 0)),
+                                      draft_full_jits=bd_full_jits or None,
+                                      draft_chain_full_jit=bdc_full_jit,
+                                      draft2_full_jits=bd2_full_jits or None,
+                                      draft2_stochastic=bool(bmtp_meta.get("draft2_stochastic", False)))
 
   s1_jits = {int(k[3:]): jits.pop(k) for k in [k for k in jits if k.startswith("s1:")]}
   s1_pipe_stage_jits: dict[int, list[list[Any]]] = {}
@@ -308,6 +346,7 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
       s1_pipe_jits[cs] = [pj0, *(_clone_jit(pj0) for _ in range(n_mb - 1))]
   base_jits = {int(cs): jit for cs, jit in jits.items()}
   n_slots = int(ext.get("n_slots", 1))
+  mtp_slots = int(ext.get("mtp_slots", 1 if mtp_bundle is not None else 0))
   caches_per_slot = int(ext.get("caches_per_slot", len(caches)))
   slot_cache_counts = [int(x) for x in ext.get("slot_cache_counts", [caches_per_slot] * n_slots)]
   rec_indices = [int(i) for i in (ext.get("rec_indices") or [])]
@@ -370,30 +409,31 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
                                     pipe_out_dev=pipe_out_dev, mtp=mtp_bundle, pipe_stage_jits=pipe_stage_jits, pipe_jits=pipe_jits,
                                     page_manager=page_manager, max_pages=max_pages, sync_slot_bt_fn=sync_fn, slot_idx=s,
                                     prefill_chunk=prefill_chunk, kv_cache_specs=s_kv_specs))
-    elif s == 1 and s1_jits:
+    elif s == mtp_slots and s1_jits:
       slot_runners.append(LLMRunner(s1_jits, {}, max_context, recurrent=True, caches=sc, ple_writes=s_ple,
                                     vocab_size=vocab_size, recurrent_states=s_rec, pipe_stages=pipe_stages,
                                     pipe_out_dev=pipe_out_dev, pipe_stage_jits=s1_pipe_stage_jits, pipe_jits=s1_pipe_jits,
                                     page_manager=page_manager, max_pages=max_pages, sync_slot_bt_fn=sync_fn, slot_idx=s,
                                     prefill_chunk=prefill_chunk, kv_cache_specs=s_kv_specs))
     else:
-      src = slot_runners[1] if (s > 1 and s1_jits) else slot_runners[0]
+      src = slot_runners[mtp_slots] if (s > mtp_slots and s1_jits and mtp_slots < len(slot_runners)) else slot_runners[0]
       buf_map = {a.uop.storage_base: b.uop.storage_base for a, b in zip(src._cache_tensors, sc)}
       s_jits = {cs: _clone_jit(j, buf_map=buf_map) for cs, j in src.jits.items()}
       s_ps = {cs: [[_clone_jit(sj, buf_map=buf_map) for sj in mb0] for _ in range(len(mb_list))]
               for cs, mb_list in src._pipe_stage_jits.items() for mb0 in (mb_list[0],)}
       s_pj = {cs: [_clone_jit(pj_list[0], buf_map=buf_map) for _ in range(len(pj_list))]
               for cs, pj_list in src._pipe_jits.items()}
+      s_mtp = _clone_mtp_bundle(mtp_bundle, buf_map) if (s < mtp_slots and mtp_bundle is not None) else None
       slot_runners.append(LLMRunner(s_jits, {}, max_context, recurrent=True, caches=sc, ple_writes=s_ple,
                                     vocab_size=vocab_size, recurrent_states=s_rec, pipe_stages=pipe_stages,
-                                    pipe_out_dev=pipe_out_dev, pipe_stage_jits=s_ps, pipe_jits=s_pj,
+                                    pipe_out_dev=pipe_out_dev, mtp=s_mtp, pipe_stage_jits=s_ps, pipe_jits=s_pj,
                                     page_manager=page_manager, max_pages=max_pages, sync_slot_bt_fn=sync_fn, slot_idx=s,
                                     prefill_chunk=prefill_chunk, kv_cache_specs=s_kv_specs))
   root_extra = caches[c_off:]
   loaded_r = LLMRunner(slot_runners[0].jits, runner_weights, max_context, recurrent=True, caches=root_extra,
                        ple_writes=slot_runners[0].ple_writes, vocab_size=vocab_size,
                        recurrent_states=slot_runners[0]._recurrent_states, pipe_stages=pipe_stages, pipe_out_dev=pipe_out_dev,
-                       mtp=mtp_bundle, slot_runners=slot_runners, batch_decode_jits=batch_decode_jits,
+                       mtp=mtp_bundle, batch_mtp=batch_mtp_bundle, slot_runners=slot_runners, batch_decode_jits=batch_decode_jits,
                        static_batch_jits=static_batch_jits, max_batch_decode=max_batch_decode, share_slot_jits=True,
                        page_manager=page_manager, max_pages=max_pages, sync_slot_bt_fn=sync_fn,
                        batch_ple_writes=batch_ple_writes, prefill_chunk=prefill_chunk,

@@ -326,7 +326,7 @@ def gfx900_q8_lds_gemv(out_features:int, in_features:int, raw_bytes:int, T_pad:i
   # - K=4096, T=8/12: batched nextn.eh_proj single weight pass (reads 8.9MB once instead of 2-3x!)
   # - Fallback (GFX900_Q8_ULTRA=0 or other shapes): proven bank-conflict-free 4-dword split LDS staging.
   assert in_features in (192, 512, 1024, 1536, 2048, 4096, 8192) and in_features % 32 == 0
-  assert (1 <= T_pad <= 4) or (in_features == 4096 and T_pad in (8, 12))
+  assert (1 <= T_pad <= 6) or (in_features == 4096 and T_pad in (8, 12))
   out = _p(0, (1, T_pad, out_features), dtypes.float32)
   raw, x = _p(1, (raw_bytes,), dtypes.uint8), _p(2, (1, T_pad, in_features), dtypes.float32)
   row_u16, row_b, lds_n, n_ch = (in_features // 32) * 17, (in_features // 32) * 34, in_features // 2, in_features // 16
@@ -680,7 +680,7 @@ def gfx900_q8_lds_gemv(out_features:int, in_features:int, raw_bytes:int, T_pad:i
               int _idx = (((_k >> 3) & 1) * {half_n}) + ((_k >> 4) << 2) + ((_k >> 1) & 2);
               _xlt[_idx] = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_xv.x, _xv.y));
               _xlt[_idx + 1] = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_xv.z, _xv.w)); }} }}"""
-    if max_iters <= 4:
+    if max_iters <= (3 if T_pad >= 5 else 4):
       # Outer _kt loop: loads x ONCE per k-tile across ALL max_iters rows (cuts barriers & x traffic up to 4x!)
       src = f"""({{ typedef decltype(__builtin_amdgcn_cvt_pkrtz(0.0f, 0.0f)) _h2;
         typedef unsigned int _u4 __attribute__((ext_vector_type(4), aligned(2)));
@@ -970,7 +970,7 @@ def gfx900_q8_lds_gemv(out_features:int, in_features:int, raw_bytes:int, T_pad:i
 def gfx900_q8_qkvg_ba(out_qkvg:int, H_v:int, in_features:int, rb_q:int, rb_ba:int, T_pad:int=1) -> UOp:
   # Fused Q8_0 attn_qkv_gate (out_qkvg x 2048) + ssm_beta_alpha (2*H_v x 2048) + gdn_ba_act (beta=sigmoid, alpha=exp(sa*softplus(a+dtb))):
   # Eliminates 60 kernel launches + 60 PM4 barriers across 30 GDN layers; 8 waves/WG, VGPR=28, 32-40w/CU, 0 B spills!
-  assert in_features == 2048 and 1 <= T_pad <= 4 and out_qkvg >= 64 and H_v >= 1
+  assert in_features == 2048 and 1 <= T_pad <= 6 and out_qkvg >= 64 and H_v >= 1
   qkvg_out = _p(0, (1, T_pad, out_qkvg), dtypes.float32)
   beta_out = _p(1, (1, H_v, T_pad), dtypes.float32)
   alpha_out = _p(2, (1, H_v, T_pad, 1), dtypes.float32)
@@ -1076,7 +1076,7 @@ def gfx900_q8_qkvg_ba(out_qkvg:int, H_v:int, in_features:int, rb_q:int, rb_ba:in
 @functools.cache
 def gfx900_dense_gemv(out_features:int, in_features:int, w_dt:DType, T_pad:int=1) -> UOp:
   # Vega 10 Wave64 K-staggered dealiased F32/BF16 GEMV (breaks 4KB/8KB HBM2 bank aliasing -> 360-429 GB/s!)
-  assert w_dt in (dtypes.float32, dtypes.bfloat16) and in_features % 512 == 0 and out_features % 2 == 0 and 1 <= T_pad <= 4
+  assert w_dt in (dtypes.float32, dtypes.bfloat16) and in_features % 512 == 0 and out_features % 2 == 0 and 1 <= T_pad <= 6
   out, w, x = _p(0, (1, T_pad, out_features), w_dt), _p(1, (out_features, in_features), w_dt), _p(2, (1, T_pad, in_features), dtypes.float32)
   n_waves = 1 if out_features <= 256 else 2
   bid, tid = UOp.range(out_features // n_waves, 0, AxisType.GLOBAL), UOp.range(n_waves * 64, 1, AxisType.LOCAL)
@@ -1185,7 +1185,7 @@ def gfx900_dual_quant_gemv(out_features:int, in_features:int, qt0:int, raw_bytes
                            do_swiglu:bool, T_pad:int=1) -> UOp:
   # Vega 10 Wave64 LDS-staged SADDR dual Q8_0/Q6_K decode GEMV (VDR=4 1-step for Q6_K K=2048!), weight-reusing for T_pad in (1, 2, 3)!
   from slopkernels.src.amd_gguf import Q8_0, Q6_K
-  assert qt0 == qt1 and qt0 in (Q8_0, Q6_K) and in_features == 2048 and out_features % 2 == 0 and 1 <= T_pad <= 4
+  assert qt0 == qt1 and qt0 in (Q8_0, Q6_K) and in_features == 2048 and out_features % 2 == 0 and 1 <= T_pad <= 6
   s0 = 1 if do_swiglu else 2
   out0 = _p(0, (1, T_pad, out_features), dtypes.float32)
   out1 = None if do_swiglu else _p(1, (1, T_pad, out_features), dtypes.float32)
@@ -1388,35 +1388,71 @@ def gfx900_dual_quant_gemv(out_features:int, in_features:int, qt0:int, raw_bytes
 
 @functools.cache
 def _g9_wave_dedup_sel(M:int, num_experts:int) -> str:
-  # Wave-private inline expert deduplication for M = T_pad * topk <= 32 (0 B extra LDS, 0 extra barriers!).
-  # Produces uniform SGPRs _n_uniq, _zmask, and wave-lane table (_my_uexp, _my_umask) read via readlane(v, u).
+  # Wave-private inline expert deduplication for M = T_pad * topk <= 64 (0 B extra LDS, 0 extra barriers!).
+  # Produces uniform SGPRs _n_uniq, _zmask, and wave-lane table (_my_uexp, _my_umask / _my_umask_lo+_my_umask_hi).
+  if M <= 32:
+    return f"""
+      int _ei = (_l < {M}) ? (_sel[_l] - (int)(@7@)) : -1;
+      int _ok_e = (_ei >= 0 && _ei < {num_experts});
+      unsigned int _match = 0u;
+      if (_ok_e) {{
+        _Pragma("unroll") for (int _j = 0; _j < {M}; ++_j) {{
+          int _ej = __builtin_amdgcn_ds_bpermute(_j << 2, _ei);
+          if (_ej == _ei) _match |= (1u << _j); }} }}
+      int _is_first = _ok_e && ((_match & ((1u << _l) - 1u)) == 0u);
+      unsigned int _fmask = (unsigned int)__builtin_amdgcn_ballot_w64(_is_first);
+      unsigned int _zmask = (unsigned int)__builtin_amdgcn_ballot_w64((_l < {M}) && !_ok_e);
+      int _n_uniq = __builtin_popcount(_fmask);
+      unsigned int _fm = _fmask; int _rem = _l, _pos = 0;
+      {{ int _c = __builtin_popcount(_fm & 0x0000ffffu); if (_rem >= _c) {{ _rem -= _c; _pos += 16; _fm >>= 16; }} }}
+      {{ int _c = __builtin_popcount(_fm & 0x000000ffu); if (_rem >= _c) {{ _rem -= _c; _pos += 8;  _fm >>= 8;  }} }}
+      {{ int _c = __builtin_popcount(_fm & 0x0000000fu); if (_rem >= _c) {{ _rem -= _c; _pos += 4;  _fm >>= 4;  }} }}
+      {{ int _c = __builtin_popcount(_fm & 0x00000003u); if (_rem >= _c) {{ _rem -= _c; _pos += 2;  _fm >>= 2;  }} }}
+      {{ int _c = (int)(_fm & 1u);                        if (_rem >= _c) {{ _pos += 1; }} }}
+      int _my_uexp = __builtin_amdgcn_ds_bpermute(_pos << 2, _ei);
+      unsigned int _my_umask = (unsigned int)__builtin_amdgcn_ds_bpermute(_pos << 2, (int)_match);"""
+  assert M <= 64
+  # NOTE: On gfx900, HIPRenderer redefines __builtin_amdgcn_ds_bpermute to _tg_bpermute_w32 (ORs (lane&32)<<2 into addr,
+  # preventing lanes 32..63 from reading lanes 0..31). For M > 32 we use v_readlane_b32 (constant lane _j across all 64
+  # lanes) and raw Wave64 ds_bpermute_b32 inline asm (dynamic lane _pos across all 64 lanes).
   return f"""
     int _ei = (_l < {M}) ? (_sel[_l] - (int)(@7@)) : -1;
     int _ok_e = (_ei >= 0 && _ei < {num_experts});
-    unsigned int _match = 0u;
-    if (_ok_e) {{
-      _Pragma("unroll") for (int _j = 0; _j < {M}; ++_j) {{
-        int _ej = __builtin_amdgcn_ds_bpermute(_j << 2, _ei);
-        if (_ej == _ei) _match |= (1u << _j); }} }}
-    int _is_first = _ok_e && ((_match & ((1u << _l) - 1u)) == 0u);
-    unsigned int _fmask = (unsigned int)__builtin_amdgcn_ballot_w64(_is_first);
-    unsigned int _zmask = (unsigned int)__builtin_amdgcn_ballot_w64((_l < {M}) && !_ok_e);
-    int _n_uniq = __builtin_popcount(_fmask);
-    unsigned int _fm = _fmask; int _rem = _l, _pos = 0;
-    {{ int _c = __builtin_popcount(_fm & 0x0000ffffu); if (_rem >= _c) {{ _rem -= _c; _pos += 16; _fm >>= 16; }} }}
-    {{ int _c = __builtin_popcount(_fm & 0x000000ffu); if (_rem >= _c) {{ _rem -= _c; _pos += 8;  _fm >>= 8;  }} }}
-    {{ int _c = __builtin_popcount(_fm & 0x0000000fu); if (_rem >= _c) {{ _rem -= _c; _pos += 4;  _fm >>= 4;  }} }}
-    {{ int _c = __builtin_popcount(_fm & 0x00000003u); if (_rem >= _c) {{ _rem -= _c; _pos += 2;  _fm >>= 2;  }} }}
-    {{ int _c = (int)(_fm & 1u);                        if (_rem >= _c) {{ _pos += 1; }} }}
-    int _my_uexp = __builtin_amdgcn_ds_bpermute(_pos << 2, _ei);
-    unsigned int _my_umask = (unsigned int)__builtin_amdgcn_ds_bpermute(_pos << 2, (int)_match);"""
+    int _ei_v = _ok_e ? _ei : -1;
+    unsigned long long _match = 0ull;
+    _Pragma("unroll") for (int _j = 0; _j < {M}; ++_j) {{
+      int _ej = __builtin_amdgcn_readlane(_ei_v, _j);
+      if (_ok_e && _ej == _ei_v) _match |= (1ull << _j); }}
+    int _is_first = _ok_e && ((_match & ((1ull << _l) - 1ull)) == 0ull);
+    unsigned long long _fmask = (unsigned long long)__builtin_amdgcn_ballot_w64(_is_first);
+    unsigned long long _zmask = (unsigned long long)__builtin_amdgcn_ballot_w64((_l < {M}) && !_ok_e);
+    int _n_uniq = __builtin_popcountll(_fmask);
+    unsigned long long _fm = _fmask; int _rem = _l, _pos = 0;
+    {{ int _c = __builtin_popcount((unsigned int)_fm); if (_rem >= _c) {{ _rem -= _c; _pos += 32; _fm >>= 32; }} }}
+    unsigned int _fm32 = (unsigned int)_fm;
+    {{ int _c = __builtin_popcount(_fm32 & 0x0000ffffu); if (_rem >= _c) {{ _rem -= _c; _pos += 16; _fm32 >>= 16; }} }}
+    {{ int _c = __builtin_popcount(_fm32 & 0x000000ffu); if (_rem >= _c) {{ _rem -= _c; _pos += 8;  _fm32 >>= 8;  }} }}
+    {{ int _c = __builtin_popcount(_fm32 & 0x0000000fu); if (_rem >= _c) {{ _rem -= _c; _pos += 4;  _fm32 >>= 4;  }} }}
+    {{ int _c = __builtin_popcount(_fm32 & 0x00000003u); if (_rem >= _c) {{ _rem -= _c; _pos += 2;  _fm32 >>= 2;  }} }}
+    {{ int _c = (int)(_fm32 & 1u);                        if (_rem >= _c) {{ _pos += 1; }} }}
+    int _pa = _pos << 2, _my_uexp, _ml_i, _mh_i;
+    int _ml_src = (int)(unsigned int)_match, _mh_src = (int)(unsigned int)(_match >> 32);
+    __asm__ volatile(
+      "ds_bpermute_b32 %0, %3, %4\\n\\t"
+      "ds_bpermute_b32 %1, %3, %5\\n\\t"
+      "ds_bpermute_b32 %2, %3, %6\\n\\t"
+      "s_waitcnt lgkmcnt(0)"
+      : "=&v"(_my_uexp), "=&v"(_ml_i), "=&v"(_mh_i)
+      : "v"(_pa), "v"(_ei_v), "v"(_ml_src), "v"(_mh_src));
+    unsigned int _my_umask_lo = (unsigned int)_ml_i;
+    unsigned int _my_umask_hi = (unsigned int)_mh_i;"""
 
 def gfx900_moe_dual_swiglu(num_experts:int, topk:int, out_features:int, in_features:int, qt:int, raw_bytes:int, T_pad:int=1, *, ndev:int=1, soa:bool=False) -> UOp:
   # Vega 10 VDR=4 Q6_K / Q8_0 fused MoE gate + up + SwiGLU:
   # - Q6_K T=1: low-VGPR SGPR-base-ptr SoA/AoS (VGPR=28 -> 36w/CU!)
   # - Q6_K T=2..4 (T*topk<=32): wave-private readlane expert deduplication (0 extra LDS, reads shared experts ONCE!)
   from slopkernels.src.amd_gguf import Q6_K, Q8_0
-  assert qt in (Q6_K, Q8_0) and in_features == 2048 and out_features % 4 == 0 and 1 <= T_pad <= 4
+  assert qt in (Q6_K, Q8_0) and in_features == 2048 and out_features % 4 == 0 and 1 <= T_pad <= 6
   out = _p(0, (1, T_pad, topk, out_features), dtypes.float32)
   raw_g, raw_u = _p(1, (raw_bytes,), dtypes.uint8), _p(2, (raw_bytes,), dtypes.uint8)
   sel, x = _p(3, (1, T_pad, topk), dtypes.int32), _p(4, (1, T_pad, in_features), dtypes.float32)
@@ -1425,7 +1461,7 @@ def gfx900_moe_dual_swiglu(num_experts:int, topk:int, out_features:int, in_featu
   row_u16 = (in_features // 256) * 105 if qt == Q6_K else (in_features // 32) * 17
   exp_u16 = out_features * row_u16
 
-  if qt == Q6_K and (T_pad == 1 or (T_pad * topk <= 32 and out_features % 8 == 0)):
+  if qt == Q6_K and (T_pad == 1 or (T_pad * topk <= 64 and out_features % 8 == 0)):
     n_sb_d, n_be_d = in_features // 256, out_features * (in_features // 256)
     if soa:
       q6_load = f"""
@@ -1526,13 +1562,21 @@ def gfx900_moe_dual_swiglu(num_experts:int, topk:int, out_features:int, in_featu
             {v} += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, {v}), 0x081f));
             {v} += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, {v}), 0x041f));
             {v} += __builtin_bit_cast(float, __builtin_amdgcn_ds_bpermute(128, __builtin_bit_cast(int, {v})));"""
+      u64_m = (M > 32)
+      mask_sfx = "ull" if u64_m else "u"
       t_red_store = "\n          ".join(f"""if (_tmask & {1 << t}u) {{ {_red1(f'_t{t}')}
             if (_p == 0) _g{t} = _t{t};
             else if (_l == 0) {{
               float _sv = (_g{t} / (1.0f + __builtin_amdgcn_exp2f(-_g{t} * 1.4426950408889634f))) * _t{t};
-              unsigned int _sm = (_umask >> {t * topk}) & {(1 << topk) - 1}u;
+              unsigned int _sm = (unsigned int)((_umask >> {t * topk}) & {(1 << topk) - 1}{mask_sfx});
               while (_sm) {{ int _es = __builtin_ctz(_sm); _sm &= _sm - 1u; _out[({t * topk} + _es) * {out_features} + _row] = _sv; }} }} }}""" for t in range(T_pad))
-      tmask_expr = " | ".join(f"(((_umask >> {t * topk}) & {(1 << topk) - 1}u) ? {1 << t}u : 0u)" for t in range(T_pad))
+      tmask_expr = " | ".join(f"(((_umask >> {t * topk}) & {(1 << topk) - 1}{mask_sfx}) ? {1 << t}u : 0u)" for t in range(T_pad))
+      zmask_loop = ("unsigned long long _zm = _zmask; while (_zm) { int _sl = __builtin_ctzll(_zm); _zm &= _zm - 1ull; _out[_sl * " + str(out_features) + " + _r] = 0.0f; }"
+                    if u64_m else
+                    "unsigned int _zm = _zmask; while (_zm) { int _sl = __builtin_ctz(_zm); _zm &= _zm - 1u; _out[_sl * " + str(out_features) + " + _r] = 0.0f; }")
+      umask_rd = ("unsigned long long _umask = (unsigned long long)(unsigned int)__builtin_amdgcn_readlane((int)_my_umask_lo, _u) | ((unsigned long long)(unsigned int)__builtin_amdgcn_readlane((int)_my_umask_hi, _u) << 32);"
+                  if u64_m else
+                  "unsigned int _umask = (unsigned int)__builtin_amdgcn_readlane((int)_my_umask, _u);")
       src = f"""({{ typedef decltype(__builtin_amdgcn_cvt_pkrtz(0.0f, 0.0f)) _h2;
         typedef unsigned int _u2 __attribute__((ext_vector_type(2), aligned(2)));
         typedef unsigned int _u2a __attribute__((ext_vector_type(2), aligned(8)));
@@ -1553,8 +1597,7 @@ def gfx900_moe_dual_swiglu(num_experts:int, topk:int, out_features:int, in_featu
         if (_zmask && _l == 0) {{
           for (int _rb = _bid; _rb < {row_blks}; _rb += {n_wg}) {{
             int _r = _rb * {n_waves} + _w;
-            unsigned int _zm = _zmask;
-            while (_zm) {{ int _sl = __builtin_ctz(_zm); _zm &= _zm - 1u; _out[_sl * {out_features} + _r] = 0.0f; }} }} }}
+            {zmask_loop} }} }}
         int _sb = _l >> 3, _l8 = _l & 7; int _nh = _l8 >> 2, _l4 = _l8 & 3;
         int _sh = (_l4 >> 1) * 8;
         int _xbase = _sb * 128 + _nh * 64 + _l4 * 4;
@@ -1567,7 +1610,7 @@ def gfx900_moe_dual_swiglu(num_experts:int, topk:int, out_features:int, in_featu
           int _r0 = __builtin_amdgcn_readfirstlane(_row);
           int _r_blk = _r0 * {n_sb_d};
           int _exp = __builtin_amdgcn_readlane(_my_uexp, _u);
-          unsigned int _umask = (unsigned int)__builtin_amdgcn_readlane((int)_my_umask, _u);
+          {umask_rd}
           unsigned int _tmask = {tmask_expr};
           {t_res_decl}
           _Pragma("unroll 1") for (int _p = 0; _p < 2; ++_p) {{
@@ -1660,7 +1703,7 @@ def gfx900_moe_down_fused(num_experts:int, topk:int, out_features:int, in_featur
   # Fused Q6_K / Q8_0 MoE down + probs weighted sum -> (1, T_pad, 1, out_features):
   # Per-token WG assignment -> ALWAYS 8 KiB LDS (8 WGs/CU, 4x higher occupancy at T=3!) + EP local-only x_mid staging!
   from slopkernels.src.amd_gguf import Q6_K, Q8_0
-  assert qt in (Q6_K, Q8_0) and in_features == 512 and out_features % 8 == 0 and 1 <= T_pad <= 4
+  assert qt in (Q6_K, Q8_0) and in_features == 512 and out_features % 8 == 0 and 1 <= T_pad <= 6
   out = _p(0, (1, T_pad, 1, out_features), dtypes.float32)
   raw = _p(1, (raw_bytes,), dtypes.uint8)
   sel, probs = _p(2, (1, T_pad, topk), dtypes.int32), _p(3, (1, T_pad, topk), dtypes.float32)

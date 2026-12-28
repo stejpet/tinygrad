@@ -1214,7 +1214,7 @@ def gfx900_hc_up_mix_q8(C:int, D:int, R:int, di_w:int, raw_bytes:int, *, di_dt:D
   # Vega 10 Wave64 v_pk_fma_f16 hc_up_mix_q8:
   # Ultra path (GFX900_HC_UP_ULTRA=1): 1 d-col/wave64 (all C=4 channels in parallel across 64 lanes, 4 waves/WG = 512 WGs),
   # eliminates the c=0..3 serial loop and cuts 16 ds_swizzles -> 4 + 1 ds_swizzle(0x401f) + 1 ds_bpermute_b32, 28-40 waves/CU, 0 B spills!
-  assert C == 4 and R == 256 and D % 8 == 0 and di_dt == dtypes.float32 and xn_dt == dtypes.float32 and 1 <= T_pad <= 4
+  assert C == 4 and R == 256 and D % 8 == 0 and di_dt == dtypes.float32 and xn_dt == dtypes.float32 and 1 <= T_pad <= 6
   out, raw = _p(0, (1, T_pad, D), dtypes.float32), _p(1, (raw_bytes,), dtypes.uint8)
   di, xn = _p(2, (1, T_pad, di_w), di_dt), _p(3, (1, T_pad, C * D), xn_dt)
   kname = "gfx900_hc_up_mix_q8" if T_pad == 1 else f"gfx900_hc_up_mix_q8_t{T_pad}"
@@ -2903,7 +2903,7 @@ def gfx900_qsa_flash_decode_q8(H_kv:int, G:int, D_h:int, N_kv:int, kpool:int, K_
                                paged:bool=False, batched:bool=False, max_pages:int=4096) -> UOp:
   # Vega 10 Wave64 split-KV decode (T_pad in 1..4) reading split-tensor Q8_0 KV (int8[256] + half[8]).
   # 1 Wave64/WG (zero LDS, zero s_barrier), G_sub=4 Q heads/wave sharing each loaded K/V vector; feeds qsa_flash_combine!
-  assert D_h == 256 and 1 <= G <= 16 and 1 <= C <= 64 and 1 <= T_pad <= 4
+  assert D_h == 256 and 1 <= G <= 16 and 1 <= C <= 64 and 1 <= T_pad <= 6
   assert (not batched) or paged, "gfx900_qsa_flash_decode_q8 batched mode requires paged=True"
   H = H_kv * G
   g_split = G // 4 if (G > 4 and G % 4 == 0) else (2 if (G > 4 and G % 2 == 0) else 1)
@@ -3729,6 +3729,167 @@ def ple_conv_batch(C_hc:int, D:int, ple_hist:int, ple_dil:int, ple_k:int, T_pad:
   for j in range(ple_hist):
     st_ops.append(ple_states.after(win_vals[j])[sid, j, ch.valid(ok_tok)].store(win_vals[j + 1]))
   return UOp.group(*st_ops).end(tid, blk, tok).sink(arg=KernelInfo(name=f"qwen4_ple_conv_b{T_pad}", opts_to_apply=()))
+
+@functools.cache
+def gdn_conv_qknorm_batch_snap(H_k:int, H_v:int, D_h:int, K_conv:int, B:int, T_ver:int, n_slots:int, mtp_slots:int, max_snaps:int, *,
+                               qkv_dt:DType, w_dt:DType, qkv_stride:int=0) -> UOp:
+  # Batched multi-token (B slots x T_ver consecutive tokens) GDN conv1d + SiLU + Q/K L2 norm with per-slot intermediate snapshots!
+  assert D_h % 32 == 0 and 2 <= K_conv <= 16 and 1 <= B <= 4 and 2 <= T_ver <= 4 and n_slots >= mtp_slots >= 1 and max_snaps >= T_ver - 1
+  T_tot, conv_ch, hist, epl = B * T_ver, (2 * H_k + H_v) * D_h, K_conv - 1, D_h // 32
+  qs = qkv_stride or conv_ch
+  q_out, k_out = _p(0, (1, H_k, T_tot, D_h), dtypes.float32), _p(1, (1, H_k, T_tot, D_h), dtypes.float32)
+  v_out = _p(2, (1, H_v, T_tot, D_h), dtypes.float32)
+  conv_state = _p(3, (n_slots, hist, conv_ch), dtypes.float32)
+  conv_snap = _p(4, (mtp_slots, max_snaps, hist, conv_ch), dtypes.float32)
+  qkv, conv_w = _p(5, (1, T_tot, qs), qkv_dt), _p(6, (conv_ch, K_conv), w_dt)
+  slot_ids, positions = _p(7, (B,), dtypes.int32), _p(8, (T_tot,), dtypes.int32)
+  g = UOp.range(2 * H_k + H_v, 0, AxisType.GLOBAL)
+  bi = UOp.range(B, 1, AxisType.GLOBAL)
+  lane = UOp.range(WARP_SIZE, -1, AxisType.WARP)
+  z0, o1 = UOp.const(0.0, dtypes.float32), UOp.const(1.0, dtypes.float32)
+  sid_raw = slot_ids[bi].load().cast(dtypes.weakint)
+  pos0_raw = positions[bi * T_ver].load().cast(dtypes.weakint)
+  ok_b = (sid_raw >= 0) & (sid_raw < mtp_slots) & (pos0_raw >= 0)
+  sid = sid_raw.maximum(0).minimum(n_slots - 1)
+  sid_m = sid_raw.maximum(0).minimum(mtp_slots - 1)
+  is_zero = pos0_raw.eq(0)
+  is_q, is_qk = g < H_k, g < 2 * H_k
+  hk, hv = is_q.where(g, (g - H_k).maximum(0)).minimum(H_k - 1), (g - 2 * H_k).maximum(0).minimum(H_v - 1)
+  h_reg = UOp.alloc((epl, hist), dtypes.float32, addrspace=AddrSpace.REG)
+  e_l, j_l = UOp.range(epl, 2), UOp.range(hist, 3)
+  lc_l = lane * epl + e_l
+  h_ld = h_reg[e_l, j_l].store(is_zero.where(z0, conv_state[sid, j_l, g * D_h + lc_l].load())).end(j_l, e_l)
+  h_cur = h_reg.after(h_ld)
+  all_ops: list[UOp] = []
+  for t in range(T_ver):
+    tok = bi * T_ver + t
+    val_reg = UOp.alloc((epl,), dtypes.float32, addrspace=AddrSpace.REG)
+    ss = _reg((1,), 0.0, h_ld if t == 0 else all_ops[-1])
+    e_c = UOp.range(epl, 10 + t * 2)
+    lc_c = lane * epl + e_c
+    cur_v = ok_b.where(qkv[0, tok, g * D_h + lc_c].load().float(), z0)
+    acc = cur_v * conv_w[g * D_h + lc_c, hist].load().float()
+    for j in range(hist):
+      acc = acc + h_cur[e_c, j].load() * conv_w[g * D_h + lc_c, j].load().float()
+    yv = ok_b.where(acc * (o1 + _fast_exp2(-acc * LOG2E)).reciprocal(), z0)
+    st_ops = [val_reg[e_c].store(yv), ss[0].store(ss.after(e_c)[0].load() + yv * yv)]
+    nxt_vals = [h_cur[e_c, j + 1].load() if j + 1 < hist else cur_v for j in range(hist)]
+    if t < T_ver - 1:
+      for j in range(hist):
+        st_ops.append(conv_snap[sid_m, t, j, (g * D_h + lc_c).valid(ok_b)].store(nxt_vals[j]))
+        st_ops.append(h_cur[e_c, j].store(nxt_vals[j]))
+    else:
+      for j in range(hist):
+        st_ops.append(conv_state.after(h_ld)[sid, j, (g * D_h + lc_c).valid(ok_b)].store(nxt_vals[j]))
+    c_done = UOp.group(*st_ops).end(e_c)
+    inv = (warp_reduce(ss.after(c_done)[0].load(), full_wave=True, dpp=True) + UOp.const(1e-6, dtypes.float32)).rsqrt() * is_q.where(
+      UOp.const(D_h ** -0.5, dtypes.float32), o1)
+    val_r, e_o = val_reg.after(c_done), UOp.range(epl, 11 + t * 2)
+    lc_o, qk_v = lane * epl + e_o, val_r[e_o].load() * inv
+    t_done = UOp.group(q_out[0, hk, tok, lc_o.valid(is_q)].store(qk_v),
+                       k_out[0, hk, tok, lc_o.valid(is_qk & is_q.logical_not())].store(qk_v),
+                       v_out[0, hv, tok, lc_o.valid(is_qk.logical_not())].store(val_r[e_o].load())).end(e_o)
+    all_ops.append(t_done)
+    h_cur = h_cur.after(c_done)
+  return UOp.group(*all_ops).end(lane, bi, g).sink(arg=KernelInfo(name=f"qwen4_gdn_conv_bsnap_b{B}_t{T_ver}", opts_to_apply=()))
+
+@functools.cache
+def gdn_gated_delta_batch_snap(H_k:int, H_v:int, D_k:int, D_v:int, B:int, T_ver:int, n_slots:int, mtp_slots:int, max_snaps:int, *,
+                               dpp:bool=False) -> UOp:
+  # Batched multi-token (B slots x T_ver consecutive tokens) GDN recurrence with per-slot intermediate snapshots!
+  assert D_k % 32 == 0 and D_v % 4 == 0 and 1 <= B <= 4 and 2 <= T_ver <= 4 and n_slots >= mtp_slots >= 1 and max_snaps >= T_ver - 1
+  T_tot, k_blks, r_blk = B * T_ver, D_k // 32, 4
+  v_tiles = D_v // r_blk
+  core = _p(0, (1, H_v, T_tot, D_v), dtypes.float32)
+  state = _p(1, (n_slots, H_v, D_v, D_k), dtypes.float32)
+  state_snap = _p(2, (mtp_slots, max_snaps, H_v, D_v, D_k), dtypes.float32)
+  q, k, v = _p(3, (1, H_k, T_tot, D_k), dtypes.float32), _p(4, (1, H_k, T_tot, D_k), dtypes.float32), _p(5, (1, H_v, T_tot, D_v), dtypes.float32)
+  beta, alpha = _p(6, (1, H_v, T_tot), dtypes.float32), _p(7, (1, H_v, T_tot, 1), dtypes.float32)
+  slot_ids, positions = _p(8, (B,), dtypes.int32), _p(9, (T_tot,), dtypes.int32)
+  bi = UOp.range(B, 0, AxisType.GLOBAL)
+  wg = UOp.range(H_v * v_tiles, 1, AxisType.GLOBAL)
+  lane = UOp.range(WARP_SIZE, -1, AxisType.WARP)
+  bh_sc, row_base, z0 = wg // v_tiles, (wg % v_tiles) * r_blk, UOp.const(0.0, dtypes.float32)
+  bh_k = bh_sc % H_k
+  sid_raw = slot_ids[bi].load().cast(dtypes.weakint)
+  pos0_raw = positions[bi * T_ver].load().cast(dtypes.weakint)
+  ok_b = (sid_raw >= 0) & (sid_raw < mtp_slots) & (pos0_raw >= 0)
+  sid = sid_raw.maximum(0).minimum(n_slots - 1)
+  sid_m = sid_raw.maximum(0).minimum(mtp_slots - 1)
+  is_zero = pos0_raw.eq(0)
+  ci_u, r_init = UOp.range(k_blks, 604, AxisType.UPCAST), UOp.range(r_blk, 603, AxisType.UPCAST)
+  col_sc = lane * k_blks + ci_u
+  cur_sc = UOp.alloc((r_blk, k_blks), dtypes.float32, addrspace=AddrSpace.REG)
+  ld_st = cur_sc[r_init, ci_u].store(is_zero.where(z0, state[sid, bh_sc, row_base + r_init, col_sc].load().float())).end(ci_u, r_init)
+  cur_sc = cur_sc.after(ld_st)
+  all_ops: list[UOp] = []
+  for t in range(T_ver):
+    tok = bi * T_ver + t
+    kv_s, qv_s = k[0, bh_k, tok, col_sc].load(), q[0, bh_k, tok, col_sc].load()
+    bv_s, av_s = beta[0, bh_sc, tok].load(), alpha[0, bh_sc, tok, 0].load()
+    kqv_s = warp_reduce((kv_s * qv_s).reduce(ci_u, arg=(Ops.ADD, 0)), full_wave=True, dpp=dpp)
+    step_ops: list[UOp] = []
+    for r_i in range(r_blk):
+      row_i = row_base + r_i
+      dec = cur_sc[r_i, ci_u].load() * av_s
+      delta = (v[0, bh_sc, tok, row_i].load() - warp_reduce((dec * kv_s).reduce(ci_u, arg=(Ops.ADD, 0)), full_wave=True, dpp=dpp)) * bv_s
+      q_red = warp_reduce((dec * qv_s).reduce(ci_u, arg=(Ops.ADD, 0)), full_wave=True, dpp=dpp)
+      new_s = dec + delta * kv_s
+      step_ops.append(core[0, bh_sc, tok, row_i.valid(lane.eq(0))].store(ok_b.where(q_red + delta * kqv_s, z0)))
+      if t < T_ver - 1:
+        step_ops.append(state_snap[sid_m, t, bh_sc, row_i.valid(ok_b), col_sc].store(new_s).end(ci_u))
+        step_ops.append(cur_sc[r_i, ci_u].store(new_s).end(ci_u))
+      else:
+        step_ops.append(state.after(ld_st)[sid, bh_sc, row_i.valid(ok_b), col_sc].store(new_s).end(ci_u))
+    st_done = UOp.group(*step_ops)
+    all_ops.append(st_done)
+    cur_sc = cur_sc.after(st_done)
+  return UOp.group(*all_ops).end(lane, wg, bi).sink(arg=KernelInfo(name=f"qwen4_gdn_bsnap_b{B}_t{T_ver}", opts_to_apply=()))
+
+@functools.cache
+def ple_conv_batch_snap(C_hc:int, D:int, ple_hist:int, ple_dil:int, ple_k:int, B:int, T_ver:int, n_slots:int, mtp_slots:int, max_snaps:int, *,
+                        nc_dt:DType, w_dt:DType) -> UOp:
+  # Batched multi-token (B slots x T_ver consecutive tokens) PLE dilated depthwise conv1d + SiLU with per-slot intermediate snapshots!
+  width, T_tot = C_hc * D, B * T_ver
+  assert width % 64 == 0 and ple_hist >= 1 and ple_k >= 1 and 1 <= B <= 4 and 2 <= T_ver <= 4 and n_slots >= mtp_slots >= 1 and max_snaps >= T_ver - 1
+  pconv_out = _p(0, (1, T_tot, width), dtypes.float32)
+  ple_states = _p(1, (n_slots, ple_hist, width), dtypes.float32)
+  ple_snaps = _p(2, (mtp_slots, max_snaps, ple_hist, width), dtypes.float32)
+  nc = _p(3, (1, T_tot, width), nc_dt)
+  pcw = _p(4, (width, ple_k), w_dt)
+  slot_ids, positions = _p(5, (B,), dtypes.int32), _p(6, (T_tot,), dtypes.int32)
+  bi = UOp.range(B, 0, AxisType.GLOBAL)
+  blk = UOp.range(width // 64, 1, AxisType.GLOBAL)
+  tid = UOp.range(64, 2, AxisType.LOCAL)
+  ch = blk * 64 + tid
+  z0, o1 = UOp.const(0.0, dtypes.float32), UOp.const(1.0, dtypes.float32)
+  sid_raw = slot_ids[bi].load().cast(dtypes.weakint)
+  pos0_raw = positions[bi * T_ver].load().cast(dtypes.weakint)
+  ok_b = (sid_raw >= 0) & (sid_raw < mtp_slots) & (pos0_raw >= 0)
+  sid = sid_raw.maximum(0).minimum(n_slots - 1)
+  sid_m = sid_raw.maximum(0).minimum(mtp_slots - 1)
+  is_zero = pos0_raw.eq(0)
+  init_vals = [is_zero.where(z0, ple_states[sid, j, ch].load().float()) for j in range(ple_hist)]
+  pw = [pcw[ch, j].load().float() for j in range(ple_k)]
+  win = list(init_vals)
+  st_ops: list[UOp] = []
+  for t in range(T_ver):
+    tok = bi * T_ver + t
+    cur_v = ok_b.where(nc[0, tok, ch].load().float(), z0)
+    win.append(cur_v)
+    acc = z0
+    for j in range(ple_k):
+      acc = acc + win[j * ple_dil] * pw[j]
+    yv = ok_b.where(acc * (o1 + _fast_exp2(-acc * LOG2E)).reciprocal(), z0)
+    st_ops.append(pconv_out[0, tok, ch].store(yv))
+    win = win[1:]
+    if t < T_ver - 1:
+      for j in range(ple_hist):
+        st_ops.append(ple_snaps[sid_m, t, j, ch.valid(ok_b)].store(win[j]))
+    else:
+      for j in range(ple_hist):
+        st_ops.append(ple_states.after(init_vals[j])[sid, j, ch.valid(ok_b)].store(win[j]))
+  return UOp.group(*st_ops).end(tid, blk, bi).sink(arg=KernelInfo(name=f"qwen4_ple_conv_bsnap_b{B}_t{T_ver}", opts_to_apply=()))
 
 @functools.cache
 def mtp_eh_norm_cat(C:int, D:int, T_pad:int, *, eps:float, e_dt:DType, h_dt:DType, we_dt:DType, wh_dt:DType, out_dt:DType) -> UOp:

@@ -841,7 +841,8 @@ class TestSchedulerITLPacingAndDynamicMTP(unittest.TestCase):
       self.assertEqual(runner.n_slots, 2)
       self.assertIsNotNone(runner.mtp)
       self.assertIsNotNone(runner.slot_runners[0].mtp)
-      self.assertIsNone(runner.slot_runners[1].mtp)
+      self.assertIsNotNone(runner.slot_runners[1].mtp)
+      self.assertIsNotNone(runner.batch_mtp)
       self.assertEqual(runner.mtp.max_draft, 2)
       # Exercise slot 0 prefill + MTP draft/verify + slot 1 prefill + batch decode on NULL:HIP:gfx900
       runner.slot_runners[0].prefill_range([1, 2, 3, 4], 0, 4, temperature=0.0)
@@ -954,7 +955,9 @@ class TestPhase1BStaticBucketsAndB2b(unittest.TestCase):
       self.assertEqual(runner.page_manager.num_pages, ctx // 64)
       self.assertEqual(sorted(runner.static_batch_jits.keys()), [1, 2, 3, 4])
       self.assertIsNotNone(runner.slot_runners[0].mtp)
-      for s in (1, 2, 3): self.assertIsNone(runner.slot_runners[s].mtp)
+      self.assertIsNotNone(runner.slot_runners[1].mtp)
+      self.assertIsNotNone(runner.batch_mtp)
+      for s in (2, 3): self.assertIsNone(runner.slot_runners[s].mtp)
 
       # Verify ALL 4 static buckets B=1, 2, 3, 4 compile, execute, and capture cleanly (including B=4 t4 kernels!)
       for B in (1, 2, 3, 4):

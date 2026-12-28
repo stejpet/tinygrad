@@ -19,6 +19,7 @@ PIPE_OVERLAP = ContextVar("PIPE_OVERLAP", 1)
 PIPE_OVERLAP_256_MAX = ContextVar("PIPE_OVERLAP_256_MAX", 3072)
 MTP_ADAPTIVE = ContextVar("MTP_ADAPTIVE", 1)
 MTP_COST_RATIO = ContextVar("MTP_COST_RATIO", 0.0)
+MTP_BATCH2 = ContextVar("MTP_BATCH2", 1)
 
 def sample_logits(logits:np.ndarray, temperature:float=0.0, top_k:int=0, top_p:float=1.0, min_p:float=0.0,
                   rng:np.random.Generator|None=None) -> int:
@@ -580,6 +581,112 @@ class _AdaptiveMTP:
       if (e1 + self.ema_p1 * self.ema_p2) / (e1 * self.ratio) < 1.0 - self.hyst:
         self.cur_depth, self.probe_cnt = 1, 0
 
+def _unpack_batch_draft2_out(d12_out:Any, is_greedy:list[bool], temperatures:list[float]) -> tuple[list[list[int]], list[list[tuple[np.ndarray, np.ndarray]]]]:
+  if isinstance(d12_out, (tuple, list)) and len(d12_out) == 2 and d12_out[1].dtype != dtypes.int32:
+    d12_np = _fast_host_numpy(d12_out[0]).reshape(-1)
+    toks = [[int(d12_np[0]), int(d12_np[2])], [int(d12_np[1]), int(d12_np[3])]]
+    if is_greedy[0] and is_greedy[1]: return toks, [[], []]
+    c12_np = _fast_host_numpy(d12_out[1])
+    dists: list[list[tuple[np.ndarray, np.ndarray]]] = [[], []]
+    for bi in range(2):
+      if not is_greedy[bi]:
+        dists[bi] = [_cands_dist(c12_np[j, bi], temperature=temperatures[bi], top_k=0, top_p=1.0, min_p=0.0) for j in range(2)]
+    return toks, dists
+  d12_np = _fast_host_numpy(d12_out).reshape(-1)
+  toks = [[int(d12_np[0]), int(d12_np[2])], [int(d12_np[1]), int(d12_np[3])]]
+  dists = [[] if is_greedy[bi] else [(np.array([t], dtype=np.int32), np.array([1.0], dtype=np.float64)) for t in toks[bi]] for bi in range(2)]
+  return toks, dists
+
+class BatchMTPBundle:
+  """Batched B=2 synced-depth MTP JIT bundle (shared paged blk.40 KV + stacked per-slot snapshots)."""
+  def __init__(self, max_draft:int, mtp_slots:int, draft_jits:dict[int, _TinyJit], draft_chain_jit:_TinyJit|None,
+               verify_jits:dict[int, _TinyJit], tok_dev:str, draft2_jits:dict[int, _TinyJit]|None=None,
+               draft_vocab:int=0,
+               draft_full_jits:dict[int, _TinyJit]|None=None,
+               draft_chain_full_jit:_TinyJit|None=None,
+               draft2_full_jits:dict[int, _TinyJit]|None=None,
+               draft2_stochastic:bool=False):
+    self.max_draft = max_draft
+    self.mtp_slots = mtp_slots
+    self.draft_jits = draft_jits
+    self.draft_chain_jit = draft_chain_jit
+    self.draft2_jits = draft2_jits
+    self.verify_jits = verify_jits
+    self.tok_dev = tok_dev
+    self.draft_vocab = int(draft_vocab)
+    self.draft_full_jits = draft_full_jits
+    self.draft_chain_full_jit = draft_chain_full_jit
+    self.draft2_full_jits = draft2_full_jits
+    self.draft2_stochastic = bool(draft2_stochastic)
+
+  @property
+  def has_full_vocab_fallback(self) -> bool:
+    return self.draft_vocab > 0 and self.draft_full_jits is not None
+
+class _JointAdaptiveMTP:
+  """Synced-depth expected-throughput adaptive MTP depth controller for B=2 (d=0 <-> d=1 <-> d=2)."""
+  def __init__(self, max_draft:int, enabled:bool=True, cost_ratio:float=0.0, alpha:float=0.25,
+               probe_interval:int=16, hyst:float=0.02, default_ratio:float=1.24,
+               drop_p1_thresh:float=0.25, min_drop_steps:int=8):
+    self.max_draft = max_draft
+    self.enabled = enabled and max_draft >= 2
+    self.cost_ratio, self.alpha, self.probe_interval, self.hyst, self.default_ratio = cost_ratio, alpha, probe_interval, hyst, default_ratio
+    self.drop_p1_thresh, self.min_drop_steps = drop_p1_thresh, min_drop_steps
+    self.cur_depth = 1 if self.enabled else max_draft
+    self.ema_p1, self.ema_p2 = 0.70, 0.60
+    self.ema_t1, self.ema_t2 = 0.0, 0.0
+    self.steps, self.probe_cnt = 0, 0
+    self.disabled = False
+
+  def reset_pair(self) -> None:
+    self.cur_depth = 1 if self.enabled else self.max_draft
+    self.ema_p1, self.ema_p2 = 0.70, 0.60
+    self.steps, self.probe_cnt = 0, 0
+    self.disabled = False
+
+  @property
+  def ratio(self) -> float:
+    if self.cost_ratio > 0.0: return self.cost_ratio
+    if self.ema_t1 > 0.0 and self.ema_t2 > 0.0: return min(max(self.ema_t2 / self.ema_t1, 1.05), 1.45)
+    return self.default_ratio
+
+  def next_depth(self) -> int:
+    if self.disabled: return 0
+    if not self.enabled: return self.max_draft
+    if self.steps == 0: return 1
+    if self.cur_depth == 1:
+      e1, r = 1.0 + self.ema_p1, self.ratio
+      gain = (e1 + self.ema_p1 * self.ema_p2) / (e1 * r)
+      max_gain = (1.0 + 2.0 * self.ema_p1) / (e1 * r)
+      self.probe_cnt += 1
+      if gain > 1.0 + self.hyst or (self.probe_cnt >= self.probe_interval and max_gain > 1.0 + self.hyst):
+        self.cur_depth, self.probe_cnt = 2, 0
+    return self.cur_depth
+
+  def update(self, depth:int, accs:Sequence[int], dt:float=0.0) -> None:
+    if depth <= 0 or not accs: return
+    self.steps += 1
+    a = self.alpha
+    p1_obs = sum(1.0 for x in accs if x >= 1) / len(accs)
+    self.ema_p1 = (1.0 - a) * self.ema_p1 + a * p1_obs
+    if depth >= 2:
+      p1_hits = [x for x in accs if x >= 1]
+      if p1_hits:
+        p2_obs = sum(1.0 for x in p1_hits if x >= 2) / len(p1_hits)
+        self.ema_p2 = (1.0 - a) * self.ema_p2 + a * p2_obs
+    if dt >= 3e-3:
+      if depth == 1:
+        self.ema_t1 = dt if (self.ema_t1 <= 0.0 or dt < 0.5 * self.ema_t1) else 0.85 * self.ema_t1 + 0.15 * min(dt, 2.0 * self.ema_t1)
+      elif depth >= 2:
+        self.ema_t2 = dt if (self.ema_t2 <= 0.0 or dt < 0.5 * self.ema_t2) else 0.85 * self.ema_t2 + 0.15 * min(dt, 2.0 * self.ema_t2)
+    if self.enabled and depth >= 2 and any(x < 2 for x in accs):
+      e1 = 1.0 + self.ema_p1
+      if (e1 + self.ema_p1 * self.ema_p2) / (e1 * self.ratio) < 1.0 - self.hyst:
+        self.cur_depth, self.probe_cnt = 1, 0
+    if self.enabled and self.drop_p1_thresh > 0.0 and self.steps >= self.min_drop_steps and self.ema_p1 < self.drop_p1_thresh:
+      self.disabled = True
+      self.cur_depth = 0
+
 MediaSpan = tuple[int, int, int, str]  # (tok_offset, ny, nx, sha256)
 
 def _media_in_prefix(media_spans:tuple[MediaSpan, ...], length:int) -> tuple[MediaSpan, ...]:
@@ -642,7 +749,58 @@ def _clone_slot_jits(src:LLMRunner, dst:LLMRunner) -> bool:
       dst_fn = dst.jits[cs].fxn if cs in dst.jits else None
       dst._pipe_jits[cs] = [_clone_jit(pj_list[0], fxn=dst_fn, buf_map=buf_map, scratch_pool=dst._pipe_scratch_pool(s))
                             for s in range(len(pj_list))]
+  if src.mtp is not None and dst.mtp is not None:
+    sm, dm = src.mtp, dst.mtp
+    for k, sj in sm.draft_jits.items():
+      if sj.captured is not None and k in dm.draft_jits and dm.draft_jits[k].captured is None:
+        dm.draft_jits[k] = _clone_jit(sj, fxn=dm.draft_jits[k].fxn, buf_map=buf_map)
+    if sm.draft_chain_jit is not None and sm.draft_chain_jit.captured is not None and dm.draft_chain_jit is not None and dm.draft_chain_jit.captured is None:
+      dm.draft_chain_jit = _clone_jit(sm.draft_chain_jit, fxn=dm.draft_chain_jit.fxn, buf_map=buf_map)
+    if sm.draft2_jits is not None and dm.draft2_jits is not None:
+      for k, sj in sm.draft2_jits.items():
+        if sj.captured is not None and k in dm.draft2_jits and dm.draft2_jits[k].captured is None:
+          dm.draft2_jits[k] = _clone_jit(sj, fxn=dm.draft2_jits[k].fxn, buf_map=buf_map)
+    if sm.draft_full_jits is not None and dm.draft_full_jits is not None:
+      for k, sj in sm.draft_full_jits.items():
+        if sj.captured is not None and k in dm.draft_full_jits and dm.draft_full_jits[k].captured is None:
+          dm.draft_full_jits[k] = _clone_jit(sj, fxn=dm.draft_full_jits[k].fxn, buf_map=buf_map)
+    if sm.draft_chain_full_jit is not None and sm.draft_chain_full_jit.captured is not None and dm.draft_chain_full_jit is not None and dm.draft_chain_full_jit.captured is None:
+      dm.draft_chain_full_jit = _clone_jit(sm.draft_chain_full_jit, fxn=dm.draft_chain_full_jit.fxn, buf_map=buf_map)
+    if sm.draft2_full_jits is not None and dm.draft2_full_jits is not None:
+      for k, sj in sm.draft2_full_jits.items():
+        if sj.captured is not None and k in dm.draft2_full_jits and dm.draft2_full_jits[k].captured is None:
+          dm.draft2_full_jits[k] = _clone_jit(sj, fxn=dm.draft2_full_jits[k].fxn, buf_map=buf_map)
+    for k, sj in sm.verify_jits.items():
+      if sj.captured is not None and k in dm.verify_jits and dm.verify_jits[k].captured is None:
+        dm.verify_jits[k] = _clone_jit(sj, fxn=dm.verify_jits[k].fxn, buf_map=buf_map)
+    for k, sj in sm.rollback_jits.items():
+      if sj.captured is not None and k in dm.rollback_jits and dm.rollback_jits[k].captured is None:
+        dm.rollback_jits[k] = _clone_jit(sj, fxn=dm.rollback_jits[k].fxn, buf_map=buf_map)
+    for k, sj in sm.sync_pending_jits.items():
+      if sj.captured is not None and k in dm.sync_pending_jits and dm.sync_pending_jits[k].captured is None:
+        dm.sync_pending_jits[k] = _clone_jit(sj, fxn=dm.sync_pending_jits[k].fxn, buf_map=buf_map)
   return True
+
+def _clone_mtp_bundle(src:MTPBundle, buf_map:dict[UOp, UOp]) -> MTPBundle:
+  return MTPBundle(
+    src.max_draft,
+    {k: _clone_jit(j, buf_map=buf_map) for k, j in src.draft_jits.items() if j.captured is not None},
+    _clone_jit(src.draft_chain_jit, buf_map=buf_map) if (src.draft_chain_jit is not None and src.draft_chain_jit.captured is not None) else None,
+    {k: _clone_jit(j, buf_map=buf_map) for k, j in src.verify_jits.items() if j.captured is not None},
+    {k: _clone_jit(j, buf_map=buf_map) for k, j in src.rollback_jits.items() if j.captured is not None},
+    {k: _clone_jit(j, buf_map=buf_map) for k, j in src.sync_pending_jits.items() if j.captured is not None},
+    src.tok_dev,
+    draft2_jits=({k: _clone_jit(j, buf_map=buf_map) for k, j in src.draft2_jits.items() if j.captured is not None}
+                 if src.draft2_jits is not None else None),
+    draft_vocab=src.draft_vocab,
+    draft_full_jits=({k: _clone_jit(j, buf_map=buf_map) for k, j in src.draft_full_jits.items() if j.captured is not None}
+                     if src.draft_full_jits is not None else None),
+    draft_chain_full_jit=(_clone_jit(src.draft_chain_full_jit, buf_map=buf_map)
+                          if (src.draft_chain_full_jit is not None and src.draft_chain_full_jit.captured is not None) else None),
+    draft2_full_jits=({k: _clone_jit(j, buf_map=buf_map) for k, j in src.draft2_full_jits.items() if j.captured is not None}
+                      if src.draft2_full_jits is not None else None),
+    draft2_stochastic=src.draft2_stochastic,
+  )
 
 class LLMRunner:
   def __init__(self, jits:dict[int, _TinyJit], weights:dict[str, Tensor], max_context:int, sw:int=0, ring:int=0, recurrent:bool=False,
@@ -657,7 +815,8 @@ class LLMRunner:
                share_slot_jits:bool=False,
                static_batch_jits:dict[int, _TinyJit]|None=None, page_manager:PageManager|None=None, max_pages:int=0,
                sync_slot_bt_fn:Callable[[int, list[int]], None]|None=None, batch_ple_writes:list[Callable]|None=None,
-               slot_idx:int=0, prefill_chunk:int|None=None, kv_cache_specs:Sequence[KVCacheSliceSpec]|None=None):
+               slot_idx:int=0, prefill_chunk:int|None=None, kv_cache_specs:Sequence[KVCacheSliceSpec]|None=None,
+               batch_mtp:BatchMTPBundle|None=None):
     assert 1 in jits, "jits must include decode bucket 1"
     self.jits, self.weights, self.max_context = jits, weights, max_context
     self.sw, self.ring, self.recurrent = sw, ring, recurrent
@@ -696,8 +855,22 @@ class LLMRunner:
     self._cached_media: tuple[MediaSpan, ...] = ()
     self._ring_hwm = 0
     self.mtp = mtp
+    self.batch_mtp: BatchMTPBundle|None = batch_mtp
     self._mtp_tok_bufs: dict[int, Tensor] = {}
     self.mtp_stats: dict[str, int] = {"steps": 0, "drafts": 0, "accepted": 0, "tokens": 0, "depth1": 0, "depth2": 0, "full_vocab_steps": 0}
+    self._bmtp_tok_bufs: dict[int, Tensor] = {}
+    self._bmtp_hidx_bufs: dict[int, Tensor] = {}
+    self._bmtp_sid_bufs: dict[int, Tensor] = {}
+    self._bmtp_pos_bufs: dict[int, Tensor] = {}
+    self._bmtp_pos2_bufs: dict[int, Tensor] = {}
+    self._bmtp_bt_bufs: dict[int, Tensor] = {}
+    self._bmtp_bt2_bufs: dict[int, Tensor] = {}
+    self._bmtp_temp_bufs: dict[int, Tensor] = {}
+    self._bmtp_bt_last: dict[int, tuple[int, tuple[int, ...]]] = {}
+    self._bmtp_bt2_last: dict[int, tuple[int, tuple[int, ...]]] = {}
+    self._bmtp_sid_last: dict[int, tuple[int, ...]] = {}
+    self._bmtp_temp_last: dict[int, tuple[float, ...]] = {}
+    self._v_start_pos2 = UOp.variable("start_pos2", 0, max(max_context - 1, 1))
     self.static_batch_jits: dict[int, _TinyJit] = dict(static_batch_jits or {})
     self.page_manager: PageManager|None = page_manager
     self.max_pages: int = max_pages
@@ -972,25 +1145,28 @@ class LLMRunner:
       buf_t.uop.buffer.copy_from(Buffer("NPY", 4 * len(arr), opaque=memoryview(arr).cast("B")))
     return buf_t
 
-  def _sb_bt_tensor(self, B_pad:int, sid_pad:list[int]) -> Tensor:
+  def _sb_bt_tensor(self, B_pad:int, sid_pad:list[int], *, bufs:dict[int, Tensor]|None=None,
+                    last:dict[int, tuple[int, tuple[int, ...]]]|None=None) -> Tensor:
+    bt_bufs = self._sb_bt_bufs if bufs is None else bufs
+    bt_last = self._sb_bt_last if last is None else last
     n = B_pad * self.max_pages
     pm = self.page_manager
     assert pm is not None
     bt_key = (pm.version, tuple(sid_pad))
     if Device.DEFAULT == "NULL" or Device.DEFAULT.split(":")[0] != "AMD":
-      if Device.DEFAULT != "NULL" and (buf_t := self._sb_bt_bufs.get(B_pad)) is not None and self._sb_bt_last.get(B_pad) == bt_key:
+      if Device.DEFAULT != "NULL" and (buf_t := bt_bufs.get(B_pad)) is not None and bt_last.get(B_pad) == bt_key:
         return buf_t
       bt_arr = array.array("i", [0]) * n
       pm.fill_block_table_buf(sid_pad, bt_arr, max_pages=self.max_pages)
-      buf_t = self._sb_i32_tensor(self._sb_bt_bufs, B_pad, (B_pad, self.max_pages), bt_arr)
-      if Device.DEFAULT != "NULL": self._sb_bt_last[B_pad] = bt_key
+      buf_t = self._sb_i32_tensor(bt_bufs, B_pad, (B_pad, self.max_pages), bt_arr)
+      if Device.DEFAULT != "NULL": bt_last[B_pad] = bt_key
       return buf_t
-    if (buf_t := self._sb_bt_bufs.get(B_pad)) is None:
+    if (buf_t := bt_bufs.get(B_pad)) is None:
       b = Buffer(Device.DEFAULT, 4 * n, options=BufferSpec(host=True, uncached=True, cpu_access=True)).allocate()
       b._host_mv()[:] = bytes(4 * n)
       buf_t = Tensor(UOp.from_buffer(b, dtypes.int32).reshape((B_pad, self.max_pages)))
-      self._sb_bt_bufs[B_pad] = buf_t
-    elif self._sb_bt_last.get(B_pad) == bt_key:
+      bt_bufs[B_pad] = buf_t
+    elif bt_last.get(B_pad) == bt_key:
       return buf_t
     hmv_b = buf_t.uop.buffer._host_mv()
     for bi, sid in enumerate(sid_pad):
@@ -1000,7 +1176,7 @@ class LLMRunner:
         if n_pg > 0:
           base_b = bi * self.max_pages * 4
           hmv_b[base_b:base_b + n_pg * 4] = memoryview(array.array("i", pages[:n_pg])).cast("B")
-    self._sb_bt_last[B_pad] = bt_key
+    bt_last[B_pad] = bt_key
     return buf_t
 
   def _sb_f32_tensor(self, cache:dict[int, Tensor], key:int, shape:tuple[int, ...], vals:list[float],
@@ -1326,6 +1502,202 @@ class LLMRunner:
       mtp.sync_pending_jits[0]()
     return prev_acc
 
+  def decode_mtp_batch2_step(self, slot_ids:tuple[int, int], last_toks:list[int], start_poses:list[int],
+                             histories:Sequence[Sequence[int]], ctrl:_JointAdaptiveMTP,
+                             prev_accs:list[int], prev_toks_list:list[list[int]],
+                             temperatures:list[float], top_ks:list[int], top_ps:list[float], min_ps:list[float],
+                             use_full_vocab:bool=False,
+                             vocab_wins:Sequence[_DraftVocabWindow|None]|None=None,
+                             ) -> list[tuple[list[int], int, list[int], int]]|None:
+    bmtp = self.batch_mtp
+    assert bmtp is not None and len(slot_ids) == 2
+    s0, s1 = slot_ids
+    max_d_avail = min(bmtp.max_draft, self.max_context - max(start_poses) - 2)
+    req_depth = ctrl.next_depth()
+    if req_depth <= 0 or max_d_avail <= 0: return None
+    depth = min(req_depth, max_d_avail)
+    while depth > 1 and (depth + 1) not in bmtp.verify_jits: depth -= 1
+    if (depth + 1) not in bmtp.verify_jits: return None
+    T_ver = depth + 1
+    T_tot = 2 * T_ver
+    for bi, s in enumerate(slot_ids):
+      if self.page_manager is not None: self.page_manager.allocate_for_range(s, 0, start_poses[bi] + bmtp.max_draft + 2)
+    is_greedy = [(temperatures[bi] <= 0.0 or top_ks[bi] == 1 or top_ps[bi] <= 0.0 or min_ps[bi] >= 1.0) for bi in range(2)]
+    all_greedy = is_greedy[0] and is_greedy[1]
+    mtp_t0 = time.perf_counter()
+
+    k_catch = [prev_accs[bi] + 1 for bi in range(2)]
+    K_max = max(k_catch)
+    T_d = 2 * K_max
+    d_toks_pad: list[int] = []
+    d_pos_pad: list[int] = []
+    d_hidx_pad: list[int] = []
+    d_bt_sids: list[int] = []
+    for bi, s in enumerate(slot_ids):
+      d_in = [*prev_toks_list[bi], last_toks[bi]]
+      d_pos0 = start_poses[bi] - prev_accs[bi]
+      pad = K_max - k_catch[bi]
+      d_toks_pad.extend([0] * pad)
+      d_toks_pad.extend(d_in)
+      d_pos_pad.extend([-1] * pad)
+      d_pos_pad.extend(d_pos0 + j for j in range(k_catch[bi]))
+      d_hidx_pad.extend([0] * pad)
+      d_hidx_pad.extend(s * (bmtp.max_draft + 1) + j for j in range(k_catch[bi]))
+      d_bt_sids.extend([s] * K_max)
+    d_tok_t = self._sb_i32_tensor(self._bmtp_tok_bufs, T_d, (1, T_d), d_toks_pad)
+    d_hidx_t = self._sb_i32_tensor(self._bmtp_hidx_bufs, T_d, (T_d,), d_hidx_pad)
+    d_pos_t = self._sb_i32_tensor(self._bmtp_pos_bufs, T_d, (T_d,), d_pos_pad)
+    d_bt_t = self._sb_bt_tensor(T_d, d_bt_sids, bufs=self._bmtp_bt_bufs, last=self._bmtp_bt_last)
+    d_temp_t = self._sb_f32_tensor(self._bmtp_temp_bufs, 2, (2,), temperatures, self._bmtp_temp_last)
+    d_max_pos_v = self._v_start_pos.bind(max(start_poses))
+
+    full_v = (any(vw is not None and vw.use_full for vw in vocab_wins) if vocab_wins is not None else use_full_vocab) and bmtp.has_full_vocab_fallback
+    d1_jits = bmtp.draft_full_jits if (full_v and bmtp.draft_full_jits is not None) else bmtp.draft_jits
+    dchain_jit = bmtp.draft_chain_full_jit if (full_v and bmtp.draft_chain_full_jit is not None) else bmtp.draft_chain_jit
+    d2_jits = bmtp.draft2_full_jits if (full_v and bmtp.draft2_full_jits is not None) else bmtp.draft2_jits
+    draft_toks: list[list[int]] = [[], []]
+    draft_dists: list[list[tuple[np.ndarray, np.ndarray]]] = [[], []]
+    if depth >= 2 and d2_jits is not None and K_max in d2_jits and (all_greedy or bmtp.draft2_stochastic):
+      pos2_t = self._sb_i32_tensor(self._bmtp_pos2_bufs, 2, (2,), [start_poses[0] + 1, start_poses[1] + 1])
+      bt2_t = self._sb_bt_tensor(2, [s0, s1], bufs=self._bmtp_bt2_bufs, last=self._bmtp_bt2_last)
+      max_pos2_v = self._v_start_pos2.bind(max(start_poses[0] + 1, start_poses[1] + 1))
+      d12_out = _realize_ret(d2_jits[K_max](d_tok_t, d_hidx_t, d_pos_t, d_bt_t, pos2_t, bt2_t, d_temp_t, d_max_pos_v, max_pos2_v))
+      draft_toks, draft_dists = _unpack_batch_draft2_out(d12_out, is_greedy, temperatures)
+    else:
+      d1_out = _realize_ret(d1_jits[K_max](d_tok_t, d_hidx_t, d_pos_t, d_bt_t, d_temp_t, d_max_pos_v))
+      d_use_cands = (d1_out.dtype != dtypes.int32)
+      if d_use_cands:
+        d1_np = _fast_host_numpy(d1_out, rows=2)
+        for bi in range(2):
+          if is_greedy[bi]:
+            draft_toks[bi].append(_fast_cands_argmax(d1_np[bi]))
+          else:
+            idxs, probs = _cands_dist(d1_np[bi], temperature=temperatures[bi], top_k=top_ks[bi], top_p=top_ps[bi], min_p=min_ps[bi])
+            draft_toks[bi].append(_sample_from_dist(idxs, probs))
+            draft_dists[bi].append((idxs, probs))
+      else:
+        d1_ids = _fast_host_numpy(d1_out).reshape(-1)
+        for bi in range(2): draft_toks[bi].append(int(d1_ids[bi]))
+      if depth >= 2 and dchain_jit is not None:
+        dc_tok_t = self._sb_i32_tensor(self._bmtp_tok_bufs, 2, (1, 2), [draft_toks[0][0], draft_toks[1][0]])
+        dc_pos_t = self._sb_i32_tensor(self._bmtp_pos2_bufs, 2, (2,), [start_poses[0] + 1, start_poses[1] + 1])
+        dc_bt_t = self._sb_bt_tensor(2, [s0, s1], bufs=self._bmtp_bt2_bufs, last=self._bmtp_bt2_last)
+        dc_max_pos_v = self._v_start_pos.bind(max(start_poses[0] + 1, start_poses[1] + 1))
+        d2_out = _realize_ret(dchain_jit(dc_tok_t, dc_pos_t, dc_bt_t, d_temp_t, dc_max_pos_v))
+        if d2_out.dtype != dtypes.int32:
+          d2_np = _fast_host_numpy(d2_out, rows=2)
+          for bi in range(2):
+            if is_greedy[bi]:
+              draft_toks[bi].append(_fast_cands_argmax(d2_np[bi]))
+            else:
+              idxs, probs = _cands_dist(d2_np[bi], temperature=temperatures[bi], top_k=top_ks[bi], top_p=top_ps[bi], min_p=min_ps[bi])
+              draft_toks[bi].append(_sample_from_dist(idxs, probs))
+              draft_dists[bi].append((idxs, probs))
+        else:
+          d2_ids = _fast_host_numpy(d2_out).reshape(-1)
+          for bi in range(2): draft_toks[bi].append(int(d2_ids[bi]))
+
+    ver_toks_flat: list[int] = []
+    ver_pos_flat: list[int] = []
+    ver_bt_sids: list[int] = []
+    ver_temps_flat: list[float] = []
+    cand_seqs: list[list[int]] = []
+    prev_cached: list[list[int]] = []
+    for bi, s in enumerate(slot_ids):
+      sr = self.slot_runners[s]
+      ver_toks_flat.append(last_toks[bi])
+      ver_toks_flat.extend(draft_toks[bi])
+      ver_pos_flat.extend(start_poses[bi] + j for j in range(T_ver))
+      ver_bt_sids.extend([s] * T_ver)
+      ver_temps_flat.extend([temperatures[bi]] * T_ver)
+      cand_seqs.append(list(histories[bi][:start_poses[bi] + 1]) + draft_toks[bi])
+      sr._ring_hwm = max(sr._ring_hwm, start_poses[bi] + T_ver)
+      prev_cached.append(sr._cached_tokens)
+      if sr.recurrent: sr._cached_tokens = []
+    if self.batch_ple_writes:
+      for write in self.batch_ple_writes: write(slot_ids, cand_seqs, start_poses, T_tot, n_toks_per_slot=T_ver)
+    v_tok_t = self._sb_i32_tensor(self._bmtp_tok_bufs, 100 + T_tot, (1, T_tot), ver_toks_flat)
+    v_sid_t = self._sb_i32_tensor(self._bmtp_sid_bufs, 2, (2,), [s0, s1], self._bmtp_sid_last)
+    v_pos_t = self._sb_i32_tensor(self._bmtp_pos_bufs, 100 + T_tot, (T_tot,), ver_pos_flat)
+    v_bt_t = self._sb_bt_tensor(T_tot, ver_bt_sids, bufs=self._bmtp_bt_bufs, last=self._bmtp_bt_last)
+    v_temp_t = self._sb_f32_tensor(self._bmtp_temp_bufs, 100 + T_tot, (T_tot,), ver_temps_flat, self._bmtp_temp_last)
+    v_max_pos_v = self._v_start_pos.bind(max(ver_pos_flat))
+    ver_out = _realize_ret(bmtp.verify_jits[T_ver](v_tok_t, v_sid_t, v_pos_t, v_bt_t, v_temp_t, v_max_pos_v))
+
+    ver_use_cands = (ver_out.dtype != dtypes.int32)
+    ver_np_all = _fast_host_numpy(ver_out, rows=T_tot) if ver_use_cands else None
+    ver_ids_all = None if ver_use_cands else [int(x) for x in _fast_host_numpy(ver_out).reshape(-1)]
+    steps_out: list[list[int]] = []
+    accs_out: list[int] = []
+    for bi in range(2):
+      base = bi * T_ver
+      step_b: list[int] = []
+      n_acc = 0
+      if ver_use_cands:
+        assert ver_np_all is not None
+        if is_greedy[bi]:
+          for j in range(depth):
+            tj = _fast_cands_argmax(ver_np_all[base + j])
+            if draft_toks[bi][j] == tj: step_b.append(tj); n_acc += 1
+            else: step_b.append(tj); break
+          if n_acc == depth: step_b.append(_fast_cands_argmax(ver_np_all[base + depth]))
+        else:
+          for j in range(depth):
+            p_idxs, p_probs = _cands_dist(ver_np_all[base + j], temperature=temperatures[bi], top_k=top_ks[bi], top_p=top_ps[bi], min_p=min_ps[bi])
+            dj = draft_toks[bi][j]
+            q_idxs, q_probs = draft_dists[bi][j]
+            q_map = {int(i): float(p) for i, p in zip(q_idxs, q_probs)}
+            p_map = {int(i): float(p) for i, p in zip(p_idxs, p_probs)}
+            p_d, q_d = p_map.get(dj, 0.0), q_map.get(dj, 0.0)
+            if q_d > 0.0 and random.random() * q_d < p_d:
+              step_b.append(dj); n_acc += 1
+            else:
+              res_p = np.array([max(0.0, p_map[int(i)] - q_map.get(int(i), 0.0)) for i in p_idxs], dtype=np.float64)
+              rs = float(res_p.sum())
+              step_b.append(_sample_from_dist(p_idxs, res_p / rs) if rs > 1e-12 else _sample_from_dist(p_idxs, p_probs))
+              break
+          if n_acc == depth:
+            pb_idxs, pb_probs = _cands_dist(ver_np_all[base + depth], temperature=temperatures[bi], top_k=top_ks[bi], top_p=top_ps[bi], min_p=min_ps[bi])
+            step_b.append(_sample_from_dist(pb_idxs, pb_probs))
+      else:
+        assert ver_ids_all is not None
+        for j in range(depth):
+          vj = ver_ids_all[base + j]
+          if draft_toks[bi][j] == vj: step_b.append(vj); n_acc += 1
+          else: step_b.append(vj); break
+        if n_acc == depth: step_b.append(ver_ids_all[base + depth])
+      steps_out.append(step_b)
+      accs_out.append(n_acc)
+
+    for bi, s in enumerate(slot_ids):
+      if accs_out[bi] < depth:
+        sr_mtp = self.slot_runners[s].mtp
+        assert sr_mtp is not None
+        sr_mtp.rollback_jits[accs_out[bi]]()
+
+    ctrl.update(depth, accs_out, time.perf_counter() - mtp_t0)
+    self.mtp_stats["steps"] += 1
+    self.mtp_stats["drafts"] += 2 * depth
+    self.mtp_stats["accepted"] += accs_out[0] + accs_out[1]
+    self.mtp_stats["tokens"] += len(steps_out[0]) + len(steps_out[1])
+    self.mtp_stats["depth1" if depth == 1 else "depth2"] += 1
+    if full_v: self.mtp_stats["full_vocab_steps"] = self.mtp_stats.get("full_vocab_steps", 0) + 1
+    if vocab_wins is not None:
+      for bi in range(2):
+        if vocab_wins[bi] is not None: vocab_wins[bi].observe(steps_out[bi])
+    out_res: list[tuple[list[int], int, list[int], int]] = []
+    for bi, s in enumerate(slot_ids):
+      sr = self.slot_runners[s]
+      pc = prev_cached[bi]
+      if len(pc) == start_poses[bi]:
+        pc.append(last_toks[bi])
+        if accs_out[bi] > 0: pc.extend(draft_toks[bi][:accs_out[bi]])
+        sr._cached_tokens = pc
+      else:
+        sr._cached_tokens = list(histories[bi][:start_poses[bi] + 1]) + draft_toks[bi][:accs_out[bi]]
+      out_res.append((steps_out[bi], accs_out[bi], draft_toks[bi][:accs_out[bi]], depth))
+    return out_res
+
   def decode_static_batch(self, slot_ids:tuple[int, ...], tokens:list[int], start_poses:list[int],
                           histories:Sequence[Sequence[int]], temperatures:list[float]) -> tuple[Any, ...]:
     B = len(slot_ids)
@@ -1459,6 +1831,13 @@ class LLMRunner:
       if _prelink_jit(self.static_batch_jits[b]): linked += 1
     for bj in self.batch_decode_jits.values():
       if _prelink_jit(bj): linked += 1
+    if self.batch_mtp is not None:
+      for grp in (self.batch_mtp.verify_jits, self.batch_mtp.draft2_jits or {}, self.batch_mtp.draft_jits,
+                  self.batch_mtp.draft2_full_jits or {}, self.batch_mtp.draft_full_jits or {}):
+        for j in grp.values():
+          if _prelink_jit(j): linked += 1
+      if self.batch_mtp.draft_chain_jit is not None and _prelink_jit(self.batch_mtp.draft_chain_jit): linked += 1
+      if self.batch_mtp.draft_chain_full_jit is not None and _prelink_jit(self.batch_mtp.draft_chain_full_jit): linked += 1
     return linked
 
   def warmup(self, prefill:int=1):
@@ -1466,11 +1845,14 @@ class LLMRunner:
       sr0 = self._slot_runners[0]
       sr0.warmup(prefill)
       if self.max_context >= 4: sr0.decode_one(0, 1, [0, 0], temperature=0.0)
-      clone_src = sr0 if sr0.mtp is None else None
+      clone_src_mtp = sr0 if sr0.mtp is not None else None
+      clone_src_nomtp = sr0 if sr0.mtp is None else None
       for sr in self._slot_runners[1:]:
-        if not (self._share_slot_jits and clone_src is not None and _clone_slot_jits(clone_src, sr)):
+        csrc = clone_src_mtp if sr.mtp is not None else clone_src_nomtp
+        if not (self._share_slot_jits and csrc is not None and _clone_slot_jits(csrc, sr)):
           sr.warmup(prefill)
-          if clone_src is None: clone_src = sr
+          if sr.mtp is not None and clone_src_mtp is None: clone_src_mtp = sr
+          if sr.mtp is None and clone_src_nomtp is None: clone_src_nomtp = sr
         if self.max_context >= 4: sr.decode_one(0, 1, [0, 0], temperature=0.0)
       if self.max_context >= 4:
         b_list = sorted(self.static_batch_jits) if self.static_batch_jits else list(range(2, min(self.n_slots, self.max_batch_decode) + 1))
@@ -1480,6 +1862,44 @@ class LLMRunner:
           if self.get_batch_decode_jit(slot_ids) is not None:
             for i in range(2):
               self.decode_batch(slot_ids, [i] * b, [1] * b, [[i, i]] * b, [0.0] * b)
+      if self.batch_mtp is not None and self.max_context >= 16 and self.n_slots >= 2 and self.page_manager is not None:
+        bmtp = self.batch_mtp
+        for s in range(2): self.page_manager.allocate_for_range(s, 0, bmtp.max_draft + 6)
+        v_sp, v_sp2 = self._v_start_pos, self._v_start_pos2
+        d_temp_t = self._sb_f32_tensor(self._bmtp_temp_bufs, 2, (2,), [0.0, 0.0], self._bmtp_temp_last)
+        for _ in range(2):
+          for K_m, dj in bmtp.draft_jits.items():
+            T_d = 2 * K_m
+            tok_t = self._sb_i32_tensor(self._bmtp_tok_bufs, T_d, (1, T_d), [0] * T_d)
+            hidx_t = self._sb_i32_tensor(self._bmtp_hidx_bufs, T_d, (T_d,), [0] * T_d)
+            pos_t = self._sb_i32_tensor(self._bmtp_pos_bufs, T_d, (T_d,), [1 + (j % K_m) for j in range(T_d)])
+            bt_t = self._sb_bt_tensor(T_d, [0] * K_m + [1] * K_m, bufs=self._bmtp_bt_bufs, last=self._bmtp_bt_last)
+            _realize_ret(dj(tok_t, hidx_t, pos_t, bt_t, d_temp_t, v_sp.bind(1 + K_m)))
+          if bmtp.draft_chain_jit is not None:
+            tok_t = self._sb_i32_tensor(self._bmtp_tok_bufs, 2, (1, 2), [0, 0])
+            pos2_t = self._sb_i32_tensor(self._bmtp_pos2_bufs, 2, (2,), [2, 2])
+            bt2_t = self._sb_bt_tensor(2, [0, 1], bufs=self._bmtp_bt2_bufs, last=self._bmtp_bt2_last)
+            _realize_ret(bmtp.draft_chain_jit(tok_t, pos2_t, bt2_t, d_temp_t, v_sp.bind(2)))
+          if bmtp.draft2_jits is not None:
+            pos2_t = self._sb_i32_tensor(self._bmtp_pos2_bufs, 2, (2,), [4, 4])
+            bt2_t = self._sb_bt_tensor(2, [0, 1], bufs=self._bmtp_bt2_bufs, last=self._bmtp_bt2_last)
+            for K_m, d2j in bmtp.draft2_jits.items():
+              T_d = 2 * K_m
+              tok_t = self._sb_i32_tensor(self._bmtp_tok_bufs, T_d, (1, T_d), [0] * T_d)
+              hidx_t = self._sb_i32_tensor(self._bmtp_hidx_bufs, T_d, (T_d,), [0] * T_d)
+              pos_t = self._sb_i32_tensor(self._bmtp_pos_bufs, T_d, (T_d,), [1 + (j % K_m) for j in range(T_d)])
+              bt_t = self._sb_bt_tensor(T_d, [0] * K_m + [1] * K_m, bufs=self._bmtp_bt_bufs, last=self._bmtp_bt_last)
+              _realize_ret(d2j(tok_t, hidx_t, pos_t, bt_t, pos2_t, bt2_t, d_temp_t, v_sp.bind(1 + K_m), v_sp2.bind(4)))
+          for T_v, vj in bmtp.verify_jits.items():
+            T_tot = 2 * T_v
+            if self.batch_ple_writes:
+              for write in self.batch_ple_writes: write((0, 1), [[0] * (T_v + 2), [0] * (T_v + 2)], [1, 1], T_tot, n_toks_per_slot=T_v)
+            tok_t = self._sb_i32_tensor(self._bmtp_tok_bufs, 100 + T_tot, (1, T_tot), [0] * T_tot)
+            sid_t = self._sb_i32_tensor(self._bmtp_sid_bufs, 2, (2,), [0, 1], self._bmtp_sid_last)
+            pos_t = self._sb_i32_tensor(self._bmtp_pos_bufs, 100 + T_tot, (T_tot,), [1 + (j % T_v) for j in range(T_tot)])
+            bt_t = self._sb_bt_tensor(T_tot, [0] * T_v + [1] * T_v, bufs=self._bmtp_bt_bufs, last=self._bmtp_bt_last)
+            temp_t = self._sb_f32_tensor(self._bmtp_temp_bufs, 100 + T_tot, (T_tot,), [0.0] * T_tot, self._bmtp_temp_last)
+            _realize_ret(vj(tok_t, sid_t, pos_t, bt_t, temp_t, v_sp.bind(1 + T_v)))
       # Pre-link all cloned slot prefill/pipe JITs (sharing scratch pools -> 0 extra VRAM, 0 first-call link_linear pause).
       self.prelink_jits()
       for s, sr in enumerate(self._slot_runners):
@@ -2003,7 +2423,13 @@ class RunnerAdapter:
     self.batch_decode_calls: int = 0
     self.single_decode_calls: int = 0
     self.mtp_decode_calls: int = 0
+    self.batch_mtp_decode_calls: int = 0
     self._slot_mtp_valid: list[bool] = [sr.mtp is not None for sr in runner.slot_runners]
+    mtp_adaptive = bool(MTP_ADAPTIVE.value) and not bool(getenv("MTP_FIXED", 0))
+    self._batch2_mtp_ctrl: _JointAdaptiveMTP|None = (
+      _JointAdaptiveMTP(runner.batch_mtp.max_draft, enabled=mtp_adaptive, cost_ratio=float(MTP_COST_RATIO.value))
+      if runner.batch_mtp is not None else None)
+    self._batch2_mtp_pair: tuple[int, int]|None = None
     rec_counts = [len(sr._get_recurrent_states()) for sr in runner.slot_runners if sr.recurrent]
     self._n_base_rec_states: int = min(rec_counts) if rec_counts else 0
     ram_bytes = int(getenv("CACHE_RAM_MB", 0)) * 1024 * 1024 if ram_cache_bytes is None else max(0, int(ram_cache_bytes))
@@ -2361,7 +2787,55 @@ class RunnerAdapter:
         self.mtp_decode_calls += 1
         return [StepResult(tokens=step_toks, n=r.n + len(step_toks))]
 
-    # Entering B >= 2 batched decode permanently disables MTP for those slots so we never pay blk.40 catch-up.
+    # Synced-depth B=2 batched MTP fast path when 2 requests decode on MTP-enabled slots with warm paged blk.40 KV
+    bmtp = self.runner.batch_mtp
+    if len(reqs) == 2 and bool(MTP_BATCH2.value) and bmtp is not None and self._batch2_mtp_ctrl is not None:
+      ord2 = sorted(((req.state.slot, idx, req) for idx, req in enumerate(reqs)), key=lambda x: x[0])
+      (s0, idx0, r0), (s1, idx1, r1) = ord2
+      l0: _SlotLease = r0.state
+      l1: _SlotLease = r1.state
+      pair_key = (id(r0), id(r1))
+      if s0 == 0 and s1 == 1 and s1 < bmtp.mtp_slots and l0.mtp_ready and l1.mtp_ready:
+        lim = self.max_context - bmtp.max_draft - 1
+        g0 = (r0.temperature <= 0.0 or r0.top_k == 1 or r0.top_p <= 0.0 or r0.min_p >= 1.0)
+        g1 = (r1.temperature <= 0.0 or r1.top_k == 1 or r1.top_p <= 0.0 or r1.min_p >= 1.0)
+        if 0 < r0.n < lim and 0 < r1.n < lim and (g0 or l0.mtp_cands_ok) and (g1 or l1.mtp_cands_ok):
+          if self._batch2_mtp_pair != pair_key:
+            self._batch2_mtp_ctrl.reset_pair()
+            self._batch2_mtp_pair = pair_key
+          b2_res = self.runner.decode_mtp_batch2_step(
+            (s0, s1),
+            [_req_tok_at(r0, r0.n), _req_tok_at(r1, r1.n)],
+            [r0.n, r1.n],
+            [_ReqSeq(r0.ids, r0.generated), _ReqSeq(r1.ids, r1.generated)],
+            self._batch2_mtp_ctrl,
+            [l0.mtp_prev_acc, l1.mtp_prev_acc],
+            [l0.mtp_prev_toks, l1.mtp_prev_toks],
+            [r0.temperature, r1.temperature],
+            [r0.top_k, r1.top_k],
+            [r0.top_p, r1.top_p],
+            [r0.min_p, r1.min_p],
+            vocab_wins=[l0.mtp_vocab_win, l1.mtp_vocab_win],
+          )
+          if b2_res is not None:
+            out_sr: list[StepResult|None] = [None, None]
+            for (step_toks, n_acc, acc_drafts, depth), (_, orig_idx, r) in zip(b2_res, ord2):
+              lb: _SlotLease = r.state
+              lb.mtp_last_pos = r.n
+              lb.mtp_last_depth = depth
+              lb.mtp_prev_acc = n_acc
+              lb.mtp_prev_toks = acc_drafts
+              lb.mtp_steps += 1
+              lb.mtp_drafts += depth
+              lb.mtp_accepted += n_acc
+              if hasattr(r, "draft_n"): r.draft_n = lb.mtp_drafts
+              if hasattr(r, "draft_n_accepted"): r.draft_n_accepted = lb.mtp_accepted
+              out_sr[orig_idx] = StepResult(tokens=step_toks, n=r.n + len(step_toks))
+            self.mtp_decode_calls += 1
+            self.batch_mtp_decode_calls += 1
+            return [x for x in out_sr if x is not None]
+
+    # Entering non-MTP B >= 2 batched decode permanently disables MTP for those slots so we never pay blk.40 catch-up.
     if len(reqs) >= 2:
       for r in reqs:
         lease_b: _SlotLease = r.state

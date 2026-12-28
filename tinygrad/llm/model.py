@@ -310,16 +310,19 @@ class PLEConfig:
       ids.append([hashes[j*(n-1)//len(self.vocab_sizes)] % v + o for j,(v,o) in enumerate(zip(self.vocab_sizes, offsets))])
     table.write(start_pos, ids, max_context+chunk_size)
 
-  def write_batch_rows(self, table:GGUFPackedTable, slot_ids:tuple[int, ...], histories:list[list[int]], start_poses:list[int], B_pad:int):
+  def write_batch_rows(self, table:GGUFPackedTable, slot_ids:tuple[int, ...], histories:list[list[int]], start_poses:list[int], B_pad:int,
+                       n_toks_per_slot:int=1):
     n, offsets = len(self.multipliers), list(itertools.accumulate(self.vocab_sizes, initial=self.offset))
     batch_ids: list[list[int]] = []
     for bi in range(len(slot_ids)):
-      tokens, p = histories[bi], start_poses[bi]
-      ctx = [self.pad if p < i or self.cut_at_pad and self.pad in tokens[p-i:p] else tokens[p-i] for i in range(n)]
-      if self.token_map: ctx = [self.token_map[c] for c in ctx]
-      hashes = list(itertools.accumulate((c*m for c,m in zip(ctx, self.multipliers)), lambda a,b: a^b))[1:]
-      batch_ids.append([hashes[j*(n-1)//len(self.vocab_sizes)] % v + o for j,(v,o) in enumerate(zip(self.vocab_sizes, offsets))])
-    if batch_ids: table.write(0, batch_ids, 4)
+      tokens, p0 = histories[bi], start_poses[bi]
+      for dt in range(n_toks_per_slot):
+        p = p0 + dt
+        ctx = [self.pad if p < i or self.cut_at_pad and self.pad in tokens[p-i:p] else tokens[p-i] for i in range(n)]
+        if self.token_map: ctx = [self.token_map[c] for c in ctx]
+        hashes = list(itertools.accumulate((c*m for c,m in zip(ctx, self.multipliers)), lambda a,b: a^b))[1:]
+        batch_ids.append([hashes[j*(n-1)//len(self.vocab_sizes)] % v + o for j,(v,o) in enumerate(zip(self.vocab_sizes, offsets))])
+    if batch_ids: table.write(0, batch_ids, max(int(table.rows.shape[0]), len(batch_ids)))
 
 @dataclass(frozen=True)
 class IndexerCandsConfig:  # later indexers search only the top blocks of source_layer
