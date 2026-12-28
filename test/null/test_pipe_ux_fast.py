@@ -331,5 +331,34 @@ class TestPipeUXFast(unittest.TestCase):
     self.assertEqual(ad.calls[0], (1, 0, 12, True))
     self.assertEqual(ad.calls[1][0], 99)
 
+  def test_probe_chat_template_caps_and_reasoning_effort_change_log(self):
+    import io, contextlib, threading, jinja2
+    from tinygrad.llm.serve import probe_chat_template_caps, LLMServer
+    env = jinja2.Environment()
+    env.globals["raise_exception"] = lambda msg: (_ for _ in ()).throw(ValueError(msg))
+    tmpl = env.from_string(
+      "{%- set re = reasoning_effort | default(none) -%}"
+      "{%- if re is not none and re not in ('xhigh', 'high', 'low', 'off') -%}{{ raise_exception('bad') }}{%- endif -%}"
+      "{%- set eff = re if re is not none else 'high' -%}"
+      "Reasoning effort is set to {{ eff }}."
+    )
+    caps = probe_chat_template_caps(tmpl)
+    self.assertEqual(caps["reasoning_effort_levels"], ["off", "low", "high", "xhigh"])
+    self.assertEqual(caps["default_reasoning_effort"], "high")
+    self.assertIn("medium", caps["reasoning_effort_rejected"])
+    buf = io.StringIO()
+    srv = object.__new__(LLMServer)
+    srv._re_lock = threading.Lock()
+    srv._last_reasoning_effort = "high"
+    with contextlib.redirect_stderr(buf):
+      srv.note_reasoning_effort("high")
+      srv.note_reasoning_effort("xhigh")
+      srv.note_reasoning_effort("xhigh")
+      srv.note_reasoning_effort("low")
+    out = buf.getvalue()
+    self.assertEqual(out.count("reasoning_effort changed"), 2)
+    self.assertIn("xhigh", out)
+    self.assertIn("low", out)
+
 if __name__ == "__main__":
   unittest.main()

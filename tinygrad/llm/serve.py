@@ -36,6 +36,39 @@ def _accepts_kwarg(fn, name:str) -> bool:
   except (TypeError, ValueError): return False
   return name in sig.parameters or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
 
+_REASONING_EFFORT_CANDIDATES = ("off", "none", "minimal", "low", "medium", "high", "xhigh", "max")
+
+def probe_chat_template_caps(template:typing.Any) -> dict[str, typing.Any]:
+  """Probes a Jinja chat template to discover supported & rejected reasoning_effort levels (llama.cpp /props parity)."""
+  caps: dict[str, typing.Any] = {"reasoning_effort_levels": [], "reasoning_effort_rejected": [], "default_reasoning_effort": None}
+  if template is None or not hasattr(template, "render"): return caps
+  probe_msgs = [{"role": "user", "content": "hi"}]
+  try:
+    base_out = template.render(messages=probe_msgs, add_generation_prompt=True)
+  except Exception:
+    return caps
+  seen: dict[str, str] = {}
+  levels: list[str] = []
+  rejected: list[str] = []
+  default_lvl: str|None = None
+  for lvl in _REASONING_EFFORT_CANDIDATES:
+    try:
+      out = template.render(messages=probe_msgs, add_generation_prompt=True, reasoning_effort=lvl)
+    except Exception:
+      rejected.append(lvl)
+      continue
+    if out not in seen.values():
+      seen[lvl] = out
+      levels.append(lvl)
+      if out == base_out and default_lvl is None:
+        default_lvl = lvl
+  if len(levels) >= 2:
+    caps["reasoning_effort_levels"] = levels
+    caps["reasoning_effort_rejected"] = rejected
+    caps["default_reasoning_effort"] = default_lvl
+  return caps
+
+
 def parse_tool_call(s:str, tool_schemas:dict[str, dict]|None=None) -> tuple[str, typing.Any]|None:
   s = s.strip()
   # Kimi-K3 format: tool="name" index="1"<|sep|><|open|>argument key="key" type="string"<|sep|>value<|close|>argument<|sep|>...
@@ -310,8 +343,13 @@ class Handler(VizHandler):
     self._send_error(401, "Invalid API key", err_type="authentication_error", code="invalid_api_key")
     return False
   def _model_obj(self) -> dict[str, typing.Any]:
+    meta: dict[str, typing.Any] = {"n_ctx": getattr(self.server.model, "max_context", 0)}
+    if (levels := self.server.chat_template_caps.get("reasoning_effort_levels")):
+      meta["reasoning_effort_levels"] = levels
+      if (def_re := self.server.chat_template_caps.get("default_reasoning_effort")) is not None:
+        meta["default_reasoning_effort"] = def_re
     return {"id":self.server.model_name, "object":"model", "created":self.server.created,
-            "owned_by":"tinygrad", "meta":{"n_ctx":getattr(self.server.model, "max_context", 0)}}
+            "owned_by":"tinygrad", "meta":meta}
   def _read_body(self) -> bytes:
     if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
       chunks: list[bytes] = []
@@ -401,6 +439,7 @@ class Handler(VizHandler):
         }},
         "total_slots": self.server.n_slots, "model_alias": self.server.model_name,
         "modalities": {"vision": self.server.mmproj is not None, "audio": False}, "n_ctx": n_ctx,
+        "chat_template_caps": self.server.chat_template_caps,
         "ram_cache": self.server.ram_cache_stats(),
       }).encode())
     elif path == "/slots":
@@ -649,9 +688,14 @@ class Handler(VizHandler):
     req_et = body.get("enable_thinking") if body.get("enable_thinking") is not None else (req_ctk.get("enable_thinking") if req_ctk else None)
     req_re = body.get("reasoning_effort") if body.get("reasoning_effort") is not None else (req_ctk.get("reasoning_effort") if req_ctk else None)
     re_val = tmpl_kwargs.get("reasoning_effort")
+    sup_levels = self.server.chat_template_caps.get("reasoning_effort_levels") or []
     if isinstance(re_val, str) and re_val.lower() in ("none", "off"):
-      tmpl_kwargs["enable_thinking"] = False
-      tmpl_kwargs.pop("reasoning_effort", None)
+      if re_val.lower() in sup_levels:
+        tmpl_kwargs["reasoning_effort"] = re_val.lower()
+        tmpl_kwargs.pop("enable_thinking", None)
+      else:
+        tmpl_kwargs["enable_thinking"] = False
+        tmpl_kwargs.pop("reasoning_effort", None)
     elif tmpl_kwargs.get("enable_thinking") is False:
       if req_re is not None and req_et is None: tmpl_kwargs["enable_thinking"] = True
       else: tmpl_kwargs.pop("reasoning_effort", None)
@@ -693,6 +737,9 @@ class Handler(VizHandler):
     tmpl_src = getattr(self.server.template, "_source", None) or (ct if isinstance(ct := getattr(self.server.tok, "chat_template", None), str) else None)
     if tmpl_kwargs.get("reasoning_effort") == "medium" and tmpl_src and "xhigh" in tmpl_src and "medium" not in tmpl_src:
       tmpl_kwargs["reasoning_effort"] = "high"
+    eff_re = ("off" if tmpl_kwargs.get("enable_thinking") is False
+              else (tmpl_kwargs.get("reasoning_effort") or self.server.chat_template_caps.get("default_reasoning_effort")))
+    self.server.note_reasoning_effort(eff_re)
     try:
       mmproj = self.server.mmproj
       image_urls = normalize_messages(messages, allow_media=(mmproj is not None), map_developer=(tmpl_src is None or "developer" not in tmpl_src))
@@ -801,6 +848,13 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     self.default_max_tokens = default_max_tokens
     self.api_key = api_key
     self.chat_template_kwargs = dict(chat_template_kwargs or {})
+    self.chat_template_caps = probe_chat_template_caps(template)
+    self._re_lock = threading.Lock()
+    self._last_reasoning_effort: str|None = (
+      "off" if self.chat_template_kwargs.get("enable_thinking") is False
+      else (self.chat_template_kwargs.get("reasoning_effort") or self.chat_template_caps.get("default_reasoning_effort")))
+    if self.chat_template_caps.get("reasoning_effort_levels"):
+      stderr_log(f"*** reasoning_effort levels: {self.chat_template_caps['reasoning_effort_levels']} (active: {self._last_reasoning_effort})\n")
     ms = getattr(model, "n_slots", 1)
     model_slots = ms if isinstance(ms, int) else 1
     self.n_slots = model_slots if n_slots is None else int(n_slots)
@@ -832,6 +886,14 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     self._slot_busy = [False] * self.n_slots
     self.waiting: queue.Queue[Request|None] = queue.Queue()
     super().__init__(server_address, Handler)
+
+  def note_reasoning_effort(self, eff:str|None) -> None:
+    if eff is None: return
+    with self._re_lock:
+      prev = self._last_reasoning_effort
+      if eff != prev:
+        self._last_reasoning_effort = eff
+        stderr_log(f"*** reasoning_effort changed: {colored(str(prev), 'yellow')} -> {colored(str(eff), 'cyan')}\n")
 
   def ram_cache_stats(self) -> dict[str, int]:
     if self._adapter is not None and hasattr(self._adapter, "ram_cache_stats"):
