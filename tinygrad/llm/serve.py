@@ -737,9 +737,6 @@ class Handler(VizHandler):
     tmpl_src = getattr(self.server.template, "_source", None) or (ct if isinstance(ct := getattr(self.server.tok, "chat_template", None), str) else None)
     if tmpl_kwargs.get("reasoning_effort") == "medium" and tmpl_src and "xhigh" in tmpl_src and "medium" not in tmpl_src:
       tmpl_kwargs["reasoning_effort"] = "high"
-    eff_re = ("off" if tmpl_kwargs.get("enable_thinking") is False
-              else (tmpl_kwargs.get("reasoning_effort") or self.server.chat_template_caps.get("default_reasoning_effort")))
-    self.server.note_reasoning_effort(eff_re)
     try:
       mmproj = self.server.mmproj
       image_urls = normalize_messages(messages, allow_media=(mmproj is not None), map_developer=(tmpl_src is None or "developer" not in tmpl_src))
@@ -780,7 +777,11 @@ class Handler(VizHandler):
         ids = raw_ids
     except Exception as e:
       return self._send_error(400, f"Failed to render/tokenize prompt: {e}", param="messages")
+    eff_re = ("off" if tmpl_kwargs.get("enable_thinking") is False
+              else (tmpl_kwargs.get("reasoning_effort") or self.server.chat_template_caps.get("default_reasoning_effort")))
     log_prefix += f"prep:{(time.perf_counter()-request_st)*1e3:5.0f} ms  {colored('--', 'BLACK')}  "
+    if eff_re is not None:
+      log_prefix += f"eff:{colored(f'{eff_re:5s}', 'cyan')}  {colored('--', 'BLACK')}  "
     if len(ids) >= self.server.model.max_context:
       stderr_log(log_prefix + f"{colored('context length exceeded', 'red')}  in:{len(ids):5d}  max:{self.server.model.max_context:5d}\n")
       return self._send_error(400, f"prompt has {len(ids)} tokens, but the model context is {self.server.model.max_context}",
@@ -849,12 +850,10 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     self.api_key = api_key
     self.chat_template_kwargs = dict(chat_template_kwargs or {})
     self.chat_template_caps = probe_chat_template_caps(template)
-    self._re_lock = threading.Lock()
-    self._last_reasoning_effort: str|None = (
-      "off" if self.chat_template_kwargs.get("enable_thinking") is False
-      else (self.chat_template_kwargs.get("reasoning_effort") or self.chat_template_caps.get("default_reasoning_effort")))
     if self.chat_template_caps.get("reasoning_effort_levels"):
-      stderr_log(f"*** reasoning_effort levels: {self.chat_template_caps['reasoning_effort_levels']} (active: {self._last_reasoning_effort})\n")
+      def_eff = ("off" if self.chat_template_kwargs.get("enable_thinking") is False
+                 else (self.chat_template_kwargs.get("reasoning_effort") or self.chat_template_caps.get("default_reasoning_effort")))
+      stderr_log(f"*** reasoning_effort levels: {self.chat_template_caps['reasoning_effort_levels']} (default: {def_eff})\n")
     ms = getattr(model, "n_slots", 1)
     model_slots = ms if isinstance(ms, int) else 1
     self.n_slots = model_slots if n_slots is None else int(n_slots)
@@ -886,14 +885,6 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     self._slot_busy = [False] * self.n_slots
     self.waiting: queue.Queue[Request|None] = queue.Queue()
     super().__init__(server_address, Handler)
-
-  def note_reasoning_effort(self, eff:str|None) -> None:
-    if eff is None: return
-    with self._re_lock:
-      prev = self._last_reasoning_effort
-      if eff != prev:
-        self._last_reasoning_effort = eff
-        stderr_log(f"*** reasoning_effort changed: {colored(str(prev), 'yellow')} -> {colored(str(eff), 'cyan')}\n")
 
   def ram_cache_stats(self) -> dict[str, int]:
     if self._adapter is not None and hasattr(self._adapter, "ram_cache_stats"):
