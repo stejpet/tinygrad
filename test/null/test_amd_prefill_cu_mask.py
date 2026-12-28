@@ -58,5 +58,23 @@ class TestUniversalAmdCuMask(unittest.TestCase):
     self.assertEqual(seen, {1: 0, 64: 0x5555, 512: 0x5555})
 
 
+
+  def test_pipe_stage_overlap_activates_prefill_cu_mask(self):
+    seen_warm: list[int] = []
+    seen_pf: list[int] = []
+    def s0(toks, sp):
+      seen_warm.append(AMD_CU_MASK.value)
+      return (toks + 1).contiguous()
+    def s1(x, temp, sp, tok_b):
+      seen_pf.append(AMD_CU_MASK.value)
+      return (x[:, :1] + 0).contiguous()
+    # Provide dummy non-empty cache dict so _pipe_overlap_cs activates for pcs=256
+    runner = LLMRunner({1: TinyJit(lambda t, temp, *sp: t[:, :1]), 256: TinyJit(lambda t, temp, *sp: t[:, :1])},
+                       {"k": Tensor.zeros(1, device="NULL")}, 1024, pipe_stage_fxns=[s0, s1])
+    with Context(AMD_PREFILL_CU_MASK=0x7f7f, PIPE_OVERLAP=1):
+      runner._warm_pipe_stage_slot0(256)
+    self.assertTrue(len(seen_warm) >= 2 and all(v == 0x7f7f for v in seen_warm), f"warm saw {seen_warm}")
+    self.assertTrue(len(seen_pf) >= 2 and all(v == 0x7f7f for v in seen_pf), f"pf saw {seen_pf}")
+
 if __name__ == "__main__":
   unittest.main()

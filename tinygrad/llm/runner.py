@@ -1064,20 +1064,21 @@ class LLMRunner:
             self._ring_hwm = max(self._ring_hwm, start_pos + n_t)
             if self.recurrent: self._cached_tokens = []
             sp_b = v_start_pos.bind(start_pos)
-            if stage_slots is not None:
-              st_jits = stage_slots[s]
-              will_replay = st_jits[0].cnt >= 2
-              tok_b = v_toks[pipe_cs].bind(n_t)
-              state = st_jits[0](inp, sp_b)
-              for sj in st_jits[1:-1]:
-                state = sj(*(state if isinstance(state, tuple) else (state,)), sp_b, tok_b)
-              out = st_jits[-1](*(state if isinstance(state, tuple) else (state,)), temp_pf, sp_b, tok_b).realize()
-              if s == 0 and not will_replay and st_jits[0].cnt >= 2: self._sync_pipe_stage_clones(stage_slots)
-            else:
-              assert slots is not None
-              slot_jit = slots[s]
-              will_replay = slot_jit.cnt >= 2
-              out = slot_jit(inp, temp_pf, sp_b).realize()
+            with self._prefill_cu_ctx(pipe_cs):
+              if stage_slots is not None:
+                st_jits = stage_slots[s]
+                will_replay = st_jits[0].cnt >= 2
+                tok_b = v_toks[pipe_cs].bind(n_t)
+                state = st_jits[0](inp, sp_b)
+                for sj in st_jits[1:-1]:
+                  state = sj(*(state if isinstance(state, tuple) else (state,)), sp_b, tok_b)
+                out = st_jits[-1](*(state if isinstance(state, tuple) else (state,)), temp_pf, sp_b, tok_b).realize()
+                if s == 0 and not will_replay and st_jits[0].cnt >= 2: self._sync_pipe_stage_clones(stage_slots)
+              else:
+                assert slots is not None
+                slot_jit = slots[s]
+                will_replay = slot_jit.cnt >= 2
+                out = slot_jit(inp, temp_pf, sp_b).realize()
             prev_replayed[s] = will_replay
             start_pos += n_t
             if self.recurrent: self._cached_tokens = list(tokens[:start_pos])
@@ -1358,10 +1359,11 @@ class LLMRunner:
       else:
         inp = Tensor([toks], dtype="int32")[:, :v_toks.bind(pcs)].contiguous()
       sp_b, tok_b = v_sp.bind(0), v_toks.bind(pcs)
-      state = st_jits[0](inp, sp_b)
-      for sj in st_jits[1:-1]:
-        state = sj(*(state if isinstance(state, tuple) else (state,)), sp_b, tok_b)
-      st_jits[-1](*(state if isinstance(state, tuple) else (state,)), temp_pf, sp_b, tok_b).realize()
+      with self._prefill_cu_ctx(pcs):
+        state = st_jits[0](inp, sp_b)
+        for sj in st_jits[1:-1]:
+          state = sj(*(state if isinstance(state, tuple) else (state,)), sp_b, tok_b)
+        st_jits[-1](*(state if isinstance(state, tuple) else (state,)), temp_pf, sp_b, tok_b).realize()
       self._cached_tokens.clear()
       self._cached_media = ()
       self._checkpoints.clear()
