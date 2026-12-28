@@ -782,14 +782,27 @@ def main():
 
   # start server
   if args.serve:
+    import signal
     model._model_path = str(path)
     model._lora_specs = loras
-    LLMServer((args.host, args.serve), model, model_name, tok, template,
-              default_temp=args.temp, default_top_p=args.top_p, default_top_k=args.top_k, default_min_p=args.min_p,
-              default_max_tokens=args.predict, api_key=args.api_key, chat_template_kwargs=chat_template_kwargs,
-              n_slots=args.parallel, mmproj=mmproj, cache_ram_mb=args.cache_ram,
-              cache_dir=args.cache_dir, cache_disk_mb=args.cache_disk_mb,
-              cache_disk_ttl_days=args.cache_disk_ttl_days, model_path=str(path), lora_specs=loras).serve_forever()
+    srv = LLMServer((args.host, args.serve), model, model_name, tok, template,
+                    default_temp=args.temp, default_top_p=args.top_p, default_top_k=args.top_k, default_min_p=args.min_p,
+                    default_max_tokens=args.predict, api_key=args.api_key, chat_template_kwargs=chat_template_kwargs,
+                    n_slots=args.parallel, mmproj=mmproj, cache_ram_mb=args.cache_ram,
+                    cache_dir=args.cache_dir, cache_disk_mb=args.cache_disk_mb,
+                    cache_disk_ttl_days=args.cache_disk_ttl_days, model_path=str(path), lora_specs=loras)
+    signal.signal(signal.SIGTERM, lambda *_: srv.shutdown())
+    try:
+      srv.serve_forever()
+    except KeyboardInterrupt:
+      pass
+    finally:
+      print("\n*** shutting down server", file=sys.stderr, flush=True)
+      try: srv.shutdown()
+      except Exception: pass
+      try: srv.server_close()
+      except Exception: pass
+    return
 
   # do benchmark
   if args.benchmark is not None:

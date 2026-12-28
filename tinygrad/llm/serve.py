@@ -930,17 +930,20 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     if use_parallel:
       self._serve_parallel()
       return
-    while (req := self.waiting.get()) is not None:
-      self._slot_busy[0] = True
-      try:
-        if req.disconnected(): stderr_log(req.log_prefix + f"{colored('cancelled while queued', 'red')}\n")
-        else:
-          for next_id in self.generate(req): req.out.put(next_id)
-      except Exception as e:
-        traceback.print_exc()
-        req.error = e
-      finally: self._slot_busy[0] = False
-      req.out.put(None)
+    try:
+      while (req := self.waiting.get()) is not None:
+        self._slot_busy[0] = True
+        try:
+          if req.disconnected(): stderr_log(req.log_prefix + f"{colored('cancelled while queued', 'red')}\n")
+          else:
+            for next_id in self.generate(req): req.out.put(next_id)
+        except Exception as e:
+          traceback.print_exc()
+          req.error = e
+        finally: self._slot_busy[0] = False
+        req.out.put(None)
+    except KeyboardInterrupt:
+      pass
 
   def _serve_parallel(self):
     adapter = self._ensure_parallel_adapter()
@@ -1081,51 +1084,56 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
         sched.filling = [r for r in sched.filling if not r.done]
         sched.decoding = [r for r in sched.decoding if not r.done]
 
-    while not shutting_down:
-      if sched.idle and not media_queue and not deferred_text:
-        item = self.waiting.get()
-        if item is None: break
-        _enqueue(item)
-      while True:
-        try: item = self.waiting.get_nowait()
-        except queue.Empty: break
-        if item is None:
-          shutting_down = True
-          break
-        _enqueue(item)
-      if shutting_down: break
-      if media_queue and sched.idle:
-        while media_queue and not shutting_down:
-          _run_media(media_queue.pop(0))
-          while True:
-            try: item = self.waiting.get_nowait()
-            except queue.Empty: break
-            if item is None:
-              shutting_down = True
-              break
-            _enqueue(item)
-        gen_runner = self.model.runner if isinstance(self.model, RunnerAdapter) else self.model
-        slot0 = gen_runner.slot_runners[0] if isinstance(gen_runner, LLMRunner) else gen_runner
-        if getattr(slot0, "_mrope_dirty", False) and getattr(slot0, "_set_mrope_fn", None) is not None:
-          slot0._set_mrope_fn(None, 0)
-          slot0._mrope_dirty = False
+    try:
+      while not shutting_down:
+        if sched.idle and not media_queue and not deferred_text:
+          item = self.waiting.get()
+          if item is None: break
+          _enqueue(item)
+        while True:
+          try: item = self.waiting.get_nowait()
+          except queue.Empty: break
+          if item is None:
+            shutting_down = True
+            break
+          _enqueue(item)
         if shutting_down: break
-        if deferred_text:
-          for treq in deferred_text: _enqueue(treq)
-          deferred_text.clear()
-        continue
-      for req, meta in tracked.items():
-        if meta.attach_t is None and req.state is not None: meta.attach_t = time.perf_counter()
-      changed = sched.step()
-      _check_tracked()
-      if not changed and not sched.idle: time.sleep(0.001)
-    for req in list(tracked):
-      sched._finish(req, keep=False)
-      tracked.pop(req, None)
-    for req in [*media_queue, *deferred_text]:
-      req.out.put(None)
-    if getattr(adapter, "disk_store", None) is not None:
-      adapter.disk_store.close()
+        if media_queue and sched.idle:
+          while media_queue and not shutting_down:
+            _run_media(media_queue.pop(0))
+            while True:
+              try: item = self.waiting.get_nowait()
+              except queue.Empty: break
+              if item is None:
+                shutting_down = True
+                break
+              _enqueue(item)
+          gen_runner = self.model.runner if isinstance(self.model, RunnerAdapter) else self.model
+          slot0 = gen_runner.slot_runners[0] if isinstance(gen_runner, LLMRunner) else gen_runner
+          if getattr(slot0, "_mrope_dirty", False) and getattr(slot0, "_set_mrope_fn", None) is not None:
+            slot0._set_mrope_fn(None, 0)
+            slot0._mrope_dirty = False
+          if shutting_down: break
+          if deferred_text:
+            for treq in deferred_text: _enqueue(treq)
+            deferred_text.clear()
+          continue
+        for req, meta in tracked.items():
+          if meta.attach_t is None and req.state is not None: meta.attach_t = time.perf_counter()
+        changed = sched.step()
+        _check_tracked()
+        if not changed and not sched.idle: time.sleep(0.001)
+    except KeyboardInterrupt:
+      pass
+    finally:
+      _close_open()
+      for req in list(tracked):
+        sched._finish(req, keep=False)
+        tracked.pop(req, None)
+      for req in [*media_queue, *deferred_text]:
+        req.out.put(None)
+      if getattr(adapter, "disk_store", None) is not None:
+        adapter.disk_store.close()
 
   def shutdown(self):
     # a request queued after the sentinel is never picked up, so its handler thread waits forever. fine since handlers are daemon threads
