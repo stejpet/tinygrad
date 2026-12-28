@@ -315,8 +315,9 @@ def _ansi_trunc(s:str, max_w:int) -> str:
 
 class _LiveLog:
   """In-place multi-line live status on TTYs (updates active requests on the same line, commits 1 complete line on finish)."""
-  def __init__(self, tty:bool|None=None):
+  def __init__(self, tty:bool|None=None, footer_fn:typing.Callable[[], str]|None=None):
     self.tty = sys.stderr.isatty() if tty is None else tty
+    self.footer_fn = footer_fn
     self.active: list[tuple[typing.Any, str]] = []
     self._drawn: int = 0
 
@@ -328,8 +329,11 @@ class _LiveLog:
   def _redraw(self) -> None:
     if not self.tty or not self.active: return
     cols = max(shutil.get_terminal_size((200, 24)).columns - 1, 20)
-    stderr_log("".join(_ansi_trunc(line, cols) + "\n" for _, line in self.active))
-    self._drawn = len(self.active)
+    lines = [_ansi_trunc(line, cols) + "\n" for _, line in self.active]
+    if self.footer_fn is not None and (foot := self.footer_fn()):
+      lines.append(_ansi_trunc(foot, cols) + "\n")
+    stderr_log("".join(lines))
+    self._drawn = len(lines)
 
   def update(self, key:typing.Any, line:str) -> None:
     if not self.tty: return
@@ -958,6 +962,23 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     self._adapter: typing.Any = None
     self._slot_busy = [False] * self.n_slots
     self.waiting: queue.Queue[Request|None] = queue.Queue()
+    gen_m = self.model.runner if isinstance(self.model, RunnerAdapter) else self.model
+    if isinstance(gen_m, LLMRunner):
+      sum_parts: list[str] = [f"model: {self.model_name}"]
+      mtp_s = [i for i, sr in enumerate(gen_m.slot_runners) if sr.mtp is not None]
+      mtp_tag = (f" (MTP d<={gen_m.slot_runners[mtp_s[0]].mtp.max_draft} on slots {mtp_s[0]}-{mtp_s[-1]})" if len(mtp_s) > 1 else
+                 f" (MTP d<={gen_m.slot_runners[mtp_s[0]].mtp.max_draft})" if mtp_s else "")
+      sum_parts.append(f"slots: {self.n_slots}{mtp_tag}")
+      pm = gen_m.page_manager
+      kv_tag = f"{pm.num_pages * pm.page_size:,} paged" if pm is not None else f"{gen_m.max_context:,}"
+      sum_parts.append(f"ctx: {kv_tag}")
+      if self.cache_ram_bytes > 0: sum_parts.append(f"ram cache: {self.cache_ram_bytes // (1024 * 1024)} MB")
+      if self.mmproj is not None: sum_parts.append(f"mmproj: {self.mmproj.device}")
+      stderr_log(f"*** {'  |  '.join(sum_parts)}\n")
+      if self.lora_specs:
+        lora_s = ", ".join(f"{os.path.basename(str(item[0]))} ({float(item[1]):g})" if isinstance(item, (tuple, list)) and len(item) >= 2 else str(item)
+                           for item in self.lora_specs)
+        stderr_log(f"*** loras: {lora_s}\n")
     super().__init__(server_address, Handler)
 
   def ram_cache_stats(self) -> dict[str, int]:
@@ -1020,10 +1041,22 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     media_queue: list[Request] = []
     deferred_text: list[Request] = []
     shutting_down = False
-    live = _LiveLog()
+    def _live_footer() -> str:
+      parts = [f"slots: {len(adapter.active)}/{self.n_slots}"]
+      if (pm := adapter.runner.page_manager) is not None:
+        used_k = pm.num_used_pages * pm.page_size / 1000.0
+        tot_k = pm.num_pages * pm.page_size / 1000.0
+        parts.append(f"kv: {used_k:.1f}K/{tot_k:.1f}K ({100.0 * pm.utilization:.0f}%)")
+      if adapter.ram_cache.enabled:
+        mb_u = adapter.ram_cache.total_bytes / (1024 * 1024)
+        mb_t = adapter.ram_cache.max_bytes / (1024 * 1024)
+        parts.append(f"ram: {mb_u:.0f}/{mb_t:.0f} MB ({adapter.ram_cache.num_entries})")
+      return colored("  [live] " + "  |  ".join(parts), "BLACK")
+
+    live = _LiveLog(footer_fn=_live_footer)
 
     def _sync_slot(req:Request, meta:_ParallelReqMeta, now:float) -> str:
-      if meta.slot is None and req.state is not None and hasattr(req.state, "slot"):
+      if req.state is not None and hasattr(req.state, "slot"):
         meta.slot = req.state.slot
         if meta.attach_t is None: meta.attach_t = req._attach_t if req._attach_t is not None else now
       return f"[slot {meta.slot}] " if meta.slot is not None else ""
@@ -1057,9 +1090,19 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
         meta.last_live_t = now
         live.update(req, _format_req_line(req, meta, now, done=False))
 
+    def _on_prefill_progress(req:Request, pos:int) -> None:
+      if not live.tty: return
+      if (meta := tracked.get(req)) is not None:
+        now = time.perf_counter()
+        if now - meta.last_live_t >= 0.25:
+          req.n = pos
+          meta.last_live_t = now
+          live.update(req, _format_req_line(req, meta, now, done=False))
+
     sched = Scheduler(adapter, prefill_chunk=pf_chunk, is_end=self.tok.is_end, prefill_zero=True,
                       decode_burst=dec_burst, decode_prefill_chunk=dec_pf_chunk,
-                      external_waiting=lambda: not self.waiting.empty(), on_prefill_start=_on_prefill_start)
+                      external_waiting=lambda: not self.waiting.empty(),
+                      on_prefill_start=_on_prefill_start, on_prefill_progress=_on_prefill_progress)
 
     def _enqueue(req:Request) -> None:
       if req.disconnected():

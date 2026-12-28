@@ -852,5 +852,95 @@ class TestBatchedMTPB2(unittest.TestCase):
         self.assertIsNotNone(loaded.batch_mtp.draft2_full_jits)
 
 
+  def test_slot_swap_to_mtp_and_post_b3_rearm_and_progress(self):
+    with Context(DEV="CPU"):
+      from tinygrad.llm.kv_pool import KVCacheSliceSpec, PageManager
+      from tinygrad.llm.scheduler import Request as SchedulerRequest, Scheduler
+      # Build a 3-slot paged runner where slots 0, 1 have MTP and slot 2 does not
+      pm = PageManager(num_pages=64, page_size=8, max_pages_per_seq=32)
+      mtp_kgs = Tensor.ones(1, 64 * 8, 4, dtype=dtypes.float32, device="CPU").realize()
+      mtp_specs = [KVCacheSliceSpec(mtp_kgs, seq_axis=1, elems_per_page=8)]
+
+      states = [Tensor.zeros(1, dtype=dtypes.int32, device="CPU").realize() for _ in range(3)]
+      def _next(st:Tensor, tok:Tensor, pos:Tensor) -> Tensor: return (st * 3 + tok * 5 + pos + 1) % 29
+      def _pred(st:Tensor) -> Tensor: return (st % 29).reshape(1, 1)
+
+      srs = []
+      for sid in range(3):
+        def _mk_step(s_i=sid):
+          def _step(tokens:Tensor, temp:Tensor, sp:UOp) -> Tensor:
+            st = states[s_i]
+            sp_t = Tensor(sp)
+            for j in range(int(tokens.max_shape[1])):
+              st = _next(st, tokens[0, j:j+1], sp_t + j)
+            return Tensor(_pred(st).uop.after(states[s_i].assign(st).uop))
+          return _step
+        mtp_b = None
+        if sid < 2:
+          snaps = [Tensor.zeros(1, dtype=dtypes.int32, device="CPU").realize() for _ in range(2)]
+          def _mk_d1(k:int, s_i=sid):
+            return TinyJit(lambda tokens, temp, sp: _pred(_next(states[s_i], tokens[0, k-1:k], Tensor(sp) + (k - 1))))
+          def _mk_ver(tv:int, s_i=sid, sn=snaps):
+            def _fn(tokens:Tensor, temp:Tensor, sp:UOp) -> tuple[Tensor, ...]:
+              sp_t, st, outs, deps = Tensor(sp), states[s_i], [], []
+              for j in range(tv):
+                st = _next(st, tokens[0, j:j+1], sp_t + j)
+                if j < tv - 1: deps.append(sn[j].assign(st).uop)
+                outs.append(_pred(st))
+              deps.append(states[s_i].assign(st).uop)
+              outs[0] = Tensor(outs[0].uop.after(*deps))
+              return tuple(outs)
+            return TinyJit(_fn)
+          mtp_b = MTPBundle(
+            max_draft=1, draft_jits={k: _mk_d1(k) for k in (1, 2)}, draft_chain_jit=None,
+            verify_jits={2: _mk_ver(2)}, rollback_jits={0: TinyJit(lambda s_i=sid, sn=snaps: states[s_i].assign(sn[0]).realize())},
+            sync_pending_jits={0: (lambda: None), 1: (lambda: None)}, tok_dev="CPU",
+          )
+        srs.append(LLMRunner({1: TinyJit(_mk_step()), 4: TinyJit(_mk_step())}, {}, max_context=96, recurrent=True,
+                             recurrent_states=[states[sid]], page_manager=pm, slot_idx=sid, mtp=mtp_b,
+                             mtp_kv_cache_specs=(mtp_specs if sid < 2 else None)))
+
+      root = LLMRunner(srs[0].jits, {}, max_context=96, recurrent=True, slot_runners=srs, page_manager=pm, mtp=srs[0].mtp)
+      # 1. Test prefill_range on_progress callback
+      prog_seen: list[int] = []
+      srs[0].prefill_range([1, 2, 3, 4, 5, 6, 7, 8], 0, 8, chunk_size=4, on_progress=prog_seen.append)
+      self.assertEqual(prog_seen, [4, 8])
+      srs[0]._cached_tokens.clear(); pm.free_slot(0); states[0].assign(Tensor.zeros(1, dtype=dtypes.int32, device="CPU")).realize()
+
+      # 2. Test zero-copy slot 2 -> idle slot 0 swap + MTP re-arm + skipped indexer zeroing
+      adapter = RunnerAdapter(root)
+      # Seed idle slot 0 with a cached conversation to verify it gets preserved in slot 2!
+      srs[0]._cached_tokens = [9, 9, 9, 9]
+      pm.allocate_for_range(0, 0, 4)
+      saved_s0_pages = list(pm.get_block_table(0))
+      # Manually attach a request on slot 2 (non-MTP) with 8 prefilled tokens
+      prompt = [2, 4, 6, 8, 10, 12, 14, 16]
+      srs[2].prefill_range(prompt, 0, len(prompt), chunk_size=4)
+      pm.allocate_for_range(2, 0, len(prompt))
+      saved_s2_pages = list(pm.get_block_table(2))
+      from tinygrad.llm.runner import _SlotLease
+      req = SchedulerRequest(list(prompt), max_tokens=10)
+      req.n = len(prompt)
+      req.generated = [int(_pred(states[2]).item())]
+      req.state = _SlotLease(slot=2, cached_tokens=0, cache_source="miss", base_checkpoints=0, mtp_ready=False)
+      adapter.active[2] = req
+      adapter.free_slots.remove(2)
+
+      # First solo decode step: swaps slot 2 -> slot 0 (or 1), zeros skipped blk.40 indexer pages, runs 1 decode_one to re-arm MTP!
+      res1 = adapter.decode([req])
+      self.assertEqual(adapter.mtp_slot_swaps, 1)
+      self.assertEqual(adapter.mtp_rearms, 1)
+      new_slot = req.state.slot
+      self.assertIn(new_slot, (0, 1))
+      self.assertTrue(req.state.mtp_ready)
+      self.assertEqual(pm.get_block_table(new_slot)[:len(saved_s2_pages)], saved_s2_pages)
+      # Verify skipped blk.40 indexer pages were zeroed!
+      self.assertEqual(float(mtp_kgs[0, saved_s2_pages[0] * 8:saved_s2_pages[0] * 8 + 8].abs().sum().item()), 0.0)
+      req.generated.extend(res1[0].tokens); req.n = res1[0].n
+      # Next step runs full MTP!
+      res2 = adapter.decode([req])
+      self.assertGreaterEqual(adapter.mtp_decode_calls, 1)
+      self.assertEqual(len(res2[0].tokens), 2)
+
 if __name__ == "__main__":
   unittest.main()

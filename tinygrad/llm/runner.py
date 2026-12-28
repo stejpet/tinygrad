@@ -326,6 +326,41 @@ def _write_kv_slices(kv_specs:Sequence[KVCacheSliceSpec], blobs:Sequence[Sequenc
   if own and by_dev: _run_batch_copy_host(by_dev, to_device=True)
   if sync: _sync_devices(tensors)
 
+def _zero_kv_pages(kv_specs:Sequence[KVCacheSliceSpec], pages:Sequence[int], *, seq_axes:tuple[int, ...]=(1,)) -> None:
+  """Zeroes specific physical pages in selected KV/indexer tensors (e.g. skipped blk.40 indexer pages before MTP re-arm)."""
+  if not kv_specs or not pages: return
+  runs = coalesce_page_runs(pages)
+  if not runs: return
+  specs = [sp for sp in kv_specs if sp.elems_per_page > 0 and sp.seq_axis in seq_axes]
+  if not specs: return
+  tensors = [sp.tensor for sp in specs]
+  _sync_devices(tensors)
+  by_dev: dict[Any, list[tuple[Buffer, int, memoryview, int]]] = {}
+  z_cache: dict[int, memoryview] = {}
+  for spec in specs:
+    for b in _tensor_buffers(spec.tensor):
+      b.ensure_allocated()
+      outer, _, inner_bytes, slice_stride = _spec_layout(spec, b)
+      page_bytes = spec.elems_per_page * inner_bytes
+      host = b._host_mv()
+      is_null = b.device.startswith("NULL")
+      batch_dev = None if (host is not None or is_null) else (d if _dev_can_batch_copy(d := Device[b.device]) else None)
+      for o in range(outer):
+        og = o * slice_stride
+        for p_start, count, _ in runs:
+          rb = count * page_bytes
+          if (zmv := z_cache.get(rb)) is None: zmv = z_cache[rb] = memoryview(bytes(rb))
+          off = og + p_start * page_bytes
+          if host is not None:
+            host[off:off + rb] = zmv
+          elif batch_dev is not None:
+            by_dev.setdefault(batch_dev, []).append((b, off, zmv, rb))
+          elif not is_null:
+            vb = b.view(rb, off).ensure_allocated()
+            vb.copy_from(Buffer("NPY", rb, opaque=zmv))
+  if by_dev: _run_batch_copy_host(by_dev, to_device=True)
+  _sync_devices(tensors)
+
 def _cands_dist(cands:np.ndarray, temperature:float=0.0, top_k:int=0, top_p:float=1.0, min_p:float=0.0) -> tuple[np.ndarray, np.ndarray]:
   if cands.dtype == np.uint32 and cands.ndim == 2 and cands.shape[0] == 2:
     vals = cands[0].view(np.float32)
@@ -1393,7 +1428,7 @@ class LLMRunner:
     return ex
 
   def prefill_range(self, tokens:list[int], start_pos:int, end:int, temperature:float=0.0, chunk_size:int|None=None,
-                    should_yield:Callable[[], bool]|None=None) -> Tensor:
+                    should_yield:Callable[[], bool]|None=None, on_progress:Callable[[int], None]|None=None) -> Tensor:
     assert 0 <= start_pos < end <= len(tokens), f"invalid prefill_range [{start_pos}, {end}) for len={len(tokens)}"
     if start_pos == 0: self._mtp_rec_slot = 0
     else: self._flush_mtp_rollback()
@@ -1480,6 +1515,7 @@ class LLMRunner:
                 out = slot_jit(inp, temp_pf, sp_b).realize()
             prev_replayed[s] = will_replay
             start_pos += n_t
+            if on_progress is not None: on_progress(start_pos)
             if k + 1 < n_chunks and should_yield is not None and should_yield():
               yielded = True
               break
@@ -1501,6 +1537,7 @@ class LLMRunner:
           if self.recurrent: self._cached_tokens = []
           out = self(inp, (v_start_pos.bind(start_pos),), temp_pf if cs > 1 else temp).realize()
           start_pos += n_toks
+          if on_progress is not None: on_progress(start_pos)
           if self.recurrent: self._cached_tokens = list(tokens[:start_pos])
           if start_pos < end and should_yield is not None and should_yield():
             yielded = True
@@ -2695,6 +2732,9 @@ class RunnerAdapter:
     self.mtp_decode_calls: int = 0
     self.batch_mtp_decode_calls: int = 0
     self._slot_mtp_valid: list[bool] = [sr.mtp is not None for sr in runner.slot_runners]
+    self._slot_mtp_pos: list[int] = [0] * runner.n_slots
+    self.mtp_slot_swaps: int = 0
+    self.mtp_rearms: int = 0
     mtp_adaptive = bool(MTP_ADAPTIVE.value) and not bool(getenv("MTP_FIXED", 0))
     self._batch2_mtp_ctrl: _JointAdaptiveMTP|None = (
       _JointAdaptiveMTP(runner.batch_mtp.max_draft, enabled=mtp_adaptive, cost_ratio=float(MTP_COST_RATIO.value))
@@ -3069,6 +3109,7 @@ class RunnerAdapter:
     if best_n == 0:
       sr._ring_hwm = 0
       self._slot_mtp_valid[slot] = (sr.mtp is not None)
+      self._slot_mtp_pos[slot] = 0
     mtp_ready = (sr.mtp is not None) and (best_n == 0 or self._slot_mtp_valid[slot])
     mtp_adaptive = bool(MTP_ADAPTIVE.value) and not bool(getenv("MTP_FIXED", 0))
     mtp_ctrl = _AdaptiveMTP(sr.mtp.max_draft, enabled=mtp_adaptive, cost_ratio=float(MTP_COST_RATIO.value)) if (mtp_ready and sr.mtp is not None) else None
@@ -3092,12 +3133,17 @@ class RunnerAdapter:
     if out.dtype == dtypes.int32 and out.numel() == 1: return _fast_host_int(out)
     return sample_logits(_fast_host_numpy(out), temperature=req.temperature, top_k=req.top_k, top_p=req.top_p, min_p=req.min_p)
 
-  def prefill(self, req:SchedulerRequest, end:int, *, replay:bool=False, should_yield:Callable[[], bool]|None=None) -> StepResult:
+  def prefill(self, req:SchedulerRequest, end:int, *, replay:bool=False, should_yield:Callable[[], bool]|None=None,
+              on_progress:Callable[[int], None]|None=None) -> StepResult:
     lease: _SlotLease = req.state
     sr = self.runner.slot_runners[lease.slot]
-    out = (sr.prefill_range(req.history, req.n, end, temperature=req.temperature, should_yield=should_yield)
-           if should_yield is not None else sr.prefill_range(req.history, req.n, end, temperature=req.temperature))
+    pf_kw: dict[str, Any] = {"temperature": req.temperature}
+    if should_yield is not None: pf_kw["should_yield"] = should_yield
+    if on_progress is not None: pf_kw["on_progress"] = on_progress
+    out = sr.prefill_range(req.history, req.n, end, **pf_kw)
     actual_end = getattr(sr, "_last_prefill_end", end) if should_yield is not None else end
+    if lease.mtp_ready and sr.mtp is not None:
+      self._slot_mtp_pos[lease.slot] = max(self._slot_mtp_pos[lease.slot], actual_end)
     lease.mtp_cands_ok = (out.dtype != dtypes.int32)
     lease.mtp_prev_acc = 0
     lease.mtp_prev_toks = []
@@ -3109,18 +3155,100 @@ class RunnerAdapter:
       return StepResult(tokens=[self._sample_out(out, req)], n=actual_end)
     return StepResult(tokens=[], n=actual_end)
 
+  def _zero_skipped_mtp_pages(self, slot:int, end_pos:int) -> None:
+    pm = self.runner.page_manager
+    sr = self.runner.slot_runners[slot]
+    if pm is None or sr.mtp is None or not sr._mtp_kv_cache_specs: return
+    pm.allocate_for_range(slot, 0, end_pos)
+    bt = pm.get_block_table(slot)
+    valid_pages = pm.logical_pages_for_tokens(self._slot_mtp_pos[slot]) if self._slot_mtp_pos[slot] > 0 else 0
+    if valid_pages < len(bt):
+      _zero_kv_pages(sr._mtp_kv_cache_specs, bt[valid_pages:], seq_axes=(1,))
+
+  def _swap_slots_for_mtp(self, src:int, dst:int) -> bool:
+    """Zero-copy migrates an active request from non-MTP `src` into idle MTP `dst`, preserving `dst`'s cached chat in `src`."""
+    pm = self.runner.page_manager
+    if pm is None or src == dst or src not in self.active or dst not in self.free_slots: return False
+    sr_src, sr_dst = self.runner.slot_runners[src], self.runner.slot_runners[dst]
+    if sr_dst.mtp is None: return False
+    s_states, d_states = self._slot_rec_states(sr_src), self._slot_rec_states(sr_dst)
+    if len(s_states) != len(d_states): return False
+    sr_dst._flush_mtp_rollback()
+    sr_src._flush_mtp_rollback()
+    pm.swap_slots(src, dst)
+    for s_i, sr_i in ((src, sr_src), (dst, sr_dst)):
+      if sr_i._sync_slot_bt_fn is not None:
+        if (inv := getattr(sr_i._sync_slot_bt_fn, "invalidate", None)) is not None: inv()
+        sr_i._sync_slot_bt_fn(s_i, list(pm.get_block_table(s_i)))
+    if s_states:
+      if sr_dst._cached_tokens:
+        tmp = [t.clone().realize() for t in d_states]
+        Tensor.realize(*[d.assign(st) for d, st in zip(d_states, s_states)])
+        Tensor.realize(*[st.assign(t) for st, t in zip(s_states, tmp)])
+      else:
+        Tensor.realize(*[d.assign(st) for d, st in zip(d_states, s_states)])
+    sr_src._cached_tokens, sr_dst._cached_tokens = sr_dst._cached_tokens, sr_src._cached_tokens
+    sr_src._cached_media, sr_dst._cached_media = sr_dst._cached_media, sr_src._cached_media
+    sr_src._checkpoints, sr_dst._checkpoints = sr_dst._checkpoints, sr_src._checkpoints
+    sr_src._ring_hwm, sr_dst._ring_hwm = sr_dst._ring_hwm, sr_src._ring_hwm
+    sr_src._mtp_rec_slot = 0
+    sr_dst._mtp_rec_slot = 0
+    self._slot_mtp_valid[src] = False
+    self._slot_mtp_valid[dst] = False
+    self._slot_mtp_pos[src] = 0
+    self._slot_mtp_pos[dst] = 0
+    req = self.active.pop(src)
+    self.active[dst] = req
+    self.free_slots.remove(dst)
+    self.free_slots.append(src)
+    lease: _SlotLease = req.state
+    lease.slot = dst
+    lease.mtp_ready = False
+    lease.mtp_prev_acc = 0
+    lease.mtp_prev_toks = []
+    self.mtp_slot_swaps += 1
+    return True
+
   def decode(self, reqs:list[SchedulerRequest]) -> list[StepResult]:
     if (pm := self.runner.page_manager) is not None:
       need_new = sum(1 for r in reqs if pm.logical_pages_for_tokens(r.n + 4) > len(pm.get_block_table(r.state.slot)))
       if need_new > 0 and pm.num_free_pages < need_new:
         self._evict_idle_pages(-1, need_new, watermark=0)
-    # Dynamic B=1 MTP fast path when a single request is decoding and its slot has warm blk.40 KV
+    # Dynamic B=1 MTP fast path:
+    # 1. If a lone survivor is on a non-MTP slot (slot >= 2) and an MTP slot (0/1) is idle, zero-copy swap it into the MTP slot.
+    # 2. If an MTP slot lost blk.40 sync (after a B>=3 burst or migration), zero any skipped blk.40 indexer pages and run 1 decode_one
+    #    (which populates mtp_verify_h via _mtp_post) to immediately re-arm lossless MTP for the rest of the solo tail!
     if len(reqs) == 1:
       r = reqs[0]
       lease: _SlotLease = r.state
       sr = self.runner.slot_runners[lease.slot]
+      if sr.mtp is None and self.runner.page_manager is not None and self.free_slots:
+        idle_mtp = [s for s in self.free_slots if self.runner.slot_runners[s].mtp is not None]
+        if idle_mtp:
+          dst = min(idle_mtp, key=lambda s: len(self.runner.slot_runners[s]._cached_tokens))
+          if self._swap_slots_for_mtp(lease.slot, dst):
+            sr = self.runner.slot_runners[lease.slot]
       mtp = sr.mtp
       is_greedy = (r.temperature <= 0.0 or r.top_k == 1 or r.top_p <= 0.0 or r.min_p >= 1.0)
+      if (mtp is not None and not lease.mtp_ready and 1 in mtp.draft_jits and 2 in mtp.verify_jits
+          and bool(sr._mtp_kv_cache_specs) and 0 < r.n < sr.max_context - mtp.max_draft - 1):
+        self._zero_skipped_mtp_pages(lease.slot, r.n + mtp.max_draft + 2)
+        sr._flush_mtp_rollback()
+        out = sr.decode_one(_req_tok_at(r, r.n), r.n, _ReqSeq(r.ids, r.generated), temperature=r.temperature)
+        self.single_decode_calls += 1
+        tok = self._sample_out(out, r)
+        mtp_adaptive = bool(MTP_ADAPTIVE.value) and not bool(getenv("MTP_FIXED", 0))
+        lease.mtp_cands_ok = (out.dtype != dtypes.int32)
+        lease.mtp_ready = True
+        lease.mtp_prev_acc = 0
+        lease.mtp_prev_toks = []
+        lease.mtp_ctrl = _AdaptiveMTP(mtp.max_draft, enabled=mtp_adaptive, cost_ratio=float(MTP_COST_RATIO.value))
+        lease.mtp_vocab_win = _DraftVocabWindow(mtp.draft_vocab) if mtp.has_full_vocab_fallback else None
+        if lease.mtp_vocab_win is not None: lease.mtp_vocab_win.observe([*r.ids[-32:], *r.generated[-32:], tok])
+        self._slot_mtp_valid[lease.slot] = True
+        self._slot_mtp_pos[lease.slot] = r.n + 1
+        self.mtp_rearms += 1
+        return [StepResult(tokens=[tok], n=r.n + 1)]
       if (mtp is not None and lease.mtp_ready and lease.mtp_ctrl is not None
           and 0 < r.n < sr.max_context - mtp.max_draft - 1 and (is_greedy or lease.mtp_cands_ok)):
         step_toks, n_acc, acc_drafts, depth = sr.decode_mtp_step(
@@ -3133,6 +3261,7 @@ class RunnerAdapter:
         lease.mtp_steps += 1
         lease.mtp_drafts += depth
         lease.mtp_accepted += n_acc
+        self._slot_mtp_pos[lease.slot] = r.n + len(step_toks)
         if hasattr(r, "draft_n"): r.draft_n = lease.mtp_drafts
         if hasattr(r, "draft_n_accepted"): r.draft_n_accepted = lease.mtp_accepted
         self.mtp_decode_calls += 1
@@ -3197,6 +3326,7 @@ class RunnerAdapter:
               lb.mtp_steps += 1
               lb.mtp_drafts += depth
               lb.mtp_accepted += n_acc
+              self._slot_mtp_pos[lb.slot] = r.n + len(step_toks)
               if hasattr(r, "draft_n"): r.draft_n = lb.mtp_drafts
               if hasattr(r, "draft_n_accepted"): r.draft_n_accepted = lb.mtp_accepted
               out_sr[orig_idx] = StepResult(tokens=step_toks, n=r.n + len(step_toks))

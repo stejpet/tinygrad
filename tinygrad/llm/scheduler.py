@@ -52,7 +52,8 @@ class Scheduler:
   def __init__(self, adapter:ModelAdapter, prefill_chunk:int=512, is_end:Callable[[int], bool]|None=None,
                prefill_zero:bool=False, decode_burst:int|None=None, decode_prefill_chunk:int|None=None,
                external_waiting:Callable[[], bool]|None=None,
-               on_prefill_start:Callable[[Request], None]|None=None):
+               on_prefill_start:Callable[[Request], None]|None=None,
+               on_prefill_progress:Callable[[Request, int], None]|None=None):
     if prefill_chunk <= 0: raise ValueError("prefill_chunk must be positive")
     if decode_burst is None: decode_burst = int(os.environ.get("SCHED_DECODE_BURST", "6"))
     if decode_burst < 0: raise ValueError("decode_burst must be nonnegative")
@@ -66,6 +67,7 @@ class Scheduler:
     self.waiting: queue.Queue[Request] = queue.Queue()
     self._external_waiting = external_waiting
     self._on_prefill_start = on_prefill_start
+    self._on_prefill_progress = on_prefill_progress
     self.pending: list[Request] = []
     self.filling: list[Request] = []
     self.decoding: list[Request] = []
@@ -214,10 +216,15 @@ class Scheduler:
           end = b_end
       start_n = req.n
       if self._on_prefill_start is not None: self._on_prefill_start(req)
+      prog_cb = (lambda pos, r=req: self._on_prefill_progress(r, pos)) if self._on_prefill_progress is not None else None
       try:
         if can_preempt:
-          result = self.adapter.prefill(req, end, replay=bool(req.generated),
-                                        should_yield=lambda: req.disconnected() or not self.waiting.empty() or (self._external_waiting is not None and self._external_waiting()))
+          pf_kw: dict[str, Any] = {"replay": bool(req.generated),
+                                   "should_yield": lambda: req.disconnected() or not self.waiting.empty() or (self._external_waiting is not None and self._external_waiting())}
+          if prog_cb is not None: pf_kw["on_progress"] = prog_cb
+          result = self.adapter.prefill(req, end, **pf_kw)
+        elif prog_cb is not None and bool(getattr(self.adapter, "supports_preemptible_prefill", False)):
+          result = self.adapter.prefill(req, end, replay=bool(req.generated), on_progress=prog_cb)
         else:
           result = self.adapter.prefill(req, end, replay=bool(req.generated))
       except Exception as e:

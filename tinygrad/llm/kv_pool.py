@@ -130,6 +130,15 @@ class PageManager:
     self.version += 1
     return freed
 
+  def swap_slots(self, slot_a:int, slot_b:int) -> None:
+    """Zero-copy swaps the page tables of two slots without moving any KV cache bytes."""
+    if slot_a == slot_b: return
+    ta = self.block_tables.pop(slot_a, None)
+    tb = self.block_tables.pop(slot_b, None)
+    if tb is not None: self.block_tables[slot_a] = tb
+    if ta is not None: self.block_tables[slot_b] = ta
+    self.version += 1
+
   def unique_pages(self, slot:int) -> int:
     """Number of physical pages that would immediately return to the free pool if `slot` were freed."""
     return sum(1 for pg in self.block_tables.get(slot, ()) if self.refcount[pg] == 1)
