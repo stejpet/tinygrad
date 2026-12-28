@@ -3032,7 +3032,7 @@ def _gfx900_gemm_f16_kernel(out:UOp, raw:UOp, x:UOp, *, out_features:UOp, in_fea
   ep = UOp.group(*(out.after(early)[(m_tile * 64 + m0 + i).minimum(tok - 1).valid((m_tile * 64 + m0 + i) < vtok),
                                     (n_tile * 64 + n0 + j).minimum(out_features - 1).valid((n_tile * 64 + n0 + j) < out_features)].store(
     af[i * 4 + j].load().cast(out.dtype)) for i in range(4) for j in range(4)))
-  return ep.end(it, lane, wave, bid).sink(arg=KernelInfo(name="gfx900_gemm_f16", opts_to_apply=()))
+  return ep.end(it, lane, wave, bid).sink(arg=KernelInfo(name="gfx900_gemm_f16", opts_to_apply=(), outs=(0,)))
 
 def _g9_nat_gguf(c_src:str, *args:UOp) -> UOp:
   s = c_src.replace("{", "{{").replace("}", "}}")
@@ -3172,7 +3172,7 @@ def _gfx900_gemm_v3_q8_kernel(out:UOp, raw:UOp, x:UOp, *, tok:UOp, out_features:
   out_p = out[0, 0, 0] if len(out.shape) == 3 else out[0, 0]
   return tok_r[0].store(_g9_nat_gguf(src, out_p, raw[0], x[0, 0], bid, tid, tok, out_features, in_features, valid_tokens,
                                      ks, n_nt, n_kt, k_slice, n_wg, max_iters, UOp.const(0.0, dtypes.half))).end(tid, bid).sink(
-    arg=KernelInfo(name="gfx900_gemm_v3_q8", opts_to_apply=()))
+    arg=KernelInfo(name="gfx900_gemm_v3_q8", opts_to_apply=(), outs=(0,)))
 
 @functools.cache
 def _gfx900_gemm_v4_q8_kernel(out:UOp, raw:UOp, x:UOp, *, tok:UOp, out_features:UOp, in_features:UOp, valid_tokens:UOp, ks:UOp) -> UOp:
@@ -3339,7 +3339,7 @@ def _gfx900_gemm_v4_q8_kernel(out:UOp, raw:UOp, x:UOp, *, tok:UOp, out_features:
   out_p = out[0, 0, 0] if len(out.shape) == 3 else out[0, 0]
   return tok_r[0].store(_g9_nat_gguf(src, out_p, raw[0], x[0, 0], bid, tid, tok, out_features, in_features, valid_tokens,
                                      ks, n_nt, n_kt, k_slice, n_wg, max_iters, UOp.const(0.0, dtypes.half))).end(tid, bid).sink(
-    arg=KernelInfo(name="gfx900_gemm_v4_q8", opts_to_apply=()))
+    arg=KernelInfo(name="gfx900_gemm_v4_q8", opts_to_apply=(), outs=(0,)))
 
 @functools.cache
 def _gfx900_gemm_v3_q6_kernel(out:UOp, raw:UOp, x:UOp, *, tok:UOp, out_features:UOp, in_features:UOp, valid_tokens:UOp, ks:UOp) -> UOp:
@@ -3480,7 +3480,7 @@ def _gfx900_gemm_v3_q6_kernel(out:UOp, raw:UOp, x:UOp, *, tok:UOp, out_features:
   out_p = out[0, 0, 0] if len(out.shape) == 3 else out[0, 0]
   return tok_r[0].store(_g9_nat_gguf(src, out_p, raw[0], x[0, 0], bid, tid, tok, out_features, in_features, valid_tokens,
                                      ks, n_nt, hb_slice, n_steps, row_u16, n_wg, max_iters, UOp.const(0.0, dtypes.half))).end(tid, bid).sink(
-    arg=KernelInfo(name="gfx900_gemm_v3_q6", opts_to_apply=()))
+    arg=KernelInfo(name="gfx900_gemm_v3_q6", opts_to_apply=(), outs=(0,)))
 
 @functools.cache
 def _gfx900_splitk_reduce_kernel(out:UOp, partial:UOp, *, tok:UOp, out_features:UOp, valid_tokens:UOp, ks:UOp) -> UOp:
@@ -3517,7 +3517,7 @@ def _gfx900_splitk_reduce_kernel(out:UOp, partial:UOp, *, tok:UOp, out_features:
     0; })"""
   tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
   return tok_r[0].store(_g9_nat_gguf(src, out[0, 0], partial[0, 0, 0], bid, tid, tok, out_features, valid_tokens, ks, n_wg)).end(tid, bid).sink(
-    arg=KernelInfo(name="gfx900_splitk_reduce", opts_to_apply=()))
+    arg=KernelInfo(name="gfx900_splitk_reduce", opts_to_apply=(), outs=(0,)))
 
 def _gfx900_q6k_hb_load(raw_ptr:UOp, base_u16:UOp, hb:UOp, b_grp:UOp, regs_ptr:UOp, tok:UOp, *deps:UOp) -> UOp:
   # Coalesced BK=128 (half-superblock) Q6_K load across 4 threads/row into 9 uint32 VGPRs — ZERO over-read!
@@ -3656,7 +3656,7 @@ def _gfx900_moe_gemm_kernel(out:UOp, raw:UOp, x:UOp, sel:UOp, tok_idx:UOp, tile_
     idx_r[m0 + i].load().cast(dtypes.weakint).maximum(0).minimum(max_t).valid((m0 + i) < t_cnt),
     (n_tile * 64 + n0 + j).minimum(out_features - 1).valid((n_tile * 64 + n0 + j) < out_features)].store(
     af[i * rn + j].load().cast(out.dtype)) for i in range(rm) for j in range(rn))).barrier()
-  return ep.end(it, lane, wave, bid).sink(arg=KernelInfo(name=f"gfx900_moe_gemm_m{bm}", opts_to_apply=()))
+  return ep.end(it, lane, wave, bid).sink(arg=KernelInfo(name=f"gfx900_moe_gemm_m{bm}", opts_to_apply=(), outs=(0,)))
 
 def _gfx900_load_xh(xh_ptr:UOp, x_ptr:UOp, x_off:UOp, valid:UOp, is_q6k:bool, tok:UOp, *deps:UOp) -> UOp:
   stride = 32 if is_q6k else 4
@@ -3814,7 +3814,7 @@ def _gfx900_gemv_q6k_q8_kernel(out:UOp, raw:UOp, x:UOp, out_features:UOp, in_fea
   st_fast = UOp.group(
     out.after(early)[tok_i, rc0.valid(ok0 & sub_l.eq(0))].store(rm_ok.where(vf0, z).cast(out.dtype)),
     out.after(early)[tok_i, rc1.valid(ok1 & sub_l.eq(0))].store(rm_ok.where(vf1, z).cast(out.dtype)))
-  k_fast = st_fast.end(it, lane, wave, bid).sink(arg=KernelInfo(name="gfx900_gemv_quant", opts_to_apply=()))
+  k_fast = st_fast.end(it, lane, wave, bid).sink(arg=KernelInfo(name="gfx900_gemv_quant", opts_to_apply=(), outs=(0,)))
 
   # --- Path 2: 256-lane cooperative WG path (1 row/WG, 4 waves) for out<=512 & K>=4096 (hc_down_inject 260x8192) ---
   steps_w = (n_chunks + 255) // 256
@@ -3846,6 +3846,6 @@ def _gfx900_gemv_q6k_q8_kernel(out:UOp, raw:UOp, x:UOp, out_features:UOp, in_fea
   lds_r = lds_w.after(lds_st)
   vw256 = lds_r[0].load() + lds_r[1].load() + lds_r[2].load() + lds_r[3].load()
   st_w = out.after(early_w)[0, row_wc.valid(tid_w.eq(0))].store(vw256.cast(out.dtype)).barrier()
-  k_wg256 = st_w.end(it_w, lane_w, wave_w, bid_w).sink(arg=KernelInfo(name="gfx900_gemv_quant_wg256", opts_to_apply=()))
+  k_wg256 = st_w.end(it_w, lane_w, wave_w, bid_w).sink(arg=KernelInfo(name="gfx900_gemv_quant_wg256", opts_to_apply=(), outs=(0,)))
 
   return UOp(Ops.WHERE, src=(use_wg256, k_wg256, k_fast))

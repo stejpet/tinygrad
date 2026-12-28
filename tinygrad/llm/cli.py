@@ -112,13 +112,22 @@ def export_llm_jit(model:LLMRunner, fn:str, refs:dict[str, Any], *, arch:str="",
     if mtp.draft2_jits is not None:
       for k, d2j in mtp.draft2_jits.items():
         if d2j.captured is not None: jits[f"mtp:draft2:{k}"] = d2j
+    if mtp.draft_full_jits is not None:
+      for k, dj in mtp.draft_full_jits.items():
+        if dj.captured is not None: jits[f"mtp:draft_full:{k}"] = dj
+    if mtp.draft_chain_full_jit is not None and mtp.draft_chain_full_jit.captured is not None:
+      jits["mtp:draft_chain_full"] = mtp.draft_chain_full_jit
+    if mtp.draft2_full_jits is not None:
+      for k, d2j in mtp.draft2_full_jits.items():
+        if d2j.captured is not None: jits[f"mtp:draft2_full:{k}"] = d2j
     for T_v, vj in mtp.verify_jits.items():
       if vj.captured is not None: jits[f"mtp:verify:{T_v}"] = vj
     for s, rj in mtp.rollback_jits.items():
       if rj.captured is not None: jits[f"mtp:rollback:{s}"] = rj
     for s, sj in mtp.sync_pending_jits.items():
       if sj.captured is not None: jits[f"mtp:sync:{s}"] = sj
-    mtp_meta = {"max_draft": mtp.max_draft, "tok_dev": mtp.tok_dev}
+    mtp_meta = {"max_draft": mtp.max_draft, "tok_dev": mtp.tok_dev,
+                "draft_vocab": mtp.draft_vocab, "draft2_stochastic": mtp.draft2_stochastic}
   for sids, bj in model.batch_decode_jits.items():
     if bj.captured is not None: jits[f"batch:{'_'.join(map(str, sids))}"] = bj
   for b_sz, sbj in model.static_batch_jits.items():
@@ -270,11 +279,19 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
     draft_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("mtp:draft:")]}
     draft_chain_jit = jits.pop("mtp:draft_chain", None)
     draft2_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("mtp:draft2:")]}
+    draft_full_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("mtp:draft_full:")]}
+    draft_chain_full_jit = jits.pop("mtp:draft_chain_full", None)
+    draft2_full_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("mtp:draft2_full:")]}
     verify_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("mtp:verify:")]}
     rollback_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("mtp:rollback:")]}
     sync_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("mtp:sync:")]}
     mtp_bundle = MTPBundle(mtp_meta["max_draft"], draft_jits, draft_chain_jit, verify_jits, rollback_jits, sync_jits,
-                           mtp_meta["tok_dev"], draft2_jits=draft2_jits or None)
+                           mtp_meta["tok_dev"], draft2_jits=draft2_jits or None,
+                           draft_vocab=int(mtp_meta.get("draft_vocab", 0)),
+                           draft_full_jits=draft_full_jits or None,
+                           draft_chain_full_jit=draft_chain_full_jit,
+                           draft2_full_jits=draft2_full_jits or None,
+                           draft2_stochastic=bool(mtp_meta.get("draft2_stochastic", False)))
 
   s1_jits = {int(k[3:]): jits.pop(k) for k in [k for k in jits if k.startswith("s1:")]}
   s1_pipe_stage_jits: dict[int, list[list[Any]]] = {}

@@ -1,5 +1,5 @@
 from __future__ import annotations
-import array, functools
+import array, functools, math
 from typing import Callable, Sequence
 from tinygrad import Device, Tensor, TinyJit, UOp, dtypes
 from tinygrad.device import Buffer, BufferSpec, MultiBuffer
@@ -8,6 +8,7 @@ from tinygrad.helpers import Context, ContextVar, getenv, prod, round_up, unwrap
 GFX900_QSA_SEL_GROUP = ContextVar("GFX900_QSA_SEL_GROUP", 4)
 GFX900_B2B_SEQ_PAR_MHC = ContextVar("GFX900_B2B_SEQ_PAR_MHC", 1)
 GFX900_B2B_Q8_P2P = ContextVar("GFX900_B2B_Q8_P2P", 1)
+MTP_DRAFT_VOCAB = ContextVar("MTP_DRAFT_VOCAB", -1)
 from tinygrad.llm import ops
 from tinygrad.llm.gguf import GGUFPackedTable, find_packed
 from tinygrad.llm.kv_pool import KVCacheSliceSpec, PageManager
@@ -1516,7 +1517,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
 
   def _mtp_block(t_in:Tensor|None, h_in:Tensor, start_pos:int|UOp, T:int|UOp, T_pad_d:int, compute_head:bool,
                  temperature:Tensor|None=None, e_raw:Tensor|None=None, save_draft_h:bool=True,
-                 kv_state:tuple[Tensor, Tensor|None, Tensor|None, Tensor|None]|None=None) -> tuple[Tensor, Tensor|None, tuple[Tensor, Tensor|None, Tensor|None, Tensor|None]]:
+                 kv_state:tuple[Tensor, Tensor|None, Tensor|None, Tensor|None]|None=None,
+                 draft_vocab:int=0) -> tuple[Tensor, Tensor|None, tuple[Tensor, Tensor|None, Tensor|None, Tensor|None]]:
     p_m = f"blk.{mtp_blk}."
     h_dt = dtypes.half if T_pad_d >= 16 and T_pad_d % 16 == 0 else dtypes.float32
     if e_raw is None:
@@ -1575,7 +1577,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     xn_last = xn_out if T_pad_d == 1 else xn_out[:, T_pad_d - 1:T_pad_d].contiguous()
     h_head, _ = _hc_mix(xn_last, p_m+"nextn.hc_head_down.weight", p_m+"nextn.hc_head_up.weight", 1, 1, dtypes.float32)
     if dh_st is not None: h_head = Tensor(h_head.uop.after(dh_st))
-    out_d = _sample_head(h_head, temperature, draft_vocab=getenv("MTP_DRAFT_VOCAB", 0))
+    out_d = _sample_head(h_head, temperature, draft_vocab=draft_vocab)
     return out_d, h_last_d, kv_out
 
   def _mtp_post(x_all:Tensor, xn:Tensor, e_raw:Tensor, start_pos:int|UOp, T:int|UOp, T_pad:int) -> tuple[Tensor, list[UOp]]:
@@ -1752,30 +1754,64 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   mtp_bundle: MTPBundle|None = None
   if has_mtp:
     assert mtp_pending_h is not None and mtp_verify_h is not None and mtp_draft_h is not None
-    def _make_draft(k:int) -> TinyJit:
+    _mdv_req = int(MTP_DRAFT_VOCAB.value)
+    _po_out = packed.get("output.weight")
+    _can_slice_v = (tgt == (9, 0, 0) and bool(getenv("GFX900_FAST_DEC", 1))
+                    and _po_out is not None and _po_out[0] == 8 and _po_out[4] in (None, 0))
+    _raw_dv = (98304 if (_can_slice_v and _po_out is not None and _po_out[4] is None and c.vocab_size > 98304) else 0) if _mdv_req < 0 else _mdv_req
+    eff_draft_vocab = 0
+    if _can_slice_v and 0 < _raw_dv < c.vocab_size and _po_out is not None:
+      eff_draft_vocab = (min(round_up(_raw_dv, 256), c.vocab_size) if _po_out[4] is None
+                         else min(round_up((_raw_dv + ndev - 1) // ndev, 256), _po_out[3] // ndev))
+      if eff_draft_vocab >= c.vocab_size: eff_draft_vocab = 0
+
+    def _sample_from_out_gpu(out_d:Tensor, temperature:Tensor) -> Tensor:
+      if out_d.dtype == dtypes.int32: return out_d.reshape(1, 1)
+      temp_d = _pipe_to(temperature, out_dev0)
+      with Context(TOPK_SAMPLE=0):
+        if out_d.dtype == dtypes.uint32 and out_d.ndim == 2 and int(out_d.shape[0]) == 2:
+          n_c = int(out_d.shape[1])
+          vals_raw = out_d[0].bitcast(dtypes.float32)
+          vals = (vals_raw > -1e37).where(vals_raw, -math.inf).reshape(1, n_c)
+          idxs = out_d[1].bitcast(dtypes.int32)
+          best_i = sample(vals, temp_d, n_c)
+          return idxs[best_i.reshape(1)].reshape(1, 1)
+        return sample(out_d.reshape(1, -1).float(), temp_d, int(out_d.shape[-1]))
+
+    def _make_draft(k:int, d_vocab:int=0) -> TinyJit:
+      tag = f"draft_{k}" if d_vocab == 0 else f"draft_{k}_v{d_vocab}"
       def _draft_fn(tokens:Tensor, temperature:Tensor, start_pos:int|UOp) -> Tensor:
         t_in = tokens.to(dev)
         h_in = mtp_verify_h[:, :k].contiguous()
-        out_d, _, _ = _mtp_block(t_in, h_in, start_pos, k, k, compute_head=True, temperature=temperature, save_draft_h=True)
-        return out_d if out_d.dtype == dtypes.int32 else _to_host_out(f"draft_{k}", out_d)
+        out_d, _, _ = _mtp_block(t_in, h_in, start_pos, k, k, compute_head=True, temperature=temperature, save_draft_h=True, draft_vocab=d_vocab)
+        return out_d if out_d.dtype == dtypes.int32 else _to_host_out(tag, out_d)
       return TinyJit(_draft_fn)
 
-    def _draft_chain_fn(tokens:Tensor, temperature:Tensor, start_pos:int|UOp) -> Tensor:
-      t_in = tokens.to(dev)
-      out_d, _, _ = _mtp_block(t_in, mtp_draft_h, start_pos, 1, 1, compute_head=True, temperature=temperature, save_draft_h=False)
-      return out_d if out_d.dtype == dtypes.int32 else _to_host_out("draft_chain", out_d)
+    def _make_draft_chain(d_vocab:int=0) -> TinyJit:
+      tag = "draft_chain" if d_vocab == 0 else f"draft_chain_v{d_vocab}"
+      def _draft_chain_fn(tokens:Tensor, temperature:Tensor, start_pos:int|UOp) -> Tensor:
+        t_in = tokens.to(dev)
+        out_d, _, _ = _mtp_block(t_in, mtp_draft_h, start_pos, 1, 1, compute_head=True, temperature=temperature, save_draft_h=False, draft_vocab=d_vocab)
+        return out_d if out_d.dtype == dtypes.int32 else _to_host_out(tag, out_d)
+      return TinyJit(_draft_chain_fn)
 
-    def _make_draft2(k:int) -> TinyJit:
-      def _draft2_fn(tokens:Tensor, temperature:Tensor, start_pos:int|UOp, start_pos2:int|UOp) -> Tensor:
-        with Context(TOPK_SAMPLE=0):
-          t_in = tokens.to(dev)
-          h_in = mtp_verify_h[:, :k].contiguous()
-          d1_tok, h_last_d, kv_st1 = _mtp_block(t_in, h_in, start_pos, k, k, compute_head=True, temperature=temperature, save_draft_h=False)
-          assert h_last_d is not None
-          d2_tok, _, _ = _mtp_block(d1_tok.to(dev), h_last_d, start_pos2, 1, 1, compute_head=True, temperature=temperature, save_draft_h=False,
-                                    kv_state=kv_st1)
-          out_12 = Tensor.cat(d1_tok.contiguous(), d2_tok.contiguous(), dim=1).contiguous()
-          return _to_host_out(f"draft2_{k}", out_12)
+    def _make_draft2(k:int, d_vocab:int=0) -> TinyJit:
+      tag = f"draft2_{k}" if d_vocab == 0 else f"draft2_{k}_v{d_vocab}"
+      def _draft2_fn(tokens:Tensor, temperature:Tensor, start_pos:int|UOp, start_pos2:int|UOp) -> Tensor|tuple[Tensor, Tensor]:
+        t_in = tokens.to(dev)
+        h_in = mtp_verify_h[:, :k].contiguous()
+        d1_out, h_last_d, kv_st1 = _mtp_block(t_in, h_in, start_pos, k, k, compute_head=True, temperature=temperature, save_draft_h=False,
+                                              draft_vocab=d_vocab)
+        assert h_last_d is not None
+        d1_tok = _sample_from_out_gpu(d1_out, temperature)
+        d2_out, _, _ = _mtp_block(d1_tok.to(dev), h_last_d, start_pos2, 1, 1, compute_head=True, temperature=temperature, save_draft_h=False,
+                                  kv_state=kv_st1, draft_vocab=d_vocab)
+        d2_tok = _sample_from_out_gpu(d2_out, temperature)
+        out_12 = Tensor.cat(d1_tok.contiguous(), d2_tok.contiguous(), dim=1).contiguous()
+        if d1_out.dtype == dtypes.int32:
+          return _to_host_out(tag, out_12)
+        cands_12 = Tensor.stack(d1_out.contiguous(), d2_out.contiguous(), dim=0).contiguous()
+        return _to_host_out(f"{tag}_tok", out_12), _to_host_out(f"{tag}_cands", cands_12)
       return TinyJit(_draft2_fn)
 
     def _make_verify(T_ver:int) -> TinyJit:
@@ -1809,14 +1845,20 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         mtp_pending_h.assign(mtp_verify_h[:, slot:slot + 1].contiguous()).realize()
       return TinyJit(_sp_fn)
 
-    draft_jits = {k: _make_draft(k) for k in range(1, max_draft + 2)}
-    draft_chain_jit = TinyJit(_draft_chain_fn) if max_draft >= 2 else None
-    draft2_jits = {k: _make_draft2(k) for k in range(1, max_draft + 2)} if max_draft >= 2 else None
+    draft_jits = {k: _make_draft(k, eff_draft_vocab) for k in range(1, max_draft + 2)}
+    draft_chain_jit = _make_draft_chain(eff_draft_vocab) if max_draft >= 2 else None
+    draft2_jits = {k: _make_draft2(k, eff_draft_vocab) for k in range(1, max_draft + 2)} if max_draft >= 2 else None
+    draft_full_jits = {k: _make_draft(k, 0) for k in range(1, max_draft + 2)} if eff_draft_vocab > 0 else None
+    draft_chain_full_jit = _make_draft_chain(0) if (eff_draft_vocab > 0 and max_draft >= 2) else None
+    draft2_full_jits = {k: _make_draft2(k, 0) for k in range(1, max_draft + 2)} if (eff_draft_vocab > 0 and max_draft >= 2) else None
     verify_jits = {T_v: _make_verify(T_v) for T_v in range(2, max_draft + 2)}
     rollback_jits = {s: _make_rollback(s) for s in range(max_draft)}
     sync_pending_jits = {s: _make_sync_pending(s) for s in range(max_draft + 1)}
     tok_dev = dev if isinstance(dev, str) else dev[0]
-    mtp_bundle = MTPBundle(max_draft, draft_jits, draft_chain_jit, verify_jits, rollback_jits, sync_pending_jits, tok_dev, draft2_jits=draft2_jits)
+    mtp_bundle = MTPBundle(max_draft, draft_jits, draft_chain_jit, verify_jits, rollback_jits, sync_pending_jits, tok_dev,
+                           draft2_jits=draft2_jits, draft_vocab=eff_draft_vocab,
+                           draft_full_jits=draft_full_jits, draft_chain_full_jit=draft_chain_full_jit,
+                           draft2_full_jits=draft2_full_jits, draft2_stochastic=True)
 
   def _write_ple(pt:GGUFPackedTable, li:int, tokens:list[int], sp:int, n_toks:int, chunk_size:int):
     pt.write(sp, ple_hash_ids(tokens, sp, n_toks, c, li), c.max_context + chunk_size)

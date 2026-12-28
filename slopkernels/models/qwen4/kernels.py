@@ -41,7 +41,7 @@ def embd_shard(dim:int, T_pad:int, qt:int, raw_bytes:int, v_loc:int, ndev:int, v
     raw, grid_use, qt, loc_s, grp, dim, lane, (s1, r_ok),
     lambda jd, stride, vs: UOp.group(
       *(x_out[0, tok, grp * 32 + jd * stride + k].store(in_sh.where(vs[k], z)) for k in range(stride))))
-  return p1.end(lane, wave, tok).sink(arg=KernelInfo(name="qwen4_embd_shard", opts_to_apply=()))
+  return p1.end(lane, wave, tok).sink(arg=KernelInfo(name="qwen4_embd_shard", opts_to_apply=(), outs=(0,)))
 
 @functools.cache
 def hc_res_norm(C:int, D:int, T_pad:int, R:int=0, di_w:int=0, *, mode:int, eps:float,
@@ -181,7 +181,7 @@ def hc_up_mix_q8(C:int, D:int, R:int, di_w:int, raw_bytes:int, *, di_dt:DType, x
   for m in (16, 8, 4, 2, 1):
     if k_lanes <= m: hv = hv + _lane_xor(hv, m, dpp=True)
   return out[0, 0, d_s.valid((d < D) & lane.eq(0))].store(hv * inv_c).end(lane, wave, wg).sink(
-    arg=KernelInfo(name="qwen4_hc_up_mix_q8", opts_to_apply=()))
+    arg=KernelInfo(name="qwen4_hc_up_mix_q8", opts_to_apply=(), outs=(0,)))
 
 @functools.cache
 def hc_moe_res_norm(K:int, C:int, D:int, R:int, T_pad:int, di_w:int, *, last_only:bool, eps:float,

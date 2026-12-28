@@ -453,7 +453,10 @@ def mec_start(ctx:MECCtx) -> list[sint]:
     for xcc in range(ctx.xccs): pkts += pred_exec(ctx.xccs, 1 << xcc, wreg(xcc_id, xcc))
   return pkts + pmc_start(ctx.devs[0]) if pmc_on() else pkts
 
-def _is_timeline(sig:UOp) -> bool: return (b:=sig.base).op is Ops.EXTERN and b.arg.name == "timeline"
+def _is_gpu_signal(sig:UOp) -> bool:
+  # Fail-safe: only suppress interrupts on internal GPU->GPU queue handoff signals (`slots` SHRINK of ALLOC).
+  # Host-polled timeline writes (EXTERN or lifted PARAM) and disk_stage ALWAYS keep interrupts enabled.
+  return sig.op is Ops.SHRINK and (b:=sig.base).op is Ops.ALLOC and getattr(b.arg, "name", None) == "slots"
 
 class MECRenderer(QueueRenderer):
   isel_matcher = PatternMatcher([
@@ -466,7 +469,7 @@ class MECRenderer(QueueRenderer):
      pm4.data_sel__mec_release_mem__send_gpu_clock_counter, pm4.int_sel__mec_release_mem__none)),
     (UPat.var("sig").index(UPat.const(0)).store(UPat.var("val")), lambda ctx, sig, val: mec_release(ctx, sig.getaddr(ctx.devs), val,
      pm4.data_sel__mec_release_mem__send_32_bit_low,
-     pm4.int_sel__mec_release_mem__send_interrupt_after_write_confirm,
+     pm4.int_sel__mec_release_mem__none if _is_gpu_signal(sig) else pm4.int_sel__mec_release_mem__send_interrupt_after_write_confirm,
      cache_flush=True)),
   ])
   def ctx(self, q:UOp) -> MECCtx: return MECCtx((q.device,), gc_for(q.device), xccs_for(q.device), itertools.count())
@@ -514,7 +517,7 @@ def sdma_timestamp(devs:tuple[str, ...], signal:UOp) -> list[sint]:
 def sdma_signal(devs:tuple[str, ...], signal:UOp, value:UOp) -> list[sint]:
   sdma = sdma_for(devs[0])
   op = sdma.SDMA_OP_FENCE | (sdma.SDMA_PKT_FENCE_HEADER_MTYPE(3) if gc_for(devs[0]).version[0] != 9 else 0)
-  return [op, signal.getaddr(devs), value.cast(dtypes.uint32), sdma.SDMA_OP_TRAP, 0]
+  return [op, signal.getaddr(devs), value.cast(dtypes.uint32)] + ([] if _is_gpu_signal(signal) else [sdma.SDMA_OP_TRAP, 0])
 
 pm_sdma = PatternMatcher([
   (UPat(Ops.CALL, src=(UPat(Ops.STORE, name="st"), UPat(name="dst"), UPat(name="src")), allow_any_len=True),
