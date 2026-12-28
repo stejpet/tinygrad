@@ -2781,6 +2781,7 @@ class RunnerAdapter:
 
   def attach(self, req:SchedulerRequest) -> bool:
     if not self.free_slots: return False
+    attach_t0 = time.perf_counter()
     gpu_slot, gpu_n, gpu_snap = self._find_best_slot(req)
     pm = self.runner.page_manager
     target = req.prefill_target
@@ -2834,6 +2835,7 @@ class RunnerAdapter:
                              mtp_ready=mtp_ready, mtp_ctrl=mtp_ctrl, mtp_vocab_win=mtp_vocab_win)
       if hasattr(req, "cached_tokens"): req.cached_tokens = ram_n
       if hasattr(req, "cache_source"): req.cache_source = "RAM"
+      if hasattr(req, "_attach_t"): req._attach_t = attach_t0
       return True
 
     slot, best_n, snap = gpu_slot, gpu_n, gpu_snap
@@ -2854,12 +2856,14 @@ class RunnerAdapter:
         needed = max(0, req_pages - kept)
         if pm.num_free_pages + trunc_reclaim + self._reclaimable_free_slot_pages(exclude_slot=slot) < needed + watermark:
           return False
-        if len(sr._cached_tokens) > best_n: self._offload_slot_to_ram(slot)
+        if len(sr._cached_tokens) > best_n and best_n * 2 < len(sr._cached_tokens) and len(sr._cached_tokens) - best_n >= 1024:
+          self._offload_slot_to_ram(slot)
         if len(cur_tbl) > keep_pages: pm.truncate_slot(slot, best_n)
       if not self._evict_idle_pages(slot, needed, watermark):
         return False
     else:
-      if len(sr._cached_tokens) > best_n: self._offload_slot_to_ram(slot)
+      if len(sr._cached_tokens) > best_n and (best_n == 0 or (best_n * 2 < len(sr._cached_tokens) and len(sr._cached_tokens) - best_n >= 1024)):
+        self._offload_slot_to_ram(slot)
     self.free_slots.remove(slot)
     self.active[slot] = req
     if sr.recurrent:
@@ -2887,6 +2891,7 @@ class RunnerAdapter:
                            mtp_ready=mtp_ready, mtp_ctrl=mtp_ctrl, mtp_vocab_win=mtp_vocab_win)
     if hasattr(req, "cached_tokens"): req.cached_tokens = best_n
     if hasattr(req, "cache_source"): req.cache_source = cache_source
+    if hasattr(req, "_attach_t"): req._attach_t = attach_t0
     return True
 
   @staticmethod

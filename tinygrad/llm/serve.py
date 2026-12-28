@@ -270,6 +270,7 @@ class Request(SchedulerRequest):
     self.draft_n = 0
     self.draft_n_accepted = 0
     self._submit_t = time.perf_counter()
+    self._attach_t: float|None = None
 
   def timings(self, n_out:int|None=None) -> dict[str, typing.Any]:
     prompt_n = len(self.ids) - self.cached_tokens
@@ -927,7 +928,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       for req, meta in list(tracked.items()):
         if meta.slot is None and req.state is not None and hasattr(req.state, "slot"):
           meta.slot = req.state.slot
-          if meta.attach_t is None: meta.attach_t = now
+          if meta.attach_t is None: meta.attach_t = req._attach_t if req._attach_t is not None else now
         if meta.pt is None and (req.generated or req.done):
           meta.pt = now
           pf_st = meta.attach_t if meta.attach_t is not None and meta.attach_t < now else meta.st
