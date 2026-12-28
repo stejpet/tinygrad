@@ -2748,6 +2748,17 @@ class RunnerAdapter:
         if rc == 0: reclaimed += 1
     return reclaimed
 
+  def _reserved_active_pages(self, *, exclude_slot:int|None=None) -> int:
+    pm = self.runner.page_manager
+    if pm is None: return 0
+    res = 0
+    for s, r in self.active.items():
+      if s == exclude_slot: continue
+      need = pm.logical_pages_for_tokens(max(r.prefill_target, 1))
+      have = len(pm.get_block_table(s))
+      if need > have: res += (need - have)
+    return res
+
   def prefill_boundary(self, req:SchedulerRequest) -> int|None:
     """Returns an exact prefill stop boundary (e.g. uncached system-prompt prefix) to snapshot for cross-slot sharing."""
     spl = getattr(req, "system_prefix_len", 0)
@@ -2773,8 +2784,9 @@ class RunnerAdapter:
       need_pages = pm.logical_pages_for_tokens(max(ram_n, 1))
       cur_pages = len(pm.get_block_table(slot))
       extra = max(0, need_pages - cur_pages)
-      if extra > 0 and not pm.has_capacity(extra):
-        if not self._evict_idle_pages(slot, extra, watermark=0): return False
+      res_other = self._reserved_active_pages(exclude_slot=slot)
+      if extra > 0 and not pm.has_capacity(extra + res_other):
+        if not self._evict_idle_pages(slot, extra + res_other, watermark=0): return False
       pm.allocate_for_range(slot, 0, max(ram_n, 1))
       dst_pages = list(pm.get_block_table(slot))
     mtp_restored = self._restore_slot_from_ram(slot, ram_entry, ram_n, dst_pages)
@@ -2852,14 +2864,15 @@ class RunnerAdapter:
       dst_pages: list[int] = []
       if pm is not None:
         req_pages = pm.logical_pages_for_tokens(max(target, 1))
-        if pm.num_free_pages + self._reclaimable_free_slot_pages() < req_pages + watermark:
+        reserved = self._reserved_active_pages()
+        if pm.num_free_pages - reserved + self._reclaimable_free_slot_pages() < req_pages + watermark:
           return False
         self.ram_cache.touch_entry(ram_entry)
         if sr._cached_tokens: self._offload_slot_to_ram(slot)
         if len(pm.get_block_table(slot)) > 0: pm.free_slot(slot)
         sr._cached_tokens, sr._cached_media, sr._ring_hwm = [], (), 0
         sr._checkpoints.clear()
-        if not self._evict_idle_pages(slot, req_pages, watermark): return False
+        if not self._evict_idle_pages(slot, req_pages + reserved, watermark): return False
         pm.allocate_for_range(slot, 0, max(ram_n, 1))
         dst_pages = list(pm.get_block_table(slot))
       else:
@@ -2897,8 +2910,9 @@ class RunnerAdapter:
     if pm is not None:
       cur_tbl = pm.get_block_table(slot)
       req_pages = pm.logical_pages_for_tokens(max(target, 1))
+      reserved = self._reserved_active_pages()
       if best_n == 0:
-        if pm.num_free_pages + self._reclaimable_free_slot_pages() < req_pages + watermark:
+        if pm.num_free_pages - reserved + self._reclaimable_free_slot_pages() < req_pages + watermark:
           return False
         if sr._cached_tokens: self._offload_slot_to_ram(slot)
         if len(cur_tbl) > 0: pm.free_slot(slot)
@@ -2908,12 +2922,12 @@ class RunnerAdapter:
         kept = min(len(cur_tbl), keep_pages)
         trunc_reclaim = sum(1 for pg in cur_tbl[keep_pages:] if pm.refcount[pg] == 1) if len(cur_tbl) > keep_pages else 0
         needed = max(0, req_pages - kept)
-        if pm.num_free_pages + trunc_reclaim + self._reclaimable_free_slot_pages(exclude_slot=slot) < needed + watermark:
+        if pm.num_free_pages - reserved + trunc_reclaim + self._reclaimable_free_slot_pages(exclude_slot=slot) < needed + watermark:
           return False
         if len(sr._cached_tokens) > best_n and best_n * 2 < len(sr._cached_tokens) and len(sr._cached_tokens) - best_n >= 1024:
           self._offload_slot_to_ram(slot)
         if len(cur_tbl) > keep_pages: pm.truncate_slot(slot, best_n)
-      if not self._evict_idle_pages(slot, needed, watermark):
+      if not self._evict_idle_pages(slot, needed + reserved, watermark):
         return False
     else:
       if len(sr._cached_tokens) > best_n and (best_n == 0 or (best_n * 2 < len(sr._cached_tokens) and len(sr._cached_tokens) - best_n >= 1024)):
@@ -2970,6 +2984,10 @@ class RunnerAdapter:
     return StepResult(tokens=[], n=end)
 
   def decode(self, reqs:list[SchedulerRequest]) -> list[StepResult]:
+    if (pm := self.runner.page_manager) is not None:
+      need_new = sum(1 for r in reqs if pm.logical_pages_for_tokens(r.n + 4) > len(pm.get_block_table(r.state.slot)))
+      if need_new > 0 and pm.num_free_pages < need_new:
+        self._evict_idle_pages(-1, need_new, watermark=0)
     # Dynamic B=1 MTP fast path when a single request is decoding and its slot has warm blk.40 KV
     if len(reqs) == 1:
       r = reqs[0]
