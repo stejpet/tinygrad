@@ -112,6 +112,9 @@ def export_llm_jit(model:LLMRunner, fn:str, refs:dict[str, Any], *, arch:str="",
     if mtp.draft2_jits is not None:
       for k, d2j in mtp.draft2_jits.items():
         if d2j.captured is not None: jits[f"mtp:draft2:{k}"] = d2j
+    if mtp.draft3_jits is not None:
+      for k, d3j in mtp.draft3_jits.items():
+        if d3j.captured is not None: jits[f"mtp:draft3:{k}"] = d3j
     if mtp.draft_full_jits is not None:
       for k, dj in mtp.draft_full_jits.items():
         if dj.captured is not None: jits[f"mtp:draft_full:{k}"] = dj
@@ -120,6 +123,9 @@ def export_llm_jit(model:LLMRunner, fn:str, refs:dict[str, Any], *, arch:str="",
     if mtp.draft2_full_jits is not None:
       for k, d2j in mtp.draft2_full_jits.items():
         if d2j.captured is not None: jits[f"mtp:draft2_full:{k}"] = d2j
+    if mtp.draft3_full_jits is not None:
+      for k, d3j in mtp.draft3_full_jits.items():
+        if d3j.captured is not None: jits[f"mtp:draft3_full:{k}"] = d3j
     for T_v, vj in mtp.verify_jits.items():
       if vj.captured is not None: jits[f"mtp:verify:{T_v}"] = vj
     for s, rj in mtp.rollback_jits.items():
@@ -161,7 +167,7 @@ def export_llm_jit(model:LLMRunner, fn:str, refs:dict[str, Any], *, arch:str="",
         if d2j.captured is not None: jits[f"bmtp:draft2_full:{k}"] = d2j
     for T_v, vj in bmtp.verify_jits.items():
       if vj.captured is not None: jits[f"bmtp:verify:{T_v}"] = vj
-    batch_mtp_meta = {"max_draft": bmtp.max_draft, "mtp_slots": bmtp.mtp_slots, "tok_dev": bmtp.tok_dev,
+    batch_mtp_meta = {"max_draft": bmtp.max_draft, "h_stride": bmtp.h_stride, "mtp_slots": bmtp.mtp_slots, "tok_dev": bmtp.tok_dev,
                       "draft_vocab": bmtp.draft_vocab, "draft2_stochastic": bmtp.draft2_stochastic}
 
   n_slots = model.n_slots
@@ -323,18 +329,22 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
     draft_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("mtp:draft:")]}
     draft_chain_jit = jits.pop("mtp:draft_chain", None)
     draft2_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("mtp:draft2:")]}
+    draft3_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("mtp:draft3:")]}
     draft_full_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("mtp:draft_full:")]}
     draft_chain_full_jit = jits.pop("mtp:draft_chain_full", None)
     draft2_full_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("mtp:draft2_full:")]}
+    draft3_full_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("mtp:draft3_full:")]}
     verify_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("mtp:verify:")]}
     rollback_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("mtp:rollback:")]}
     sync_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("mtp:sync:")]}
     mtp_bundle = MTPBundle(mtp_meta["max_draft"], draft_jits, draft_chain_jit, verify_jits, rollback_jits, sync_jits,
                            mtp_meta["tok_dev"], draft2_jits=draft2_jits or None,
+                           draft3_jits=draft3_jits or None,
                            draft_vocab=int(mtp_meta.get("draft_vocab", 0)),
                            draft_full_jits=draft_full_jits or None,
                            draft_chain_full_jit=draft_chain_full_jit,
                            draft2_full_jits=draft2_full_jits or None,
+                           draft3_full_jits=draft3_full_jits or None,
                            draft2_stochastic=bool(mtp_meta.get("draft2_stochastic", False)),
                            deferred_rollback=bool(mtp_meta.get("deferred_rollback", False)))
   batch_mtp_bundle: BatchMTPBundle|None = None
@@ -352,7 +362,8 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
                                       draft_full_jits=bd_full_jits or None,
                                       draft_chain_full_jit=bdc_full_jit,
                                       draft2_full_jits=bd2_full_jits or None,
-                                      draft2_stochastic=bool(bmtp_meta.get("draft2_stochastic", False)))
+                                      draft2_stochastic=bool(bmtp_meta.get("draft2_stochastic", False)),
+                                      h_stride=int(bmtp_meta.get("h_stride", bmtp_meta["max_draft"] + 1)))
 
   s1_jits = {int(k[3:]): jits.pop(k) for k in [k for k in jits if k.startswith("s1:")]}
   s1_pipe_stage_jits: dict[int, list[list[Any]]] = {}
@@ -748,8 +759,20 @@ def main():
   if args.mmproj:
     from tinygrad.llm.mmproj import Qwen3VLVisionEncoder
     mm_st = time.perf_counter()
-    first_dev = (next(iter(model.weights.values())) if isinstance(getattr(model, "weights", None), dict) and model.weights else nn.state.get_parameters(model)[0]).device
-    mm_dev = first_dev[0] if isinstance(first_dev, tuple) else first_dev
+    w_vals = list(model.weights.values()) if isinstance(getattr(model, "weights", None), dict) and model.weights else nn.state.get_parameters(model)
+    first_dev = w_vals[0].device
+    if isinstance(first_dev, tuple):
+      mm_dev = first_dev[0]
+    else:
+      dev_bytes: dict[str, int] = {}
+      seen_bufs: set[int] = set()
+      for w in w_vals:
+        if isinstance(w.device, str) and not w.device.startswith("DISK"):
+          b = w.uop.base.buffer if w.uop.base.op is Ops.BUFFER else None
+          if b is not None and id(b) not in seen_bufs:
+            seen_bufs.add(id(b))
+            dev_bytes[w.device] = dev_bytes.get(w.device, 0) + b.nbytes
+      mm_dev = min(dev_bytes, key=dev_bytes.__getitem__) if len(dev_bytes) > 1 else first_dev
     if args.jit and not getattr(model.slot_runners[0], "_embed_toks_jits", None) and getattr(model.slot_runners[0], "_embed_toks_fn", None) is None:
       print("warning: --jit file was exported without --mmproj; re-export with --mmproj to enable image requests!", file=sys.stderr)
     mmproj = Qwen3VLVisionEncoder.from_gguf(args.mmproj, device=mm_dev,

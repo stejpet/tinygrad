@@ -365,7 +365,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   ndev, sharded = (len(dev), True) if isinstance(dev, tuple) else (1, False)
   mtp_blk = c.n_blk
   has_mtp = (mtp > 0 and f"blk.{mtp_blk}.nextn.eh_proj.weight" in weights)
-  max_draft = min(int(mtp), 2) if has_mtp else 0
+  max_draft = min(int(mtp), 3) if has_mtp else 0
   if has_mtp:
     weights = {k: v for k, v in weights.items() if not k.startswith("blk.") or int(k.split(".")[1]) <= mtp_blk}
   else:
@@ -1240,10 +1240,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         nc = _allgather_sp(nc_in, T_pad, T_loc, vt=T) if seq_par else nc_in
         if save_snaps and rec_slot is not None and i in bank.ple_snaps:
           rs_t = Tensor(rec_slot, device=d_i)
-          if max_draft >= 2:
-            ps_src = rs_t.eq(0).where(ps_t, rs_t.eq(1).where(bank.ple_snaps[i][0], bank.ple_snaps[i][1]))
-          else:
-            ps_src = rs_t.eq(0).where(ps_t, bank.ple_snaps[i][0])
+          ps_src = ps_t
+          for _si in range(max_draft): ps_src = rs_t.eq(_si + 1).where(bank.ple_snaps[i][_si], ps_src)
         else:
           ps_src = ps_t
         pwin = Tensor(start_pos, device=d_i).eq(0).where(0, ps_src).cat(nc[:, :T], dim=1).pad_to((1, ple_hist + T_pad, C_hc * D)).contiguous()
@@ -2043,6 +2041,32 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         return _to_host_out(f"{tag}_tok", out_12), _to_host_out(f"{tag}_cands", cands_12)
       return TinyJit(_draft2_fn)
 
+    def _make_draft3(k:int, d_vocab:int=0) -> TinyJit:
+      tag = f"{tag_p}draft3_{k}" if d_vocab == 0 else f"{tag_p}draft3_{k}_v{d_vocab}"
+      def _draft3_fn(tokens:Tensor, temperature:Tensor, start_pos:int|UOp, start_pos2:int|UOp, start_pos3:int|UOp) -> Tensor|tuple[Tensor, ...]:
+        t_in = tokens.to(dev)
+        d1_out, h1, kv_st1 = _mtp_block(t_in, b_vh, start_pos, k, k, compute_head=True, temperature=temperature, save_draft_h=False,
+                                        bank=bank, draft_vocab=d_vocab, h_T=max_draft + 1, h_off=0)
+        assert h1 is not None
+        d1_tok = _sample_from_out_gpu(d1_out, temperature)
+        d2_out, h2, kv_st2 = _mtp_block(d1_tok.to(dev), h1, start_pos2, 1, 1, compute_head=True, temperature=temperature, save_draft_h=False,
+                                        kv_state=kv_st1, bank=bank, draft_vocab=d_vocab, h_T=k, h_off=k - 1, need_x_out=True)
+        assert h2 is not None
+        d2_tok = _sample_from_out_gpu(d2_out, temperature)
+        d3_out, _, _ = _mtp_block(d2_tok.to(dev), h2, start_pos3, 1, 1, compute_head=True, temperature=temperature, save_draft_h=False,
+                                  kv_state=kv_st2, bank=bank, draft_vocab=d_vocab, h_T=1, h_off=0, need_x_out=False)
+        d3_tok = _sample_from_out_gpu(d3_out, temperature)
+        if d1_out.dtype == dtypes.int32:
+          if not sharded and isinstance(out_dev0, str) and out_dev0.startswith("AMD"): return d1_tok, d2_tok, d3_tok
+          out_123 = Tensor.cat(d1_tok.contiguous(), d2_tok.contiguous(), d3_tok.contiguous(), dim=1).contiguous()
+          return _to_host_out(tag, out_123)
+        out_123 = Tensor.cat(d1_tok.contiguous(), d2_tok.contiguous(), d3_tok.contiguous(), dim=1).contiguous()
+        if not sharded and isinstance(out_dev0, str) and out_dev0.startswith("AMD"):
+          return _to_host_out(f"{tag}_tok", out_123), d1_out, d2_out, d3_out
+        cands_123 = Tensor.stack(d1_out.contiguous(), d2_out.contiguous(), d3_out.contiguous(), dim=0).contiguous()
+        return _to_host_out(f"{tag}_tok", out_123), _to_host_out(f"{tag}_cands", cands_123)
+      return TinyJit(_draft3_fn)
+
     def _make_verify(T_ver:int) -> TinyJit:
       last_blk_dev = layer_devs[c.n_blk - 1]
       direct_vh = (T_ver == max_draft + 1 and not sharded and last_blk_dev == out_dev and b_vh.uop.contiguous_view_offset() == 0)
@@ -2083,17 +2107,20 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     draft_jits = {k: _make_draft(k, eff_draft_vocab) for k in range(1, max_draft + 2)}
     draft_chain_jit = _make_draft_chain(eff_draft_vocab) if max_draft >= 2 else None
     draft2_jits = {k: _make_draft2(k, eff_draft_vocab) for k in range(1, max_draft + 2)} if max_draft >= 2 else None
+    draft3_jits = {k: _make_draft3(k, eff_draft_vocab) for k in range(1, max_draft + 2)} if max_draft >= 3 else None
     draft_full_jits = {k: _make_draft(k, 0) for k in range(1, max_draft + 2)} if eff_draft_vocab > 0 else None
     draft_chain_full_jit = _make_draft_chain(0) if (eff_draft_vocab > 0 and max_draft >= 2) else None
     draft2_full_jits = {k: _make_draft2(k, 0) for k in range(1, max_draft + 2)} if (eff_draft_vocab > 0 and max_draft >= 2) else None
+    draft3_full_jits = {k: _make_draft3(k, 0) for k in range(1, max_draft + 2)} if (eff_draft_vocab > 0 and max_draft >= 3) else None
     verify_jits = {T_v: _make_verify(T_v) for T_v in range(2, max_draft + 2)}
     rollback_jits = {s: _make_rollback(s) for s in range(max_draft)}
     sync_pending_jits = {s: _make_sync_pending(s) for s in range(max_draft + 1)}
     tok_dev = dev if isinstance(dev, str) else dev[0]
     return MTPBundle(max_draft, draft_jits, draft_chain_jit, verify_jits, rollback_jits, sync_pending_jits, tok_dev,
-                     draft2_jits=draft2_jits, draft_vocab=eff_draft_vocab,
+                     draft2_jits=draft2_jits, draft3_jits=draft3_jits, draft_vocab=eff_draft_vocab,
                      draft_full_jits=draft_full_jits, draft_chain_full_jit=draft_chain_full_jit,
-                     draft2_full_jits=draft2_full_jits, draft2_stochastic=True, deferred_rollback=True)
+                     draft2_full_jits=draft2_full_jits, draft3_full_jits=draft3_full_jits,
+                     draft2_stochastic=True, deferred_rollback=True)
 
   slot_mtp_bundles: list[MTPBundle|None] = [(_make_mtp_bundle(banks[s], s) if (has_mtp and s < mtp_slots) else None) for s in range(n_slots)]
   mtp_bundle: MTPBundle|None = slot_mtp_bundles[0]
@@ -2169,17 +2196,19 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         return _to_host_out(f"bver_{T_ver}", out_ver)
       return TinyJit(_bv_fn)
 
-    bd_jits = {K_m: _make_b2_draft(K_m, eff_draft_vocab) for K_m in range(1, max_draft + 2)}
-    bdc_jit = _make_b2_draft_chain(eff_draft_vocab) if max_draft >= 2 else None
-    bd2_jits = {K_m: _make_b2_draft2(K_m, eff_draft_vocab) for K_m in range(1, max_draft + 2)} if max_draft >= 2 else None
-    bd_full_jits = {K_m: _make_b2_draft(K_m, 0) for K_m in range(1, max_draft + 2)} if eff_draft_vocab > 0 else None
-    bdc_full_jit = _make_b2_draft_chain(0) if (eff_draft_vocab > 0 and max_draft >= 2) else None
-    bd2_full_jits = {K_m: _make_b2_draft2(K_m, 0) for K_m in range(1, max_draft + 2)} if (eff_draft_vocab > 0 and max_draft >= 2) else None
-    bv_jits = {T_v: _make_b2_verify(T_v) for T_v in range(2, max_draft + 2)}
-    batch_mtp_bundle = BatchMTPBundle(max_draft, mtp_slots, bd_jits, bdc_jit, bv_jits, tok_dev_b,
+    b_max_draft = min(max_draft, 2)
+    bd_jits = {K_m: _make_b2_draft(K_m, eff_draft_vocab) for K_m in range(1, b_max_draft + 2)}
+    bdc_jit = _make_b2_draft_chain(eff_draft_vocab) if b_max_draft >= 2 else None
+    bd2_jits = {K_m: _make_b2_draft2(K_m, eff_draft_vocab) for K_m in range(1, b_max_draft + 2)} if b_max_draft >= 2 else None
+    bd_full_jits = {K_m: _make_b2_draft(K_m, 0) for K_m in range(1, b_max_draft + 2)} if eff_draft_vocab > 0 else None
+    bdc_full_jit = _make_b2_draft_chain(0) if (eff_draft_vocab > 0 and b_max_draft >= 2) else None
+    bd2_full_jits = {K_m: _make_b2_draft2(K_m, 0) for K_m in range(1, b_max_draft + 2)} if (eff_draft_vocab > 0 and b_max_draft >= 2) else None
+    bv_jits = {T_v: _make_b2_verify(T_v) for T_v in range(2, b_max_draft + 2)}
+    batch_mtp_bundle = BatchMTPBundle(b_max_draft, mtp_slots, bd_jits, bdc_jit, bv_jits, tok_dev_b,
                                       draft2_jits=bd2_jits, draft_vocab=eff_draft_vocab,
                                       draft_full_jits=bd_full_jits, draft_chain_full_jit=bdc_full_jit,
-                                      draft2_full_jits=bd2_full_jits, draft2_stochastic=True)
+                                      draft2_full_jits=bd2_full_jits, draft2_stochastic=True,
+                                      h_stride=max_draft + 1)
 
   def _write_ple(pt:GGUFPackedTable, li:int, tokens:list[int], sp:int, n_toks:int, chunk_size:int):
     pt.write(sp, ple_hash_ids(tokens, sp, n_toks, c, li), c.max_context + chunk_size)

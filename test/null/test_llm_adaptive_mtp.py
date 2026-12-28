@@ -518,5 +518,128 @@ class TestAdaptiveMTPRunner(unittest.TestCase):
           self.assertGreater(r.mtp_stats["depth2"], r.mtp_stats["depth1"])
 
 
+  def test_adaptive_depth3_promote_probe_and_demote(self):
+    # High-acceptance code: calibrates d=1, promotes 1->2, probes & locks into d=3
+    c = _AdaptiveMTP(max_draft=3, enabled=True, probe_interval=8, cost_ratio=1.18)
+    depths = []
+    for _ in range(30):
+      d = c.next_depth()
+      depths.append(d)
+      c.update(d, d, dt=0.020 * (1.18 ** (d - 1)))
+    self.assertEqual(depths[0], 1)
+    self.assertIn(2, depths)
+    self.assertIn(3, depths)
+    self.assertEqual(depths[-1], 3)
+
+    # Prose regime (p1=0.68, p2=0.50): even optimistic p3=1.0 cannot beat d=2 -> zero wasted d=3 probes
+    c_prose = _AdaptiveMTP(max_draft=3, enabled=True, probe_interval=8, cost_ratio=1.18)
+    c_prose.steps = 10
+    c_prose.cur_depth = 2
+    c_prose.ema_p = [0.68, 0.50, 0.25]
+    for _ in range(40):
+      self.assertEqual(c_prose.next_depth(), 2)
+      c_prose.update(2, 1, dt=0.025)
+      c_prose.ema_p[0], c_prose.ema_p[1] = 0.68, 0.50
+
+    # Transition from code (d=3) back into prose (n_acc=2 only): demotes 3->2 cleanly
+    for _ in range(6):
+      d = c.next_depth()
+      c.update(d, min(d, 2), dt=0.029 if d == 3 else 0.025)
+    self.assertEqual(c.cur_depth, 2)
+
+    # Full collapse (n_acc=0): demotes all the way to d=1
+    for _ in range(12):
+      d = c.next_depth()
+      c.update(d, 0, dt=0.025)
+    self.assertEqual(c.cur_depth, 1)
+
+  def test_depth3_draft3_jits_lossless_and_stats(self):
+    with Context(DEV="CPU"):
+      self._run_depth3_draft3_jits_lossless_and_stats()
+
+  def _run_depth3_draft3_jits_lossless_and_stats(self):
+    class _Stub3:
+      def __init__(self, b3:int=0):
+        self.b3 = b3
+        self.state = Tensor.zeros(1, dtype=dtypes.int32).realize()
+        self.snaps = [Tensor.zeros(1, dtype=dtypes.int32).realize() for _ in range(3)]
+      def _next(self, st:Tensor, tok:Tensor, pos:Tensor) -> Tensor:
+        return (st * 5 + tok * 3 + pos + 1) % 31
+      def _pred(self, st:Tensor, bias:int=0) -> Tensor:
+        return ((st + bias) % 31).reshape(1, 1)
+      def runner(self, with_mtp:bool) -> LLMRunner:
+        def _step(tokens:Tensor, temp:Tensor, sp:UOp) -> Tensor:
+          st = self._next(self.state, tokens[0, 0:1], Tensor(sp))
+          return Tensor(self._pred(st).uop.after(self.state.assign(st).uop))
+        if not with_mtp: return LLMRunner({1: TinyJit(_step)}, {}, max_context=96, recurrent=True)
+        def _mk_d1(k:int):
+          def _fn(tokens:Tensor, temp:Tensor, sp:UOp) -> Tensor:
+            st = self._next(self.state, tokens[0, k-1:k], Tensor(sp) + (k - 1))
+            return self._pred(st)
+          return TinyJit(_fn)
+        def _mk_d2(k:int):
+          def _fn(tokens:Tensor, temp:Tensor, sp:UOp, sp2:UOp) -> tuple[Tensor, Tensor]:
+            st1 = self._next(self.state, tokens[0, k-1:k], Tensor(sp) + (k - 1))
+            d1 = self._pred(st1).realize()
+            st2 = self._next(st1, d1[0, 0:1], Tensor(sp2)).realize()
+            return d1, self._pred(st2).realize()
+          return TinyJit(_fn)
+        def _mk_d3(k:int):
+          def _fn(tokens:Tensor, temp:Tensor, sp:UOp, sp2:UOp, sp3:UOp) -> tuple[Tensor, Tensor, Tensor]:
+            st1 = self._next(self.state, tokens[0, k-1:k], Tensor(sp) + (k - 1))
+            d1 = self._pred(st1).realize()
+            st2 = self._next(st1, d1[0, 0:1], Tensor(sp2)).realize()
+            d2 = self._pred(st2).realize()
+            st3 = self._next(st2, d2[0, 0:1], Tensor(sp3)).realize()
+            return d1, d2, self._pred(st3, self.b3).realize()
+          return TinyJit(_fn)
+        def _mk_ver(tv:int):
+          def _fn(tokens:Tensor, temp:Tensor, sp:UOp) -> tuple[Tensor, ...]:
+            sp_t, st, outs, deps = Tensor(sp), self.state, [], []
+            for i in range(tv):
+              st = self._next(st, tokens[0, i:i+1], sp_t + i)
+              if i < tv - 1: deps.append(self.snaps[i].assign(st).uop)
+              outs.append(self._pred(st))
+            deps.append(self.state.assign(st).uop)
+            outs[0] = Tensor(outs[0].uop.after(*deps))
+            return tuple(outs)
+          return TinyJit(_fn)
+        bundle = MTPBundle(
+          max_draft=3,
+          draft_jits={k: _mk_d1(k) for k in (1, 2, 3, 4)},
+          draft_chain_jit=None,
+          verify_jits={tv: _mk_ver(tv) for tv in (2, 3, 4)},
+          rollback_jits={s: TinyJit(lambda s=s: self.state.assign(self.snaps[s]).realize()) for s in (0, 1, 2)},
+          sync_pending_jits={s: (lambda: None) for s in (0, 1, 2, 3)},
+          tok_dev=Device.DEFAULT,
+          draft2_jits={k: _mk_d2(k) for k in (1, 2, 3, 4)},
+          draft3_jits={k: _mk_d3(k) for k in (1, 2, 3, 4)},
+        )
+        return LLMRunner({1: TinyJit(_step)}, {}, max_context=96, recurrent=True, mtp=bundle)
+
+    prompt = [3, 7, 11, 5]
+    ref = [next(g) for g in [_Stub3(0).runner(False).generate(list(prompt), checkpoint=False)] for _ in range(48)]
+    for adapt, b3 in ((0, 0), (1, 0), (1, 1)):
+      r = _Stub3(b3).runner(True)
+      with Context(MTP_ADAPTIVE=adapt):
+        gen = r.generate(list(prompt), checkpoint=False)
+        toks = [next(gen) for _ in range(48)]
+        gen.close()
+      self.assertEqual(toks, ref)
+      if b3 == 0:
+        self.assertGreater(r.mtp_stats["depth3"], 0)
+      else:
+        # b3=1 causes d3 to reject -> adaptive drops back to d2 and stays there
+        self.assertGreater(r.mtp_stats["depth2"], r.mtp_stats["depth3"])
+
+  def test_format_mtp_acc_stdout_log(self):
+    from tinygrad.llm.serve import _format_mtp_acc
+    self.assertEqual(_format_mtp_acc(0, 0), "")
+    s_hi = _format_mtp_acc(100, 82)
+    self.assertIn("mtp:", s_hi)
+    self.assertIn("82%", s_hi)
+    s_lo = _format_mtp_acc(50, 15)
+    self.assertIn("30%", s_lo)
+
 if __name__ == "__main__":
   unittest.main()

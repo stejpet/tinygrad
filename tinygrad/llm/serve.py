@@ -287,6 +287,12 @@ def _format_cache_hit(cached:int, total_in:int, source:str="miss") -> str:
   tag = f"{pct:3.0f}% {f'({src})':6s}"
   return f"cache:{colored(tag, 'green' if cached > 0 else 'BLACK')}"
 
+def _format_mtp_acc(draft_n:int, draft_n_accepted:int) -> str:
+  if draft_n <= 0: return ""
+  pct = min(100.0, max(0.0, 100.0 * draft_n_accepted / draft_n))
+  color = "green" if pct >= 70.0 else ("yellow" if pct >= 45.0 else "red")
+  return f"mtp:{colored(f'{pct:3.0f}%', color)}  {colored('--', 'BLACK')}  "
+
 class Request(SchedulerRequest):
   def __init__(self, ids:list[int], disconnected:typing.Callable[[], bool], max_tokens:int|None=None, temperature:float=0.0,
                top_k:int=0, top_p:float=1.0, min_p:float=0.0, stop:list[str]|None=None, log_prefix:str="",
@@ -1020,6 +1026,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
                      f"{cache_s}  {colored('--', 'BLACK')}  "
                      f"prefill:{pf_tok_s:4.0f} tok/s  {colored('--', 'BLACK')}  "
                      f"gen:{gen_tok_s:4.0f} tok/s  {colored('--', 'BLACK')}  "
+                     f"{_format_mtp_acc(req.draft_n, req.draft_n_accepted)}"
                      f"out:{n:5d}  {colored('--', 'BLACK')}  {colored(total, 'red') if not finished else total}\n")
           if req.error is not None: traceback.print_exception(type(req.error), req.error, req.error.__traceback__)
       for i in range(self.n_slots): self._slot_busy[i] = i in busy
@@ -1163,9 +1170,12 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       if req.prompt_ms == 0.0: req.prompt_ms = (et - st) * 1e3
       req.predicted_n = n
       req.predicted_ms = (et - pt) * 1e3 if n > 0 else 0.0
-      mtp_stats = getattr(gen_model, "mtp_stats", None)
+      _srs = getattr(gen_model, "_slot_runners", None)
+      stats_src = _srs[0] if (isinstance(_srs, list) and _srs) else gen_model
+      mtp_stats = getattr(stats_src, "mtp_stats", None)
       if isinstance(mtp_stats, dict) and mtp_stats.get("drafts", 0) > 0:
         req.draft_n, req.draft_n_accepted = int(mtp_stats["drafts"]), int(mtp_stats.get("accepted", 0))
       total = f"total:{et-st:6.2f}s"
       stderr_log(f"gen:{n/(et-pt) if n > 1 else 0:4.0f} tok/s  {colored('--', 'BLACK')}  "
+                 f"{_format_mtp_acc(req.draft_n, req.draft_n_accepted)}"
                  f"out:{n:5d}  {colored('--', 'BLACK')}  {colored(total, 'red') if not finished else total}\n")
