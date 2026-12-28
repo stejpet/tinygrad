@@ -788,7 +788,10 @@ class Handler(VizHandler):
                               param="messages", code="context_length_exceeded")
 
     sys_prefix_len = (_detect_system_prefix_len(rendered, ids, messages, tools, self.server.template, self.server.tok, tmpl_kwargs)
-                      if self.server.cache_ram_bytes > 0 and not pre_images else 0)
+                      if (self.server.cache_ram_bytes > 0 or pre_images) else 0)
+    if image_specs and sys_prefix_len > 0:
+      first_img_off = min(off for off, *_ in image_specs)
+      if sys_prefix_len > first_img_off: sys_prefix_len = 0
     # reply
     req = Request(ids, functools.partial(disconnected, self.connection), max_tokens=max_tokens, temperature=temperature,
                   top_k=top_k, top_p=top_p, min_p=min_p, stop=stop, log_prefix=log_prefix, image_specs=image_specs,
@@ -1078,8 +1081,10 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
 
   def generate(self, req:Request):
     n, finished = 0, False
+    adapter = self._adapter if self._adapter is not None else (self.model if isinstance(self.model, RunnerAdapter) else None)
     gen_model = self.model.runner if isinstance(self.model, RunnerAdapter) else self.model
     images = None
+    media_spans: tuple = ()
     if req.image_specs:
       assert self.mmproj is not None
       images = []
@@ -1087,18 +1092,43 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
         emb, ny, nx = self.mmproj.encode_preprocessed(patches, gh, gw, sha=sha)
         images.append((off, emb, ny, nx, sha))
       media_spans = tuple((off, ny, nx, sha) for off, _, ny, nx, sha in images)
-      req.cached_tokens = cache_start_pos = (gen_model.get_start_pos(req.ids, media_spans=media_spans)
-                                             if isinstance(gen_model, LLMRunner) else gen_model.get_start_pos(req.ids))
+      if adapter is not None and isinstance(gen_model, LLMRunner):
+        cache_start_pos, cache_src = adapter.prepare_slot0_for_media(req.ids, media_spans)
+      else:
+        cache_start_pos = (gen_model.get_start_pos(req.ids, media_spans=media_spans)
+                           if isinstance(gen_model, LLMRunner) else gen_model.get_start_pos(req.ids))
+        cache_src = "VRAM" if cache_start_pos > 0 else "miss"
     else:
-      req.cached_tokens = cache_start_pos = gen_model.get_start_pos(req.ids)
-    req.cache_source = "VRAM" if cache_start_pos > 0 else "miss"
+      cache_start_pos = gen_model.get_start_pos(req.ids)
+      cache_src = "VRAM" if cache_start_pos > 0 else "miss"
+    req.cached_tokens = cache_start_pos
+    req.cache_source = cache_src
     cache_s = _format_cache_hit(cache_start_pos, len(req.ids), req.cache_source)
-    stderr_log(req.log_prefix + f"in:{colored(f'{cache_start_pos:5d}', 'green')} +{len(req.ids)-cache_start_pos:5d}  "
+    slot_s = "[slot 0] " if self.n_slots > 1 else ""
+    stderr_log(req.log_prefix + f"{slot_s}in:{colored(f'{cache_start_pos:5d}', 'green')} +{len(req.ids)-cache_start_pos:5d}  "
                f"{colored('--', 'BLACK')}  {cache_s}  {colored('--', 'BLACK')}  ")
     prompt_tokens = len(req.ids)
     stop_dec = self.tok.stream_decoder() if req.stop else None
     stop_tail, max_stop = "", max((len(s) for s in req.stop), default=0)
     st = pt = time.perf_counter()
+    # If this multimodal request has an uncached pure-text system prompt before the first image,
+    # prefill & checkpoint/pin that system prefix FIRST so future text and image sessions reuse it!
+    if images is not None and isinstance(gen_model, LLMRunner):
+      first_img_off = min(off for off, *_ in images)
+      pref_end = req.system_prefix_len if (0 < req.system_prefix_len <= first_img_off) else 0
+      if pref_end == 0 and first_img_off - cache_start_pos >= 256:
+        pref_end = first_img_off
+      if pref_end > cache_start_pos:
+        if adapter is not None:
+          adapter.prefill_slot0_text_prefix(req.ids, cache_start_pos, pref_end, temperature=req.temperature)
+        else:
+          if gen_model._mrope_dirty:
+            if gen_model._set_mrope_fn is not None: gen_model._set_mrope_fn(None, pref_end)
+            gen_model._mrope_dirty = False
+          gen_model.prefill_range(req.ids, cache_start_pos, pref_end, temperature=req.temperature)
+          gen_model._cached_tokens = list(req.ids[:pref_end])
+          gen_model._cached_media = ()
+          if gen_model.recurrent: gen_model._save_checkpoint(gen_model._cached_tokens, ())
     gen_kwargs: dict[str, typing.Any] = {"temperature": req.temperature, "top_k": req.top_k, "top_p": req.top_p,
                                          "min_p": req.min_p, "cancelled": req.disconnected}
     if images is not None: gen_kwargs["images"] = images

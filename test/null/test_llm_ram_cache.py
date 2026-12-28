@@ -825,5 +825,34 @@ class TestQwen4RamCacheNullGfx900(unittest.TestCase):
       self.assertTrue(all(r.done and r.error is None and len(r.generated) == 4 for r in reqs))
 
 
+  def test_media_slot0_system_prompt_ram_and_vram_sharing(self):
+    # Image session 1 prefills & pins text system prompt before first image; even if slot 0 is
+    # later overwritten by another conversation, image session 2 hits the pinned prefix from RAM!
+    with Context(DEV="CPU"):
+      runner, pm, _, _, _, _ = _make_paged_stateful_cpu_runner(
+        n_slots=2, num_pages=64, page_size=16, max_pages=32, max_context=512, chunk_sizes=(64,))
+      ad = RunnerAdapter(runner, ram_cache_bytes=4 * 1024 * 1024)
+      SYS = [10 + (i % 40) for i in range(128)]
+      IMG1_REQ = SYS + [248056] * 32 + [201, 202]
+      IMG2_REQ = SYS + [248056] * 32 + [301, 302]
+      OTHER_REQ = [90 + (i % 30) for i in range(80)]
+
+      n1, src1 = ad.prepare_slot0_for_media(IMG1_REQ, ((128, 4, 8, "sha_img1"),))
+      self.assertEqual((n1, src1), (0, "miss"))
+      ad.prefill_slot0_text_prefix(IMG1_REQ, 0, len(SYS))
+      self.assertTrue(ad.ram_cache.contains(SYS))
+
+      # Simulate slot 0 getting overwritten by an unrelated session
+      sr0 = runner.slot_runners[0]
+      sr0._cached_tokens, sr0._cached_media = list(OTHER_REQ), ()
+      sr0._checkpoints.clear()
+      pm.free_slot(0)
+      pm.allocate_for_range(0, 0, len(OTHER_REQ))
+
+      # Image session 2 with a different image restores SYS from RamPrefixCache onto slot 0!
+      n2, src2 = ad.prepare_slot0_for_media(IMG2_REQ, ((128, 4, 8, "sha_img2"),))
+      self.assertEqual((n2, src2), (len(SYS), "RAM"))
+      self.assertEqual(sr0._cached_tokens, SYS)
+
 if __name__ == "__main__":
   unittest.main()

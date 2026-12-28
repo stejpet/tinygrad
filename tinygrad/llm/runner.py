@@ -2370,14 +2370,16 @@ class LLMRunner:
         else:
           self._flush_mtp_rollback()
           pipe_cs = self._pipe_overlap_cs(chunk_size, prompt_len - start_pos) if start_pos < prompt_len else None
-          if images and pipe_cs is not None and (self._pipe_stage_fxns is None or self._embd_stage0_fxn is None): pipe_cs = None
+          has_stage_p = (pipe_cs is not None) and (self._pipe_stage_fxns is not None or pipe_cs in self._pipe_stage_jits)
+          has_embd_s0 = (pipe_cs is not None) and (self._embd_stage0_fxn is not None or pipe_cs in self._embd_stage0_jits)
+          if images and pipe_cs is not None and not (has_stage_p and has_embd_s0): pipe_cs = None
           if pipe_cs is not None:
             n_full = (prompt_len - start_pos) // pipe_cs
             if prompt_len > ple_written_to:
               for write in self.ple_writes: write(tokens, start_pos, prompt_len - start_pos, max_cs)
               ple_written_to = prompt_len
-            stage_slots = self._get_pipe_stage_jits(pipe_cs) if (self._pipe_stage_fxns is not None or pipe_cs in self._pipe_stage_jits) else None
-            embd_s0_slots = self._get_embd_stage0_jits(pipe_cs) if (images and stage_slots is not None and self._embd_stage0_fxn is not None) else None
+            stage_slots = self._get_pipe_stage_jits(pipe_cs) if has_stage_p else None
+            embd_s0_slots = self._get_embd_stage0_jits(pipe_cs) if (images and stage_slots is not None and has_embd_s0) else None
             slots = None if stage_slots is not None else self._get_pipe_jits(pipe_cs)
             n_slots = len(stage_slots) if stage_slots is not None else len(slots)
             inp_pool = self._get_pipe_inp_bufs(pipe_cs, 2 * n_slots) if Device.DEFAULT == "AMD" else None
@@ -3148,6 +3150,62 @@ class RunnerAdapter:
         results[orig_idx] = StepResult(tokens=[self._sample_out(out, r)], n=r.n + 1)
         i += 1
     return [r for r in results if r is not None]
+
+  def prepare_slot0_for_media(self, req_ids:list[int], media_spans:tuple[MediaSpan, ...]=()) -> tuple[int, str]:
+    """Prepares slot 0 for a multimodal request: checks VRAM & RamPrefixCache (incl. disk-preloaded system prompts)
+    and ensures KV page capacity so image sessions share the exact same prefix cache as text sessions."""
+    sr0 = self.runner.slot_runners[0]
+    pm = self.runner.page_manager
+    vram_n = sr0.get_start_pos(req_ids, media_spans=media_spans)
+    limit = max(0, len(req_ids) - 1)
+    ram_entry, ram_n = (self.ram_cache.find_longest_match(req_ids, media_spans, max_len=limit, recurrent=sr0.recurrent)
+                        if self.ram_cache.enabled and limit > 0 else (None, 0))
+    req_pages = pm.logical_pages_for_tokens(len(req_ids) + 4) if pm is not None else 0
+    if ram_entry is not None and ram_n > vram_n:
+      if sr0._cached_tokens: self._offload_slot_to_ram(0)
+      if pm is not None:
+        if len(pm.get_block_table(0)) > 0: pm.free_slot(0)
+        self._evict_idle_pages(0, req_pages, watermark=0)
+        pm.allocate_for_range(0, 0, max(ram_n, 1))
+        dst_pages = list(pm.get_block_table(0))
+      else:
+        dst_pages = []
+      sr0._cached_tokens, sr0._cached_media, sr0._ring_hwm = [], (), 0
+      sr0._checkpoints.clear()
+      self._slot_mtp_valid[0] = self._restore_slot_from_ram(0, ram_entry, ram_n, dst_pages)
+      self.ram_cache.touch_entry(ram_entry)
+      sr0._cached_tokens = list(req_ids[:ram_n])
+      sr0._cached_media = _media_in_prefix(media_spans, ram_n)
+      sr0._ring_hwm = ram_n
+      if sr0.recurrent: sr0._save_checkpoint(sr0._cached_tokens, sr0._cached_media)
+      return ram_n, "RAM"
+    if vram_n == 0 and sr0._cached_tokens:
+      self._offload_slot_to_ram(0)
+      if pm is not None and len(pm.get_block_table(0)) > 0: pm.free_slot(0)
+      sr0._cached_tokens, sr0._cached_media, sr0._ring_hwm = [], (), 0
+      sr0._checkpoints.clear()
+      self._slot_mtp_valid[0] = (sr0.mtp is not None)
+    if pm is not None:
+      extra = max(0, req_pages - len(pm.get_block_table(0)))
+      if extra > 0: self._evict_idle_pages(0, extra, watermark=0)
+    if vram_n > 0 and self.ram_cache.enabled and len(req_ids) >= vram_n:
+      self.ram_cache.mark_reused(req_ids[:vram_n], _media_in_prefix(media_spans, vram_n))
+    return vram_n, ("VRAM" if vram_n > 0 else "miss")
+
+  def prefill_slot0_text_prefix(self, req_ids:list[int], start_pos:int, prefix_end:int, *, temperature:float=0.0) -> None:
+    """Prefills a pure-text prefix (e.g. system prompt strictly before the first image) on slot 0 using fast
+    overlapped text prefill, checkpoints it on slot 0, and pins it in RamPrefixCache for all future text & image sessions."""
+    if prefix_end <= start_pos: return
+    sr0 = self.runner.slot_runners[0]
+    if sr0._mrope_dirty:
+      if sr0._set_mrope_fn is not None: sr0._set_mrope_fn(None, prefix_end)
+      sr0._mrope_dirty = False
+    sr0.prefill_range(req_ids, start_pos, prefix_end, temperature=temperature)
+    sr0._cached_tokens = list(req_ids[:prefix_end])
+    sr0._cached_media = ()
+    if sr0.recurrent: sr0._save_checkpoint(sr0._cached_tokens, ())
+    if self.ram_cache.enabled and not self.ram_cache.contains(req_ids[:prefix_end]):
+      self._snapshot_slot_to_ram(0, req_ids[:prefix_end], (), pinned=True, reuse_checkpoint=False)
 
   def release(self, req:SchedulerRequest, *, keep:bool) -> None:
     lease: _SlotLease = req.state
