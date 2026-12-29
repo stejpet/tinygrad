@@ -1706,103 +1706,18 @@ def gfx900_moe_dual_swiglu(num_experts:int, topk:int, out_features:int, in_featu
 @functools.cache
 def gfx900_moe_down_fused(num_experts:int, topk:int, out_features:int, in_features:int, raw_bytes:int, qt:int=14, T_pad:int=1, *, ndev:int=1, soa:bool=False) -> UOp:
   # Fused Q6_K / Q8_0 MoE down + probs weighted sum -> (1, T_pad, 1, out_features):
-  # Per-token WG assignment -> ALWAYS 8 KiB LDS (8 WGs/CU, 4x higher occupancy at T=3!) + EP local-only x_mid staging!
+  # Per-token WG assignment -> ALWAYS 8 KiB LDS (8 WGs/CU, 28w/CU) + L2 auto-dedup via _t = _bid % T_pad + EP local-only x_mid staging!
+  # For single-GPU Q6_K SoA (out_features % 16 == 0), n_waves=8 (16 rows/WG) halves x_mid staging work and beats G=2/G=3 dedup across T=1..6.
   from slopkernels.src.amd_gguf import Q6_K, Q8_0
   assert qt in (Q6_K, Q8_0) and in_features == 512 and out_features % 8 == 0 and 1 <= T_pad <= 6
   out = _p(0, (1, T_pad, 1, out_features), dtypes.float32)
   raw = _p(1, (raw_bytes,), dtypes.uint8)
   sel, probs = _p(2, (1, T_pad, topk), dtypes.int32), _p(3, (1, T_pad, topk), dtypes.float32)
   x = _p(4, (1, T_pad, topk, in_features), dtypes.float32)
-  if qt == Q6_K and soa and ndev == 1 and T_pad in (2, 4) and topk == 8 and out_features % 16 == 0:
-    # Bit-exact Pair-Dedup SoA Q6_K MoE Down (2 tokens/WG, 8 waves/WG, 16 KiB LDS, 37 VGPR, 0 B spill):
-    # Deduplicates shared experts across token pairs via wave64 ballot (ZERO LDS/scratch dedup table!).
-    n_waves = 8
-    n_sb_df = in_features // 256
-    n_be_df = out_features * n_sb_df
-    exp_u16 = out_features * n_sb_df * 105
-    wg_rows = n_waves * 2  # 32 lanes/row -> 2 rows/wave -> 16 rows/WG
-    row_blks = out_features // wg_rows
-    n_groups = T_pad // 2
-    n_wg = n_groups * row_blks
-    bid, tid = UOp.range(n_wg, 0, AxisType.GLOBAL), UOp.range(n_waves * 64, 1, AxisType.LOCAL)
-    t_off_c = "int _tg = 0, _bt = _bid, _t0 = 0;" if n_groups == 1 else "int _tg = _bid & 1, _bt = _bid >> 1, _t0 = _tg * 2;"
-    j_blocks = []
-    for _j in range(4):
-      _ql = "_wl1" if (_j & 1) else "_wl0"
-      _sh_ql, _sh_qh = (_j >> 1) * 4, _j * 2
-      _sc_src = "_sc2.x" if _j < 2 else "_sc2.y"
-      _sc_sh = "_sh" if (_j & 1) == 0 else "(_sh + 16)"
-      j_blocks.append(f"""{{
-        float _sc_j = (float)(signed char)({_sc_src} >> {_sc_sh});
-        unsigned int _q = (({_ql} >> {_sh_ql}) & 0x0f0f0f0fu) | (((_wh >> {_sh_qh}) & 0x03030303u) << 4);
-        _h2 _w0 = __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _q, 0x05010500u)), _sc, _bi);
-        _h2 _w1 = __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _q, 0x05030502u)), _sc, _bi);
-        if (_m_t0 >= 0) {{
-          int _xb = _m_t0 * {in_features // 2} + _xoff_e + {_j * 16};
-          _h2 _h = __builtin_elementwise_fma(__builtin_bit_cast(_h2, _xl[_xb]), _w0, __builtin_bit_cast(_h2, 0u));
-          _h = __builtin_elementwise_fma(__builtin_bit_cast(_h2, _xl[_xb + 1]), _w1, _h);
-          _a0 = __builtin_fmaf((float)_h[0] + (float)_h[1], _sc_j * _pw0, _a0); }}
-        if (_m_t1 >= 0) {{
-          int _xb = _m_t1 * {in_features // 2} + _xoff_e + {_j * 16};
-          _h2 _h = __builtin_elementwise_fma(__builtin_bit_cast(_h2, _xl[_xb]), _w0, __builtin_bit_cast(_h2, 0u));
-          _h = __builtin_elementwise_fma(__builtin_bit_cast(_h2, _xl[_xb + 1]), _w1, _h);
-          _a1 = __builtin_fmaf((float)_h[0] + (float)_h[1], _sc_j * _pw1, _a1); }} }}""")
-    red_c = "\n    ".join(
-      f"_a0 += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _a0), {_sw})); "
-      f"_a1 += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _a1), {_sw}));"
-      for _sw in ("0x401f", "0x201f", "0x101f", "0x081f", "0x041f"))
-    src_pd = f"""({{ typedef decltype(__builtin_amdgcn_cvt_pkrtz(0.0f, 0.0f)) _h2;
-      typedef unsigned int _u2 __attribute__((ext_vector_type(2), aligned(2)));
-      typedef float _f4 __attribute__((ext_vector_type(4)));
-      const unsigned short* _raw = (const unsigned short*)(@0@);
-      const int* _sel = (const int*)(@1@); const float* _probs = (const float*)(@2@);
-      const float* _x = (const float*)(@3@); float* _out = (float*)(@4@);
-      int _bid = (int)(@5@), _tid = (int)(@6@);
-      {t_off_c}
-      __attribute__((shared)) unsigned int _xl[{2 * topk * (in_features // 2)}];
-      const float* _xt = _x + (long long)_t0 * {topk * in_features};
-      for (int _k = _tid * 4; _k < {2 * topk * in_features}; _k += {n_waves * 64 * 4}) {{
-        _f4 _xv = *(const _f4*)(_xt + _k);
-        _xl[_k >> 1] = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_xv.x, _xv.y));
-        _xl[(_k >> 1) + 1] = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_xv.z, _xv.w)); }}
-      __builtin_amdgcn_s_barrier();
-      int _l = _tid & 63;
-      int _my_e = (_l < {2 * topk}) ? _sel[_t0 * {topk} + _l] : -1;
-      int _my_valid = (_my_e >= 0 && _my_e < {num_experts});
-      unsigned int _rem = (unsigned int)__builtin_amdgcn_ballot_w64(_my_valid);
-      int _hw = _tid >> 5, _sub = _tid & 31;
-      int _sb = _sub >> 4, _l16 = _sub & 15, _nh = _l16 >> 3, _l4 = _l16 & 7, _sh = (_l4 >> 2) * 8;
-      int _xoff_e = _sb * 128 + _nh * 64 + _l4 * 2;
-      _h2 _sc = __builtin_bit_cast(_h2, 0x28002800u), _bi = __builtin_bit_cast(_h2, 0xd020d020u);
-      int _row = _bt * {wg_rows} + _hw;
-      int _blk = _row * {n_sb_df} + _sb;
-      float _a0 = 0.0f, _a1 = 0.0f;
-      while (_rem) {{
-        int _first = __builtin_ctz(_rem);
-        int _exp = __builtin_amdgcn_readlane(_my_e, _first);
-        unsigned int _msk = (unsigned int)__builtin_amdgcn_ballot_w64(_my_valid && _my_e == _exp);
-        _rem &= ~_msk;
-        const unsigned short* _eb = _raw + (long long)_exp * {exp_u16};
-        float _d = (float)__builtin_bit_cast(_Float16, _eb[{n_be_df * 104} + _blk]) * 32.0f;
-        _u2 _sc2 = *(const _u2*)(_eb + {n_be_df * 96} + _blk * 8 + _nh * 4);
-        unsigned int _wl0 = *(const unsigned int*)(_eb + _blk * 64 + _nh * 32 + _l4 * 2);
-        unsigned int _wl1 = *(const unsigned int*)(_eb + _blk * 64 + _nh * 32 + 16 + _l4 * 2);
-        unsigned int _wh  = *(const unsigned int*)(_eb + {n_be_df * 64} + _blk * 32 + _nh * 16 + _l4 * 2);
-        unsigned int _b0 = _msk & 0xffu, _b1 = (_msk >> 8) & 0xffu;
-        int _m_t0 = _b0 ? __builtin_ctz(_b0) : -1, _m_t1 = _b1 ? (8 + __builtin_ctz(_b1)) : -1;
-        float _pw0 = (_m_t0 >= 0) ? (_probs[_t0 * {topk} + _m_t0] * _d) : 0.0f;
-        float _pw1 = (_m_t1 >= 0) ? (_probs[_t0 * {topk} + _m_t1] * _d) : 0.0f;
-        {"".join(j_blocks)} }}
-      {red_c}
-      if (_sub == 0) {{ _out[_t0 * {out_features} + _row] = _a0; _out[(_t0 + 1) * {out_features} + _row] = _a1; }}
-      0; }})"""
-    tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
-    return tok_r[0].store(_g9_nat(src_pd, raw[0], sel[0, 0, 0], probs[0, 0, 0], x[0, 0, 0, 0], out[0, 0, 0, 0], bid, tid)).end(tid, bid).sink(
-      arg=_nat_ki(f"gfx900_moe_down_fused_q{qt}_t{T_pad}_soa", (0,)))
-  n_waves = 4
+  n_waves = 8 if (qt == Q6_K and soa and ndev == 1 and out_features % 16 == 0) else 4
   row_u16 = (in_features // 256) * 105 if qt == Q6_K else (in_features // 32) * 17
   exp_u16 = out_features * row_u16
-  wg_rows = n_waves * 2  # 32 lanes/row -> 2 rows/wave64 -> 8 rows/WG
+  wg_rows = n_waves * 2  # 32 lanes/row -> 2 rows/wave64 -> 8 or 16 rows/WG
   row_blks = out_features // wg_rows
   wgs_per_t = min(row_blks, 256)
   n_wg = T_pad * wgs_per_t
@@ -1830,16 +1745,15 @@ def gfx900_moe_down_fused(num_experts:int, topk:int, out_features:int, in_featur
       _xl[_k >> 1] = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_xv.x, _xv.y));
       _xl[(_k >> 1) + 1] = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_xv.z, _xv.w)); }}"""
   if qt == Q6_K:
-    sc_bi = "_h2 _sc = __builtin_bit_cast(_h2, 0x28002800u), _bi = __builtin_bit_cast(_h2, 0xd020d020u);"
+    sc_bi = ""
     pre = "int _sb = _sub >> 4, _l16 = _sub & 15; int _nh = _l16 >> 3, _l4 = _l16 & 7; int _sh = (_l4 >> 2) * 8; int _xoff_e = _sb * 128 + _nh * 64 + _l4 * 2;"
     n_sb_df = in_features // 256
     n_be_df = out_features * n_sb_df
     if soa:
       df_load = f"""
         const unsigned short* _eb = _raw + (long long)_exp * {exp_u16};
-        int _blk = _row * {n_sb_df} + _sb;
         float _d = (float)__builtin_bit_cast(_Float16, _eb[{n_be_df * 104} + _blk]) * 32.0f * _pw;
-        _u2 _sc2 = *(const _u2a*)(_eb + {n_be_df * 96} + _blk * 8 + _nh * 4);
+        _u2a _sc2 = *(const _u2a*)(_eb + {n_be_df * 96} + _blk * 8 + _nh * 4);
         unsigned int _wl0 = *(const unsigned int*)(_eb + _blk * 64 + _nh * 32 + _l4 * 2);
         unsigned int _wl1 = *(const unsigned int*)(_eb + _blk * 64 + _nh * 32 + 16 + _l4 * 2);
         unsigned int _wh  = *(const unsigned int*)(_eb + {n_be_df * 64} + _blk * 32 + _nh * 16 + _l4 * 2);"""
@@ -1852,18 +1766,15 @@ def gfx900_moe_down_fused(num_experts:int, topk:int, out_features:int, in_featur
         unsigned int _wl1 = *(const _u1*)(_rp + _nh * 32 + 16 + _l4 * 2);
         unsigned int _wh  = *(const _u1*)(_rp + 64 + _nh * 16 + _l4 * 2);"""
     exp_body = f"""{df_load}
-        float _ss[4] = {{ (float)(signed char)(_sc2.x >> _sh) * _d, (float)(signed char)(_sc2.x >> (_sh + 16)) * _d,
-                          (float)(signed char)(_sc2.y >> _sh) * _d, (float)(signed char)(_sc2.y >> (_sh + 16)) * _d }};
-        unsigned int _qa[4] = {{ (_wl0 & 0x0f0f0f0fu) | ((_wh & 0x03030303u) << 4), (_wl1 & 0x0f0f0f0fu) | (((_wh >> 2) & 0x03030303u) << 4),
-                                 ((_wl0 >> 4) & 0x0f0f0f0fu) | (((_wh >> 4) & 0x03030303u) << 4), ((_wl1 >> 4) & 0x0f0f0f0fu) | (((_wh >> 6) & 0x03030303u) << 4) }};
         int _xb = _e * {in_features // 2} + _xoff_e;
         _Pragma("unroll") for (int _j = 0; _j < 4; ++_j) {{
-          unsigned int _q = _qa[_j];
-          _h2 _w0 = __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _q, 0x05010500u)), _sc, _bi);
-          _h2 _w1 = __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _q, 0x05030502u)), _sc, _bi);
+          float _sj = (float)(signed char)(((_j < 2 ? _sc2.x : _sc2.y) >> (_sh + ((_j & 1) * 16)))) * _d;
+          unsigned int _q = ((((_j & 1) ? _wl1 : _wl0) >> ((_j >> 1) * 4)) & 0x0f0f0f0fu) | (((_wh >> (_j * 2)) & 0x03030303u) << 4);
+          _h2 _w0 = __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _q, 0x05010500u)), __builtin_bit_cast(_h2, 0x28002800u), __builtin_bit_cast(_h2, 0xd020d020u));
+          _h2 _w1 = __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _q, 0x05030502u)), __builtin_bit_cast(_h2, 0x28002800u), __builtin_bit_cast(_h2, 0xd020d020u));
           _h2 _a = __builtin_elementwise_fma(__builtin_bit_cast(_h2, _xl[_xb + _j * 16]), _w0, __builtin_bit_cast(_h2, 0u));
           _a = __builtin_elementwise_fma(__builtin_bit_cast(_h2, _xl[_xb + _j * 16 + 1]), _w1, _a);
-          _acc = __builtin_fmaf((float)_a[0] + (float)_a[1], _ss[_j], _acc); }}"""
+          _acc = __builtin_fmaf((float)_a[0] + (float)_a[1], _sj, _acc); }}"""
   else:
     sc_bi = "_h2 _sc = __builtin_bit_cast(_h2, 0x20002000u), _bi = __builtin_bit_cast(_h2, 0xc880c880u);"
     pre = "int _blk = _sub >> 1, _h = _sub & 1; int _xoff_e = _sub * 8;"
@@ -1879,6 +1790,8 @@ def gfx900_moe_down_fused(num_experts:int, topk:int, out_features:int, in_featur
           _ha = __builtin_elementwise_fma(__builtin_bit_cast(_h2, _xl[_xb + _j * 2]), __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _wm, 0x05010500u)), _sc, _bi), _ha);
           _ha = __builtin_elementwise_fma(__builtin_bit_cast(_h2, _xl[_xb + _j * 2 + 1]), __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _wm, 0x05030502u)), _sc, _bi), _ha); }}
         _acc = __builtin_fmaf((float)_ha[0] + (float)_ha[1], _d, _acc);"""
+  row_off_decl = f"int _blk = _row * {in_features // 256} + _sb;" if (qt == Q6_K and soa) else f"long long _row_off = (long long)_row * {row_u16};"
+  it_open = f"for (int _it = 0; _it < {max_iters}; ++_it) {{ int _rblk = _bt + _it * {wgs_per_t}; if (_rblk >= {row_blks}) break;" if max_iters > 1 else "{ int _rblk = _bt;"
   src = f"""({{ typedef decltype(__builtin_amdgcn_cvt_pkrtz(0.0f, 0.0f)) _h2;
     typedef unsigned int _u1 __attribute__((aligned(2)));
     typedef unsigned int _u2 __attribute__((ext_vector_type(2), aligned(2)));
@@ -1893,12 +1806,11 @@ def gfx900_moe_down_fused(num_experts:int, topk:int, out_features:int, in_featur
     {lds_load}
     __builtin_amdgcn_s_barrier();
     int _hw = _tid >> 5, _sub = _tid & 31; {pre} {sc_bi}
-    for (int _it = 0; _it < {max_iters}; ++_it) {{
-      int _rblk = _bt + _it * {wgs_per_t}; if (_rblk >= {row_blks}) break;
+    {it_open}
       int _row = _rblk * {wg_rows} + _hw;
-      long long _row_off = (long long)_row * {row_u16};
+      {row_off_decl}
       float _acc = 0.0f;
-      _Pragma("unroll 1") for (int _e = 0; _e < {topk}; ++_e) {{
+      for (int _e = 0; _e < {topk}; ++_e) {{
         int _tes = _t * {topk} + _e;
         int _exp = __builtin_amdgcn_readfirstlane(_sel[_tes]) - (int)(@7@);
         if (_exp < 0 || _exp >= {num_experts}) continue;
@@ -1915,7 +1827,6 @@ def gfx900_moe_down_fused(num_experts:int, topk:int, out_features:int, in_featur
   kname = ("gfx900_moe_down_fused" if (qt == Q6_K and T_pad == 1) else f"gfx900_moe_down_fused_q{qt}_t{T_pad}") + ("_soa" if soa else "")
   return tok_r[0].store(_g9_nat(src, raw[0], sel[0, 0, 0], probs[0, 0, 0], x[0, 0, 0, 0], out[0, 0, 0, 0], bid, tid, dev_off)).end(tid, bid).sink(
     arg=_nat_ki(kname, (0,)))
-
 @functools.cache
 def logits_top_cands(padded_vocab:int, vocab_size:int, *, scale:float=1.0, softcap:float=0.0, chunks:int=128, per_chunk:int=4,
                      ndev:int=1, dev_stride:int=0, T_pad:int=1) -> UOp:

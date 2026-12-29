@@ -580,6 +580,7 @@ class TestBatchedMTPB2(unittest.TestCase):
         ("q8_lds_gemv_t6", K.gfx900_q8_lds_gemv(2048, 2048, 2048*64*34, T_pad=6)),
         ("q8_qkvg_ba_t6", K.gfx900_q8_qkvg_ba(8192, 32, 2048, 8192*64*34, 64*64*34, T_pad=6)),
         ("moe_dual_swiglu_t6", K.gfx900_moe_dual_swiglu(128, 8, 512, 2048, 14, 128*512*8*210, T_pad=6, soa=True)),
+        ("moe_down_fused_t3", K.gfx900_moe_down_fused(128, 8, 2048, 512, 128*2048*2*210, 14, T_pad=3, soa=True)),
         ("moe_down_fused_t6", K.gfx900_moe_down_fused(128, 8, 2048, 512, 128*2048*2*210, 14, T_pad=6, soa=True)),
         ("hc_up_mix_q8_t6", QK.gfx900_hc_up_mix_q8(4, 2048, 256, 260, 8192*8*34, di_dt=dtypes.float32, xn_dt=dtypes.float32, T_pad=6, ultra=True)),
         ("qsa_flash_decode_q8_t6", QK.gfx900_qsa_flash_decode_q8(2, 8, 256, 262144, 16, 128, 16384, 16, T_pad=6, paged=True, batched=True)),
