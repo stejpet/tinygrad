@@ -830,8 +830,8 @@ class TestSlopKernelsUIR(unittest.TestCase):
                     pipe_stages=pipe_stages, pipe_out_dev=dev)
       return m, state, ple_log
 
-    # 1. Warmup with PIPE_OVERLAP=1 warms 3 slots of cs=512 and skips cs=1024 for prefill=2048
-    with Context(PIPE_OVERLAP=1):
+    # 1. Warmup with PIPE_OVERLAP=1 (PIPE_OVERLAP_256_MAX=0) warms 3 slots of cs=512 and skips cs=1024 for prefill=2048
+    with Context(PIPE_OVERLAP=1, PIPE_OVERLAP_256_MAX=0):
       m1, st1, log1 = make_runner()
       m1.warmup(2048)
       self.assertEqual(m1.jits[1].cnt, 2)
@@ -876,7 +876,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
           self.assertIsInstance(tok_res, int)
 
     # 3. Cancellation mid-overlapped-prefill stops cleanly
-    with Context(PIPE_OVERLAP=1):
+    with Context(PIPE_OVERLAP=1, PIPE_OVERLAP_256_MAX=0):
       m_c, _, _ = make_runner()
       calls = [0]
       def cancel_after_2():
@@ -946,7 +946,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
       return m, (st0, st1, st2), ple_log
 
     # 1. Warmup(1024) warms all 3 slots x 3 stages of cs=512 and skips cs=1024; Warmup(512) warms all 3 slots x 3 stages of cs=256
-    with Context(PIPE_OVERLAP=1):
+    with Context(PIPE_OVERLAP=1, PIPE_OVERLAP_256_MAX=512):
       m_w1024, _, _ = make_3stage_runner()
       m_w1024.warmup(1024)
       self.assertEqual(m_w1024.jits[1].cnt, 2)
@@ -992,7 +992,7 @@ class TestSlopKernelsUIR(unittest.TestCase):
         self.assertTrue(any(len(cp[0]) == plen for cp in m1._checkpoints))
 
     # 3. Cancellation mid-overlapped-prefill stops cleanly
-    with Context(PIPE_OVERLAP=1):
+    with Context(PIPE_OVERLAP=1, PIPE_OVERLAP_256_MAX=0):
       m_c, _, _ = make_3stage_runner()
       calls = [0]
       def cancel_after_2():

@@ -1223,6 +1223,16 @@ def prepare_model_weights(arch:str, kv:dict, weights:dict[str, Tensor]) -> None:
     _, load_model = _slop_models()
     load_model(arch, kv, weights, prepare_only=True)
 
+def get_vision_kernels(arch:str):
+  """Returns optional SLOP=2 vision acceleration kernels for `--jit` reload without importing slopkernels outside model.py."""
+  if arch == "qwen4exp" and SLOP and Device.DEFAULT == "AMD":
+    try:
+      if getattr(Device.target_for(Device.DEFAULT), "arch", "") == "gfx900":
+        _, load_model = _slop_models()
+        return load_model(arch, {}, {}, vision_kernels_only=True)
+    except Exception: pass
+  return None
+
 def make_batch_ple_writes(kv:dict, ple_entry:tuple[Tensor, tuple[int, ...], int]|None, rows_list:list[Tensor]) -> list[Callable]:
   """Builds batched per-layer embedding write callbacks bound to the 4-row batch PLE buffers."""
   if ple_entry is None or not rows_list: return []

@@ -9,7 +9,7 @@ from tinygrad.helpers import DEBUG, Timing, GlobalCounters, Context, ContextVar,
 from tinygrad.llm.gguf import gguf_copy, gguf_parse, GGUFPackedTable
 from tinygrad.llm.kv_pool import KVCacheSliceSpec, PageManager
 from tinygrad.llm.lora import parse_lora_specs
-from tinygrad.llm.model import PLEConfig, Transformer, default_pipe_splits, load_gguf_weights, make_batch_ple_writes, make_ple_writes, prepare_model_weights
+from tinygrad.llm.model import PLEConfig, Transformer, default_pipe_splits, load_gguf_weights, make_batch_ple_writes, make_ple_writes, prepare_model_weights, get_vision_kernels
 from tinygrad.llm.runner import BatchMTPBundle, LLMRunner, MTPBundle, _clone_jit, _clone_mtp_bundle, _clone_slot_jits, _tensor_buffers, _copy_host_to_bufs
 from tinygrad.llm.tokenizer import SimpleTokenizer
 if TYPE_CHECKING:
@@ -440,13 +440,7 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
       _copy_host_to_bufs([(b, raw) for ft in mrope_frq_ts for b in _tensor_buffers(ft)])
     _set_mrope_loaded(None, 0)
     set_mrope_fn = _set_mrope_loaded
-  vision_kernels = None
-  if arch == "qwen4exp" and Device.DEFAULT == "AMD":
-    try:
-      if getattr(Device.target_for(Device.DEFAULT), "arch", "") == "gfx900":
-        from slopkernels.models import kernels as _K
-        vision_kernels = (_K.gfx900_gemm_dense, _K.gfx900_vit_flash_attn)
-    except Exception: pass
+  vision_kernels = get_vision_kernels(arch)
   prefill_chunk = ext.get("prefill_chunk")
   max_batch_decode = int(ext.get("max_batch_decode", min(n_slots, 4)))
   if n_slots <= 1:

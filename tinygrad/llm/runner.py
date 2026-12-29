@@ -2208,6 +2208,7 @@ class LLMRunner:
     with Context(PIPE_OVERLAP=0):
       warm_buckets: list[int] = []
       for cs in self._buckets:
+        if prefill <= 0: break
         if max_pipe_cs is not None and cs > max_pipe_cs and not full: continue
         warm_buckets.append(cs)
         if prefill != 1 and cs >= prefill: break
