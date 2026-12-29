@@ -435,16 +435,39 @@ def gguf_load_devices(entries:dict[str, tuple[Tensor, tuple[int, ...], int]], de
         runs[-1][5].append((name, off, nb))
       else:
         runs.append([disk_dev, base_uop, dst, off, off + nb, [(name, off, nb)]])
-    for _, base_uop, dst, run_start, run_end, members in runs:
-      base = Tensor(base_uop)[run_start:run_end].to(dst)
-      to_realize.append(base)
+    fast_disk = bool(getenv("GGUF_FAST_DISK_LOAD", 1))
+    fast_by_cls: dict[type, dict[Any, list[tuple[str, int, Buffer, int, int]]]] = {}
+    file_sizes: dict[str, int] = {}
+    def _can_fast_run(disk_dev:str, dst:str, run_end:int) -> str|None:
+      if not fast_disk or not disk_dev.startswith("DISK:") or disk_dev.startswith("DISK:shm:"): return None
+      dev_obj = Device[dst]
+      if not (hasattr(dev_obj, "copy_from_disk_multi") and hasattr(dev_obj, "can_batch_copy_host") and dev_obj.can_batch_copy_host()):
+        return None
+      fpath = disk_dev[5:]
+      fsz = file_sizes.get(fpath)
+      if fsz is None:
+        fsz = os.path.getsize(fpath) if os.path.isfile(fpath) else -1
+        file_sizes[fpath] = fsz
+      return fpath if (fsz >= run_end) else None
+
+    for disk_dev, base_uop, dst, run_start, run_end, members in runs:
+      if (fpath := _can_fast_run(disk_dev, dst, run_end)) is not None:
+        buf = Buffer(dst, run_end - run_start).allocate()
+        base = Tensor(UOp.from_buffer(buf, dtypes.uint8))
+        dev_obj = Device[dst]
+        fast_by_cls.setdefault(type(dev_obj), {}).setdefault(dev_obj, []).append((fpath, run_start, buf, 0, run_end - run_start))
+      else:
+        base = Tensor(base_uop)[run_start:run_end].to(dst)
+        to_realize.append(base)
       if len(members) == 1 and members[0][1] == run_start and members[0][2] == run_end - run_start:
         packed[members[0][0]] = base
       else:
         for name, off, nb in members:
           packed[name] = base[off - run_start : off - run_start + nb]
+    for cls, by_dev in fast_by_cls.items():
+      cls.copy_from_disk_multi(by_dev)
   to_realize.extend(direct)
-  _realize_batches(to_realize, batch_bytes)
+  if to_realize: _realize_batches(to_realize, batch_bytes)
   for d in dedup(device_map.values()):
     Device[d].synchronize()
     Device[d].allocator.free_cache()

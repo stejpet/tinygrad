@@ -2059,16 +2059,30 @@ class LLMRunner:
       self._checkpoints.clear()
     self._sync_pipe_stage_clones(stage_slots)
 
-  def prelink_jits(self, *, eager_all:bool=False) -> int:
-    """Pre-links hot captured JITs largest-bucket-first (0 extra VRAM via shared scratch pools, fast --jit startup).
-    Cold JITs (CJK *_full fallbacks, multimodal embd_*, slots >= 2, and B>=3 static batch) stay lazy-linked on first use
-    and still reuse the already-allocated peak scratch pools unless `eager_all=True`."""
+  def prelink_jits(self, *, eager_all:bool|None=None) -> int:
+    """Pre-links peak captured JITs (0 extra VRAM via shared scratch pools, fast --jit startup).
+    By default (`PRELINK_ALL=0`), links only `slot 0`'s peak `cs` buckets to size all shared scratch pools before
+    `mmproj` placement; all smaller/secondary JITs link lazily on first use with 0 extra VRAM."""
+    if eager_all is None: eager_all = bool(getenv("PRELINK_ALL", 0))
     linked = 0
-    hot_srs = self.slot_runners if eager_all else self.slot_runners[:2]
-    # Link largest prefill/pipe buckets FIRST so shared scratch pools allocate at peak size once.
-    all_cs = sorted({cs for sr in hot_srs for cs in (*sr._pipe_stage_jits, *sr._pipe_jits, *sr.jits)}, reverse=True)
+    if not eager_all:
+      sr0 = self.slot_runners[0]
+      all_cs = sorted({*sr0._pipe_stage_jits, *sr0._pipe_jits, *sr0.jits}, reverse=True)
+      if all_cs:
+        peak_cs = all_cs[0]
+        if peak_cs in sr0._pipe_stage_jits:
+          for st_jits in sr0._pipe_stage_jits[peak_cs]:
+            for sj in st_jits:
+              if _prelink_jit(sj): linked += 1
+        if peak_cs in sr0._pipe_jits:
+          for pj in sr0._pipe_jits[peak_cs]:
+            if _prelink_jit(pj): linked += 1
+        if peak_cs in sr0.jits:
+          if _prelink_jit(sr0.jits[peak_cs]): linked += 1
+      return linked
+    all_cs = sorted({cs for sr in self.slot_runners for cs in (*sr._pipe_stage_jits, *sr._pipe_jits, *sr.jits)}, reverse=True)
     for cs in all_cs:
-      for sr in hot_srs:
+      for sr in self.slot_runners:
         if cs in sr._pipe_stage_jits:
           for st_jits in sr._pipe_stage_jits[cs]:
             for sj in st_jits:
@@ -2078,39 +2092,33 @@ class LLMRunner:
             if _prelink_jit(pj): linked += 1
         if cs in sr.jits:
           if _prelink_jit(sr.jits[cs]): linked += 1
-    for sr in hot_srs:
-      if eager_all:
-        for cs in sorted(sr._embed_toks_jits, reverse=True):
-          if _prelink_jit(sr._embed_toks_jits[cs]): linked += 1
-        for cs in sorted(sr._embd_step_jits, reverse=True):
-          if _prelink_jit(sr._embd_step_jits[cs]): linked += 1
-        for cs in sorted(sr._embd_stage0_jits, reverse=True):
-          for es0 in sr._embd_stage0_jits[cs]:
-            if _prelink_jit(es0): linked += 1
+    for sr in self.slot_runners:
+      for cs in sorted(sr._embed_toks_jits, reverse=True):
+        if _prelink_jit(sr._embed_toks_jits[cs]): linked += 1
+      for cs in sorted(sr._embd_step_jits, reverse=True):
+        if _prelink_jit(sr._embd_step_jits[cs]): linked += 1
+      for cs in sorted(sr._embd_stage0_jits, reverse=True):
+        for es0 in sr._embd_stage0_jits[cs]:
+          if _prelink_jit(es0): linked += 1
       if sr.mtp is not None:
-        mtp_grps = (sr.mtp.verify_jits, sr.mtp.draft3_jits or {}, sr.mtp.draft2_jits or {}, sr.mtp.draft_jits,
-                    sr.mtp.rollback_jits, sr.mtp.sync_pending_jits)
-        if eager_all:
-          mtp_grps = (*mtp_grps, sr.mtp.draft3_full_jits or {}, sr.mtp.draft2_full_jits or {}, sr.mtp.draft_full_jits or {})
-        for grp in mtp_grps:
+        for grp in (sr.mtp.verify_jits, sr.mtp.draft3_jits or {}, sr.mtp.draft2_jits or {}, sr.mtp.draft_jits,
+                    sr.mtp.draft3_full_jits or {}, sr.mtp.draft2_full_jits or {}, sr.mtp.draft_full_jits or {},
+                    sr.mtp.rollback_jits, sr.mtp.sync_pending_jits):
           for j in grp.values():
             if _prelink_jit(j): linked += 1
-        if (eager_all or not sr.mtp.draft2_jits) and sr.mtp.draft_chain_jit is not None and _prelink_jit(sr.mtp.draft_chain_jit): linked += 1
-        if eager_all and sr.mtp.draft_chain_full_jit is not None and _prelink_jit(sr.mtp.draft_chain_full_jit): linked += 1
-    if eager_all or self.batch_mtp is None:
-      for b in sorted(self.static_batch_jits, reverse=True):
-        if _prelink_jit(self.static_batch_jits[b]): linked += 1
+        if sr.mtp.draft_chain_jit is not None and _prelink_jit(sr.mtp.draft_chain_jit): linked += 1
+        if sr.mtp.draft_chain_full_jit is not None and _prelink_jit(sr.mtp.draft_chain_full_jit): linked += 1
+    for b in sorted(self.static_batch_jits, reverse=True):
+      if _prelink_jit(self.static_batch_jits[b]): linked += 1
     for bj in self.batch_decode_jits.values():
       if _prelink_jit(bj): linked += 1
     if self.batch_mtp is not None:
-      bmtp_grps = (self.batch_mtp.verify_jits, self.batch_mtp.draft2_jits or {}, self.batch_mtp.draft_jits)
-      if eager_all:
-        bmtp_grps = (*bmtp_grps, self.batch_mtp.draft2_full_jits or {}, self.batch_mtp.draft_full_jits or {})
-      for grp in bmtp_grps:
+      for grp in (self.batch_mtp.verify_jits, self.batch_mtp.draft2_jits or {}, self.batch_mtp.draft_jits,
+                  self.batch_mtp.draft2_full_jits or {}, self.batch_mtp.draft_full_jits or {}):
         for j in grp.values():
           if _prelink_jit(j): linked += 1
-      if (eager_all or not self.batch_mtp.draft2_jits) and self.batch_mtp.draft_chain_jit is not None and _prelink_jit(self.batch_mtp.draft_chain_jit): linked += 1
-      if eager_all and self.batch_mtp.draft_chain_full_jit is not None and _prelink_jit(self.batch_mtp.draft_chain_full_jit): linked += 1
+      if self.batch_mtp.draft_chain_jit is not None and _prelink_jit(self.batch_mtp.draft_chain_jit): linked += 1
+      if self.batch_mtp.draft_chain_full_jit is not None and _prelink_jit(self.batch_mtp.draft_chain_full_jit): linked += 1
     return linked
 
   def warmup(self, prefill:int=1):

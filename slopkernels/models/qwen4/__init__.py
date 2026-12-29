@@ -304,6 +304,7 @@ def prepare_weights(weights:dict[str, Tensor], *, all_blks:list[int]|None=None) 
         if want_q6k_soa: soa_prefixes.add(p_i)
         for job in layer_jobs:
           repack_jobs.setdefault(job[0].device, []).append(job)
+    dev_states: list[tuple[str, Tensor, list[tuple[Tensor, int, int, int, bool, int, int]]]] = []
     for d_rp, jobs in repack_jobs.items():
       max_ce_b = 0
       job_meta = []
@@ -313,8 +314,12 @@ def prepare_weights(weights:dict[str, Tensor], *, all_blks:list[int]|None=None) 
         max_ce_b = max(max_ce_b, cb)
         job_meta.append((base_t, off_b, n_be, n_exp, rev, ce, cb))
       scratch_rp = Tensor.empty(max_ce_b, dtype=dtypes.uint8, device=d_rp).realize()
+      dev_states.append((d_rp, scratch_rp, job_meta))
+    off_var = UOp.variable("repack_off_u16", 0, (1 << 32) - 1)
+    for d_rp, scratch_rp, job_meta in dev_states:
       jit_rp: dict[tuple[int, int, int, int, bool], TinyJit] = {}
-      off_var = UOp.variable("repack_off_u16", 0, (1 << 32) - 1)
+      scr_buf = scratch_rp.uop.buffer
+      scr_views: dict[int, Tensor] = {int(scratch_rp.numel()): scratch_rp}
       for base_t, off_b, n_be, n_exp, rev, ce, cb in job_meta:
         rb_base = int(base_t.numel())
         exp_b = n_be * 210
@@ -328,11 +333,12 @@ def prepare_weights(weights:dict[str, Tensor], *, all_blks:list[int]|None=None) 
             b_out.realize()
           jit_rp[jk] = TinyJit(_rp_step)
         runner = jit_rp[jk]
-        scr_v = scratch_rp if cb == max_ce_b else scratch_rp[:cb].contiguous().realize()
+        if cb not in scr_views:
+          scr_views[cb] = Tensor(UOp.from_buffer(scr_buf.view(cb, 0), dtypes.uint8))
+        scr_v = scr_views[cb]
         for e0 in range(0, n_exp, ce):
           off_u16 = (off_b + e0 * exp_b) // 2
           runner(base_t, scr_v, off_var.bind(off_u16))
-          Device[d_rp].synchronize()
         buf_x = base_t.uop.buffer
         soa_offs = getattr(buf_x, "_q6k_soa_offs", None)
         if soa_offs is None:
@@ -340,7 +346,9 @@ def prepare_weights(weights:dict[str, Tensor], *, all_blks:list[int]|None=None) 
           setattr(buf_x, "_q6k_soa_offs", soa_offs)
         if rev: soa_offs.discard(off_b)
         else: soa_offs.add(off_b)
-      del scratch_rp
+    for d_rp, _, _ in dev_states:
+      Device[d_rp].synchronize()
+    dev_states.clear()
   mat_weights: list[Tensor] = []
   for k, w in weights.items():
     if k not in packed and k not in moe_packed and w.ndim <= 2 and (w.uop.axis is None or getenv("QWEN4_MAT_SHARDED", 1)):

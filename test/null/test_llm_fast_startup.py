@@ -307,9 +307,9 @@ class TestFastWarmupAndJitCloning(unittest.TestCase):
             for st in range(3):
               self.assertIsNotNone(sr0._pipe_stage_jits[pcs][mb][st].captured)
               self.assertIsNotNone(sr1._pipe_stage_jits[pcs][mb][st].captured)
-              self.assertIsNotNone(sr1._pipe_stage_jits[pcs][mb][st]._linked)
-        for cs in (1, 64, 256, 512):
-          self.assertIsNotNone(sr1.jits[cs]._linked)
+        for mb in range(3):
+          for st in range(3):
+            self.assertIsNotNone(sr0._pipe_stage_jits[512][mb][st]._linked)
         # Distinct output buffers across microbatch slots 0, 1, 2
         self.assertIsNot(sr0._pipe_stage_jits[512][0][0].captured.src[2], sr0._pipe_stage_jits[512][1][0].captured.src[2])
         # Slot 1 cloned from Slot 0 with shared linear and distinct caches
@@ -326,10 +326,11 @@ class TestFastWarmupAndJitCloning(unittest.TestCase):
           self.assertIn(pcs, loaded.slot_runners[0]._pipe_stage_jits)
           self.assertEqual(len(loaded.slot_runners[0]._pipe_stage_jits[pcs]), 3)
           self.assertEqual(len(loaded.slot_runners[1]._pipe_stage_jits[pcs]), 3)
-          for mb in range(3):
-            for st in range(3):
-              self.assertIsNotNone(loaded.slot_runners[0]._pipe_stage_jits[pcs][mb][st]._linked)
-              self.assertIsNotNone(loaded.slot_runners[1]._pipe_stage_jits[pcs][mb][st]._linked)
+        # Default peak-only prelink links slot 0's peak bucket (512) to prime scratch pools; smaller/slot-1 buckets lazy-link cleanly!
+        for mb in range(3):
+          for st in range(3):
+            self.assertIsNotNone(loaded.slot_runners[0]._pipe_stage_jits[512][mb][st]._linked)
+            self.assertIsNone(loaded.slot_runners[1]._pipe_stage_jits[256][mb][st]._linked)
         self.assertIn((0, 1), loaded.batch_decode_jits)
         # Execute reloaded model directly without any warmup!
         next(loaded.slot_runners[0].generate([1] * 1024, chunk_size=512, checkpoint=False))
@@ -412,10 +413,10 @@ class TestFastWarmupAndJitCloning(unittest.TestCase):
         j._linked = None
       pool.clear()
       root.prelink_jits()
-      # Default fast prelink links hot slots 0..1 (cs=64, cs=1, mtp verify) and leaves static_batch lazy when batch_mtp is active
+      # Default peak-only prelink links only slot 0's peak bucket (cs=64) to size scratch pools; smaller/secondary JITs stay lazy
       self.assertIsNotNone(root.slot_runners[0].jits[64]._linked)
-      self.assertIsNotNone(root.slot_runners[0].jits[1]._linked)
-      self.assertIsNotNone(root.slot_runners[1].mtp.verify_jits[2]._linked)
+      self.assertIsNone(root.slot_runners[0].jits[1]._linked)
+      self.assertIsNone(root.slot_runners[1].mtp.verify_jits[2]._linked)
       self.assertIsNone(root.static_batch_jits[2]._linked)
       # Eager prelink (or lazy first-call link) links static_batch into the exact same 1 buffer in pool!
       root.prelink_jits(eager_all=True)
@@ -448,6 +449,58 @@ class TestFastWarmupAndJitCloning(unittest.TestCase):
       # 2. Live VRAM path (GlobalCounters.mem_used_per_device populated): must pick lowest live allocated device -> NULL:2!
       with patch.dict(GlobalCounters.mem_used_per_device, {Device.canonicalize("NULL:0"): 14_000, "NULL:1": 15_000, "NULL:2": 12_000}, clear=True):
         self.assertEqual(_pick_mmproj_device(_MockModel()), "NULL:2")
+
+  def test_fast_disk_load_preserves_weight_refs_and_unaligned_bytes(self):
+    import os, tempfile, numpy as np
+    from unittest.mock import patch
+    from tinygrad.llm.gguf import gguf_load_devices
+    from tinygrad.llm.cli import _weight_buffer_refs
+
+    with Context(DEV="CPU"), tempfile.TemporaryDirectory() as td:
+      # Create a non-4096-aligned binary file (e.g. 123456 bytes) with known deterministic bytes
+      fpath = os.path.join(td, "weights.bin")
+      rng = np.random.default_rng(7)
+      raw = rng.integers(0, 256, size=123456, dtype=np.uint8).tobytes()
+      with open(fpath, "wb") as f: f.write(raw)
+
+      disk_t = Tensor(pathlib.Path(fpath))
+      # 32-byte aligned offsets (NOT 4096-aligned!), plus an EOF-tail span ending at 123456 (not 4096-aligned!)
+      entries = {
+        "blk.0.w0": (disk_t[64:4096+128], (1040,), 0),         # float32, 4160 bytes, unaligned head & tail
+        "blk.0.w1": (disk_t[4096+160:16384+96], (3056,), 0),   # coalesced with w0 (gap 32 B <= 4096 B)
+        "blk.1.w2": (disk_t[40000:123456], (20864,), 0),       # separate run ending right at non-4096 EOF!
+      }
+      dev_map = {"blk.0.w0": "CPU", "blk.0.w1": "CPU", "blk.1.w2": "CPU"}
+
+      # Reference load via legacy path (GGUF_FAST_DISK_LOAD=0)
+      with patch.dict(os.environ, {"GGUF_FAST_DISK_LOAD": "0"}):
+        ref_w = gguf_load_devices(entries, dev_map)
+      ref_refs = _weight_buffer_refs(ref_w)
+
+      # Fast path via mocked copy_from_disk_multi on CPUDevice (exercising exact run coalescing & UOp.from_buffer)
+      calls = []
+      def _fake_copy_multi(by_dev):
+        for dev, ops in by_dev.items():
+          for fn, foff, gbuf, goff, nb in ops:
+            calls.append((fn, foff, nb))
+            with open(fn, "rb") as fh:
+              fh.seek(foff)
+              data = fh.read(nb)
+            gbuf.ensure_allocated().host.view(fmt='B')[goff:goff + nb] = data
+
+      cpu_cls = type(Device["CPU"])
+      with patch.dict(os.environ, {"GGUF_FAST_DISK_LOAD": "1"}),            patch.object(cpu_cls, "can_batch_copy_host", return_value=True, create=True),            patch.object(cpu_cls, "copy_from_disk_multi", staticmethod(_fake_copy_multi), create=True):
+        fast_w = gguf_load_devices(entries, dev_map)
+      fast_refs = _weight_buffer_refs(fast_w)
+
+      self.assertEqual(len(calls), 2)  # w0+w1 coalesced into 1 run, w2 in 2nd run
+      self.assertEqual(list(fast_refs.keys()), list(ref_refs.keys()))
+      for k in ref_refs:
+        self.assertEqual(fast_refs[k].shape, ref_refs[k].shape)
+        self.assertEqual(fast_refs[k].dtype, ref_refs[k].dtype)
+      for k in entries:
+        self.assertEqual(fast_w[k].uop.contiguous_view_offset(), ref_w[k].uop.contiguous_view_offset())
+        np.testing.assert_array_equal(fast_w[k].numpy(), ref_w[k].numpy())
 
 if __name__ == "__main__":
   unittest.main()

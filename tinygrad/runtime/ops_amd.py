@@ -1,6 +1,6 @@
 from __future__ import annotations
 from typing import cast, Iterator, NamedTuple
-import os, ctypes, struct, functools, importlib, mmap, errno, contextlib, itertools, collections, atexit, time
+import os, ctypes, struct, functools, importlib, mmap, errno, contextlib, itertools, collections, atexit, time, concurrent.futures
 from dataclasses import dataclass, replace
 from tinygrad.codegen.hcq2 import QueueRenderer, assemble, to_name, patch, layout_args, pack_args, make_program, get_call_kernel_args
 from tinygrad.uop.ops import sint, UOp, ProgramInfo, Ops, UPat, PatternMatcher, KernelInfo, uopfunc
@@ -1090,6 +1090,119 @@ class AMDDevice(Compiled):
 
   def batch_copy_host(self, ops:list[tuple[Buffer, int, memoryview, int]], *, to_device:bool) -> None:
     AMDDevice.batch_copy_host_multi({self: ops}, to_device=to_device)
+
+  @staticmethod
+  def copy_from_disk_multi(by_dev:dict[AMDDevice, list[tuple[str, int, Buffer, int, int]]]) -> None:
+    """Streams contiguous file spans into multiple AMD GPUs in parallel via per-GPU double-buffered O_DIRECT preadv
+    into page-aligned KFD-mapped host staging buffers + direct SDMA0 copies."""
+    if not by_dev: return
+    chunk_bytes = max(1, int(getenv("AMD_DISK_LOAD_CHUNK_MB", 16))) << 20
+    use_o_direct = bool(getenv("AMD_DISK_O_DIRECT", 1)) and hasattr(os, "O_DIRECT")
+    direct_map = bool(getenv("AMD_DISK_DIRECT_MAP", 1))
+    # Stage A (main thread): validate queues, allocate/resolve all GPU targets & per-GPU staging buffers safely.
+    plans: list[tuple[AMDDevice, AMDQueueDesc, list[Buffer], list[memoryview], list[int], list[tuple[str, int, int, int]]]] = []
+    for dev, ops in by_dev.items():
+      if not ops: continue
+      q = dev.sdma_queue(0)
+      if q is None or dev.is_usb: raise RuntimeError(f"{dev.device} does not support direct SDMA disk copy")
+      tl = dev.timeline.host.view(fmt='Q')
+      if tl[0] < tl[1]: dev.synchronize()
+      resolved: list[tuple[str, int, int, int]] = []
+      for fname, foff, gbuf, goff, nb in ops:
+        if nb <= 0: continue
+        gaddr = gbuf.ensure_allocated().get_buf(dev.device) + goff
+        resolved.append((fname, foff, gaddr, nb))
+      if not resolved: continue
+      st_sz = chunk_bytes + 8192
+      st_bufs: list[Buffer] = []
+      st_mvs: list[memoryview] = []
+      st_addrs: list[int] = []
+      for _ in range(2):
+        sb = Buffer("CPU", st_sz, options=BufferSpec(nolru=True), preallocate=True)
+        mv = sb.host.view(fmt='B').mv
+        # Pre-touch every 4 KB page BEFORE KFDIface.map() so O_DIRECT never triggers COW zero-page faults under USERPTR.
+        mv[::4096] = bytes((st_sz + 4095) // 4096)
+        st_addr = sb.get_buf(dev.device)
+        st_bufs.append(sb); st_mvs.append(mv); st_addrs.append(st_addr)
+      plans.append((dev, q, st_bufs, st_mvs, st_addrs, resolved))
+    if not plans: return
+
+    def _worker(plan:tuple[AMDDevice, AMDQueueDesc, list[Buffer], list[memoryview], list[int], list[tuple[str, int, int, int]]]) -> None:
+      dev, q, _st_bufs, st_mvs, st_addrs, ops = plan
+      tl = dev.timeline.host.view(fmt='Q')
+      fds: dict[str, tuple[int, bool]] = {}
+      tmp_mmap = mmap.mmap(-1, chunk_bytes + 8192) if not direct_map else None
+      tmp_mv = memoryview(tmp_mmap) if tmp_mmap is not None else None
+      inflight = [0, 0]
+      slot = 0
+      try:
+        for fname, foff, gaddr, nbytes in ops:
+          if fname not in fds:
+            if use_o_direct:
+              try: fds[fname] = (os.open(fname, os.O_RDONLY | os.O_DIRECT), True)
+              except OSError: fds[fname] = (os.open(fname, os.O_RDONLY), False)
+            else:
+              fds[fname] = (os.open(fname, os.O_RDONLY), False)
+          fd, is_direct = fds[fname]
+          pos = 0
+          while pos < nbytes:
+            if inflight[slot] > 0:
+              dev._wait_signal(tl, inflight[slot])
+              inflight[slot] = 0
+            cur_foff = foff + pos
+            take = min(nbytes - pos, chunk_bytes)
+            if is_direct:
+              aligned_off = cur_foff & ~4095
+              lead = cur_foff - aligned_off
+              want_end = lead + take
+              read_len = (want_end + 4095) & ~4095
+            else:
+              aligned_off, lead, want_end, read_len = cur_foff, 0, take, take
+            dst_mv = st_mvs[slot] if tmp_mv is None else tmp_mv
+            got = 0
+            while got < want_end:
+              try:
+                n = os.preadv(fd, [dst_mv[got:read_len]], aligned_off + got)
+              except OSError:
+                if is_direct:
+                  os.close(fd)
+                  fd = os.open(fname, os.O_RDONLY)
+                  fds[fname] = (fd, False)
+                  is_direct = False
+                  aligned_off, lead, want_end, read_len = cur_foff, 0, take, take
+                  got = 0
+                  continue
+                raise
+              if n <= 0:
+                raise EOFError(f"unexpected EOF reading {fname} at {aligned_off + got} (wanted {want_end - got} more bytes)")
+              got += n
+            if tmp_mv is not None:
+              st_mvs[slot][lead:lead + take] = tmp_mv[lead:lead + take]
+            next_tl = int(tl[1]) + 1
+            cmd_bytes = dev._sdma_build_host_copy_dwords([(st_addrs[slot] + lead, gaddr + pos, take)], next_tl)
+            dev._sdma_submit_raw(q, cmd_bytes, next_tl)
+            inflight[slot] = next_tl
+            slot ^= 1
+            pos += take
+      finally:
+        try:
+          if int(tl[0]) < int(tl[1]): dev._wait_signal(tl, int(tl[1]))
+        finally:
+          for fd, _ in fds.values():
+            with contextlib.suppress(OSError): os.close(fd)
+          if tmp_mv is not None: tmp_mv.release()
+          if tmp_mmap is not None: tmp_mmap.close()
+
+    try:
+      if len(plans) == 1:
+        _worker(plans[0])
+      else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(plans)) as ex:
+          futs = [ex.submit(_worker, p) for p in plans]
+          for fut in futs: fut.result()
+    finally:
+      for _, _, _, st_mvs, _, _ in plans:
+        for mv in st_mvs: mv.release()
 
   def scratch_buffer(self, private_segment_size):
     AMDDevice.max_scratch_psize = private_segment_size = max(private_segment_size, 128, AMDDevice.max_scratch_psize)
