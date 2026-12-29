@@ -1035,7 +1035,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       ne_loc_rt = int(wg_t.uop.shard_shape[0])
       nd_ep = ndev if ep_mo else 1
       ax_ep = 0 if ep_mo else None
-      bm_rt = (32 if T_pad >= 256 else 16) if use_soa else 32
+      bm_rt = 16 if use_soa else 32
       k_rt, mt_rt = K.gfx900_moe_route(T_pad * c.num_experts_per_tok, ne_loc_rt, bm_rt, ndev=nd_ep)
       rt_outs = ops.run_uop(k_rt, (_alloc((T_pad * c.num_experts_per_tok,), dtypes.int32, ax=ax_ep, d=d_i),
                                    _alloc((mt_rt,), dtypes.int32, ax=ax_ep, d=d_i), _alloc((mt_rt,), dtypes.int32, ax=ax_ep, d=d_i),
@@ -1667,7 +1667,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     (eh_in,) = ops.run_uop(k_eh, (_alloc((1, T_pad_d * C_hc, 2 * D), h_dt, d=out_dev),), e_raw, h_in, w_e, w_h, T)
     if tgt == (9, 0, 0) and getenv("GFX900_FAST_DEC", 1) and T_pad_d in (2, 3) and C_hc == 4:
       p_eh = packed.get(p_m+"nextn.eh_proj.weight")
-      if (getenv("GFX900_Q8_ULTRA", 0) and p_eh is not None and p_eh[0] == 8 and p_eh[4] in (None, 0, 1)
+      if (p_eh is not None and p_eh[0] == 8 and p_eh[4] in (None, 0, 1)
           and (p_eh[2] // (ndev if p_eh[4] == 1 else 1)) == 4096):
         out_loc = p_eh[3] // (ndev if p_eh[4] == 0 else 1)
         rb_eh = int(prod(int(d0) for d0 in p_eh[1].uop.max_shard_shape))

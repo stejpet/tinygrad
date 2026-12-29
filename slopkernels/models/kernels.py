@@ -789,9 +789,14 @@ def gfx900_q8_lds_gemv(out_features:int, in_features:int, raw_bytes:int, T_pad:i
                 _ha[_t] = __builtin_elementwise_fma(__builtin_bit_cast(_h2, _xl[_xb + 3]), _w31, _ha[_t]); }}"""
     if in_features in (1024, 2048, 4096, 8192):
       steps = n_ch // 64
-      # Use 4 waves/WG on K=2048 for T_pad >= 2 (doubles wave occupancy: 5 WGs/CU * 4 = 20 waves/CU vs 10!)
-      n_waves = 1 if out_features <= 64 else (4 if (in_features == 8192 or (in_features in (2048, 4096) and T_pad >= 2 and out_features >= 256)) else 2)
-      n_wg_cap = 65 if in_features == 8192 else (256 if (in_features == 4096 or (in_features == 2048 and T_pad >= 2 and out_features >= 256)) else 512)
+      # Use 8 waves/WG on K=4096 T_pad=3..4 N>=2048 (16w/CU, 1 iter/WG -> -7.6 us on GDN_O/Attn_O T=4);
+      # 4 waves/WG on K=2048 for T_pad >= 2 (with n_wg_cap=768 on LM_head T=4 -> -58 us).
+      n_waves = (1 if out_features <= 64 else
+                 8 if (in_features == 4096 and T_pad in (3, 4) and out_features >= 2048) else
+                 4 if (in_features == 8192 or (in_features in (2048, 4096) and T_pad >= 2 and out_features >= 256)) else 2)
+      n_wg_cap = (65 if in_features == 8192 else
+                  768 if (in_features == 2048 and T_pad == 4 and out_features >= 32768) else
+                  256 if (in_features == 4096 or (in_features == 2048 and T_pad >= 2 and out_features >= 256)) else 512)
       wg_rows = n_waves
       row_blks = (out_features + wg_rows - 1) // wg_rows
       n_wg = min(row_blks, n_wg_cap)
@@ -1708,6 +1713,92 @@ def gfx900_moe_down_fused(num_experts:int, topk:int, out_features:int, in_featur
   raw = _p(1, (raw_bytes,), dtypes.uint8)
   sel, probs = _p(2, (1, T_pad, topk), dtypes.int32), _p(3, (1, T_pad, topk), dtypes.float32)
   x = _p(4, (1, T_pad, topk, in_features), dtypes.float32)
+  if qt == Q6_K and soa and ndev == 1 and T_pad in (2, 4) and topk == 8 and out_features % 16 == 0:
+    # Bit-exact Pair-Dedup SoA Q6_K MoE Down (2 tokens/WG, 8 waves/WG, 16 KiB LDS, 37 VGPR, 0 B spill):
+    # Deduplicates shared experts across token pairs via wave64 ballot (ZERO LDS/scratch dedup table!).
+    n_waves = 8
+    n_sb_df = in_features // 256
+    n_be_df = out_features * n_sb_df
+    exp_u16 = out_features * n_sb_df * 105
+    wg_rows = n_waves * 2  # 32 lanes/row -> 2 rows/wave -> 16 rows/WG
+    row_blks = out_features // wg_rows
+    n_groups = T_pad // 2
+    n_wg = n_groups * row_blks
+    bid, tid = UOp.range(n_wg, 0, AxisType.GLOBAL), UOp.range(n_waves * 64, 1, AxisType.LOCAL)
+    t_off_c = "int _tg = 0, _bt = _bid, _t0 = 0;" if n_groups == 1 else "int _tg = _bid & 1, _bt = _bid >> 1, _t0 = _tg * 2;"
+    j_blocks = []
+    for _j in range(4):
+      _ql = "_wl1" if (_j & 1) else "_wl0"
+      _sh_ql, _sh_qh = (_j >> 1) * 4, _j * 2
+      _sc_src = "_sc2.x" if _j < 2 else "_sc2.y"
+      _sc_sh = "_sh" if (_j & 1) == 0 else "(_sh + 16)"
+      j_blocks.append(f"""{{
+        float _sc_j = (float)(signed char)({_sc_src} >> {_sc_sh});
+        unsigned int _q = (({_ql} >> {_sh_ql}) & 0x0f0f0f0fu) | (((_wh >> {_sh_qh}) & 0x03030303u) << 4);
+        _h2 _w0 = __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _q, 0x05010500u)), _sc, _bi);
+        _h2 _w1 = __builtin_elementwise_fma(__builtin_bit_cast(_h2, __builtin_amdgcn_perm(0x64006400u, _q, 0x05030502u)), _sc, _bi);
+        if (_m_t0 >= 0) {{
+          int _xb = _m_t0 * {in_features // 2} + _xoff_e + {_j * 16};
+          _h2 _h = __builtin_elementwise_fma(__builtin_bit_cast(_h2, _xl[_xb]), _w0, __builtin_bit_cast(_h2, 0u));
+          _h = __builtin_elementwise_fma(__builtin_bit_cast(_h2, _xl[_xb + 1]), _w1, _h);
+          _a0 = __builtin_fmaf((float)_h[0] + (float)_h[1], _sc_j * _pw0, _a0); }}
+        if (_m_t1 >= 0) {{
+          int _xb = _m_t1 * {in_features // 2} + _xoff_e + {_j * 16};
+          _h2 _h = __builtin_elementwise_fma(__builtin_bit_cast(_h2, _xl[_xb]), _w0, __builtin_bit_cast(_h2, 0u));
+          _h = __builtin_elementwise_fma(__builtin_bit_cast(_h2, _xl[_xb + 1]), _w1, _h);
+          _a1 = __builtin_fmaf((float)_h[0] + (float)_h[1], _sc_j * _pw1, _a1); }} }}""")
+    red_c = "\n    ".join(
+      f"_a0 += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _a0), {_sw})); "
+      f"_a1 += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, _a1), {_sw}));"
+      for _sw in ("0x401f", "0x201f", "0x101f", "0x081f", "0x041f"))
+    src_pd = f"""({{ typedef decltype(__builtin_amdgcn_cvt_pkrtz(0.0f, 0.0f)) _h2;
+      typedef unsigned int _u2 __attribute__((ext_vector_type(2), aligned(2)));
+      typedef float _f4 __attribute__((ext_vector_type(4)));
+      const unsigned short* _raw = (const unsigned short*)(@0@);
+      const int* _sel = (const int*)(@1@); const float* _probs = (const float*)(@2@);
+      const float* _x = (const float*)(@3@); float* _out = (float*)(@4@);
+      int _bid = (int)(@5@), _tid = (int)(@6@);
+      {t_off_c}
+      __attribute__((shared)) unsigned int _xl[{2 * topk * (in_features // 2)}];
+      const float* _xt = _x + (long long)_t0 * {topk * in_features};
+      for (int _k = _tid * 4; _k < {2 * topk * in_features}; _k += {n_waves * 64 * 4}) {{
+        _f4 _xv = *(const _f4*)(_xt + _k);
+        _xl[_k >> 1] = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_xv.x, _xv.y));
+        _xl[(_k >> 1) + 1] = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_xv.z, _xv.w)); }}
+      __builtin_amdgcn_s_barrier();
+      int _l = _tid & 63;
+      int _my_e = (_l < {2 * topk}) ? _sel[_t0 * {topk} + _l] : -1;
+      int _my_valid = (_my_e >= 0 && _my_e < {num_experts});
+      unsigned int _rem = (unsigned int)__builtin_amdgcn_ballot_w64(_my_valid);
+      int _hw = _tid >> 5, _sub = _tid & 31;
+      int _sb = _sub >> 4, _l16 = _sub & 15, _nh = _l16 >> 3, _l4 = _l16 & 7, _sh = (_l4 >> 2) * 8;
+      int _xoff_e = _sb * 128 + _nh * 64 + _l4 * 2;
+      _h2 _sc = __builtin_bit_cast(_h2, 0x28002800u), _bi = __builtin_bit_cast(_h2, 0xd020d020u);
+      int _row = _bt * {wg_rows} + _hw;
+      int _blk = _row * {n_sb_df} + _sb;
+      float _a0 = 0.0f, _a1 = 0.0f;
+      while (_rem) {{
+        int _first = __builtin_ctz(_rem);
+        int _exp = __builtin_amdgcn_readlane(_my_e, _first);
+        unsigned int _msk = (unsigned int)__builtin_amdgcn_ballot_w64(_my_valid && _my_e == _exp);
+        _rem &= ~_msk;
+        const unsigned short* _eb = _raw + (long long)_exp * {exp_u16};
+        float _d = (float)__builtin_bit_cast(_Float16, _eb[{n_be_df * 104} + _blk]) * 32.0f;
+        _u2 _sc2 = *(const _u2*)(_eb + {n_be_df * 96} + _blk * 8 + _nh * 4);
+        unsigned int _wl0 = *(const unsigned int*)(_eb + _blk * 64 + _nh * 32 + _l4 * 2);
+        unsigned int _wl1 = *(const unsigned int*)(_eb + _blk * 64 + _nh * 32 + 16 + _l4 * 2);
+        unsigned int _wh  = *(const unsigned int*)(_eb + {n_be_df * 64} + _blk * 32 + _nh * 16 + _l4 * 2);
+        unsigned int _b0 = _msk & 0xffu, _b1 = (_msk >> 8) & 0xffu;
+        int _m_t0 = _b0 ? __builtin_ctz(_b0) : -1, _m_t1 = _b1 ? (8 + __builtin_ctz(_b1)) : -1;
+        float _pw0 = (_m_t0 >= 0) ? (_probs[_t0 * {topk} + _m_t0] * _d) : 0.0f;
+        float _pw1 = (_m_t1 >= 0) ? (_probs[_t0 * {topk} + _m_t1] * _d) : 0.0f;
+        {"".join(j_blocks)} }}
+      {red_c}
+      if (_sub == 0) {{ _out[_t0 * {out_features} + _row] = _a0; _out[(_t0 + 1) * {out_features} + _row] = _a1; }}
+      0; }})"""
+    tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+    return tok_r[0].store(_g9_nat(src_pd, raw[0], sel[0, 0, 0], probs[0, 0, 0], x[0, 0, 0, 0], out[0, 0, 0, 0], bid, tid)).end(tid, bid).sink(
+      arg=_nat_ki(f"gfx900_moe_down_fused_q{qt}_t{T_pad}_soa", (0,)))
   n_waves = 4
   row_u16 = (in_features // 256) * 105 if qt == Q6_K else (in_features // 32) * 17
   exp_u16 = out_features * row_u16
@@ -1895,7 +1986,124 @@ def gfx900_gemm_dense(M_pad:int, N:int, K:int, w_dt:DType, x_dt:DType, out_dt:DT
   w = _p(1, (N, K), w_dt if native_dt else (dtypes.uint16 if w_dt in (dtypes.bfloat16, dtypes.half) else dtypes.float32))
   x = _p(2, (1, M_pad, K), x_dt if native_dt else (dtypes.uint16 if x_dt in (dtypes.bfloat16, dtypes.half) else dtypes.float32))
   vt_v = _v(3, "valid_tokens")
-  n_mb, n_nb, n_kb = (M_pad + 63) // 64, N // 64, K // 32
+  n_mb64, n_nb64, n_kb = (M_pad + 63) // 64, N // 64, K // 32
+  if n_mb64 * n_nb64 <= 32 and n_kb >= 4:
+    # Wave-lockstep in-WG Split-K (BM=32, BN=32, BK=32, 4 or 8 waves/WG, 0 s_barrier in K-loop, v_mad_mix_f32):
+    # Fills all 64 CUs on small dense GEMMs (e.g. MoE router 256x256x2048: 16 -> 64 WGs, 257 us -> 81 us, 3.2x faster!).
+    n_waves = 8 if n_kb >= 8 else 4
+    n_mb, n_nb = (M_pad + 31) // 32, N // 32
+    bid, tid = UOp.range(n_mb * n_nb, 0, AxisType.GLOBAL), UOp.range(n_waves * 64, 1, AxisType.LOCAL)
+    def _ld16(ptr_e:str, dt:DType, dst:str) -> str:
+      if dt == dtypes.float32:
+        return f"""{{ const float* _p = {ptr_e};
+          _f4 _v0 = *(const _f4*)(_p + 0); _f4 _v1 = *(const _f4*)(_p + 4);
+          _f4 _v2 = *(const _f4*)(_p + 8); _f4 _v3 = *(const _f4*)(_p + 12);
+          {dst}[_wv][_p0+0][_lr] = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_v0.x, _v0.y));
+          {dst}[_wv][_p0+1][_lr] = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_v0.z, _v0.w));
+          {dst}[_wv][_p0+2][_lr] = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_v1.x, _v1.y));
+          {dst}[_wv][_p0+3][_lr] = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_v1.z, _v1.w));
+          {dst}[_wv][_p0+4][_lr] = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_v2.x, _v2.y));
+          {dst}[_wv][_p0+5][_lr] = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_v2.z, _v2.w));
+          {dst}[_wv][_p0+6][_lr] = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_v3.x, _v3.y));
+          {dst}[_wv][_p0+7][_lr] = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_v3.z, _v3.w)); }}"""
+      if dt == dtypes.bfloat16:
+        return f"""{{ const unsigned int* _p = (const unsigned int*)({ptr_e});
+          _u4 _v0 = *(const _u4a*)(_p + 0); _u4 _v1 = *(const _u4a*)(_p + 4);
+          unsigned int _a[8] = {{ _v0.x, _v0.y, _v0.z, _v0.w, _v1.x, _v1.y, _v1.z, _v1.w }};
+          _Pragma("unroll") for (int _j = 0; _j < 8; ++_j) {{
+            float _f0 = __builtin_bit_cast(float, (_a[_j] & 0xffffu) << 16);
+            float _f1 = __builtin_bit_cast(float, _a[_j] & 0xffff0000u);
+            {dst}[_wv][_p0+_j][_lr] = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_f0, _f1)); }} }}"""
+      return f"""{{ const unsigned int* _p = (const unsigned int*)({ptr_e});
+        _u4 _v0 = *(const _u4a*)(_p + 0); _u4 _v1 = *(const _u4a*)(_p + 4);
+        {dst}[_wv][_p0+0][_lr] = _v0.x; {dst}[_wv][_p0+1][_lr] = _v0.y;
+        {dst}[_wv][_p0+2][_lr] = _v0.z; {dst}[_wv][_p0+3][_lr] = _v0.w;
+        {dst}[_wv][_p0+4][_lr] = _v1.x; {dst}[_wv][_p0+5][_lr] = _v1.y;
+        {dst}[_wv][_p0+6][_lr] = _v1.z; {dst}[_wv][_p0+7][_lr] = _v1.w; }}"""
+    w_t = "const float*" if w_dt == dtypes.float32 else "const unsigned short*"
+    x_t = "const float*" if x_dt == dtypes.float32 else "const unsigned short*"
+    o_t = "float*" if out_dt == dtypes.float32 else "unsigned short*"
+    w_ld = _ld16(f"_w + (long long)(_nb * 32 + _lr) * {K} + _koff", w_dt, "_sm.t.wl")
+    x_ld = _ld16(f"_x + (long long)(_mb * 32 + _lr) * {K} + _koff", x_dt, "_sm.t.xl")
+    if out_dt == dtypes.float32:
+      st4 = f"*(_f4*)(_out + (long long)_gm * {N} + _nb * 32 + _n0) = (_f4){{_s0, _s1, _s2, _s3}};"
+    elif out_dt == dtypes.bfloat16:
+      st4 = f"""unsigned short* _op = _out + (long long)_gm * {N} + _nb * 32 + _n0;
+            float _sv[4] = {{_s0, _s1, _s2, _s3}};
+            _Pragma("unroll") for (int _j = 0; _j < 4; ++_j) {{
+              unsigned int _u = __builtin_bit_cast(unsigned int, _sv[_j]);
+              _op[_j] = (unsigned short)((_u + 0x7fffu + ((_u >> 16) & 1u)) >> 16); }}"""
+    else:
+      st4 = f"""unsigned int* _op = (unsigned int*)(_out + (long long)_gm * {N} + _nb * 32 + _n0);
+            _op[0] = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_s0, _s1));
+            _op[1] = __builtin_bit_cast(unsigned int, __builtin_amdgcn_cvt_pkrtz(_s2, _s3));"""
+    src_sk = f"""({{ typedef decltype(__builtin_amdgcn_cvt_pkrtz(0.0f, 0.0f)) _h2;
+      typedef unsigned int _u4 __attribute__((ext_vector_type(4)));
+      typedef unsigned int _u4a __attribute__((ext_vector_type(4), aligned(16)));
+      typedef float _f4 __attribute__((ext_vector_type(4)));
+      {w_t} __restrict__ _w = ({w_t})(@0@); {x_t} __restrict__ _x = ({x_t})(@1@); {o_t} __restrict__ _out = ({o_t})(@2@);
+      int _bid = (int)(@3@), _tid = (int)(@4@), _vtok = (int)(@5@);
+      if (_vtok > {M_pad}) _vtok = {M_pad};
+      int _nb = _bid % {n_nb}, _mb = _bid / {n_nb};
+      if (_mb * 32 < _vtok) {{
+        int _wv = _tid >> 6, _l = _tid & 63;
+        int _lr = _l >> 1, _lh = _l & 1, _p0 = _lh << 3;
+        int _m0 = (_l >> 3) * 4, _n0 = (_l & 7) * 4;
+        __attribute__((shared)) union {{
+          struct {{ unsigned int xl[{n_waves}][16][36]; unsigned int wl[{n_waves}][16][36]; }} t;
+          float red[{n_waves} * 1024];
+        }} _sm;
+        float _acc[16]; _h2 _ha[16];
+        _Pragma("unroll") for (int _i = 0; _i < 16; ++_i) {{ _acc[_i] = 0.0f; _ha[_i] = __builtin_bit_cast(_h2, 0u); }}
+        int _x_ok = (_mb * 32 + _lr) < _vtok;
+        int _k_cnt = 0;
+        _Pragma("unroll 1") for (int _kb = _wv; _kb < {n_kb}; _kb += {n_waves}) {{
+          int _koff = _kb * 32 + _lh * 16;
+          if (_x_ok) {{ {x_ld} }} else {{ _Pragma("unroll") for (int _j = 0; _j < 8; ++_j) _sm.t.xl[_wv][_p0+_j][_lr] = 0u; }}
+          {w_ld}
+          asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+          _Pragma("unroll") for (int _kk = 0; _kk < 16; ++_kk) {{
+            _h2 _a0 = __builtin_bit_cast(_h2, _sm.t.xl[_wv][_kk][_m0+0]), _a1 = __builtin_bit_cast(_h2, _sm.t.xl[_wv][_kk][_m0+1]);
+            _h2 _a2 = __builtin_bit_cast(_h2, _sm.t.xl[_wv][_kk][_m0+2]), _a3 = __builtin_bit_cast(_h2, _sm.t.xl[_wv][_kk][_m0+3]);
+            _h2 _b0 = __builtin_bit_cast(_h2, _sm.t.wl[_wv][_kk][_n0+0]), _b1 = __builtin_bit_cast(_h2, _sm.t.wl[_wv][_kk][_n0+1]);
+            _h2 _b2 = __builtin_bit_cast(_h2, _sm.t.wl[_wv][_kk][_n0+2]), _b3 = __builtin_bit_cast(_h2, _sm.t.wl[_wv][_kk][_n0+3]);
+            _ha[0]  = __builtin_elementwise_fma(_a0, _b0, _ha[0]);  _ha[1]  = __builtin_elementwise_fma(_a0, _b1, _ha[1]);
+            _ha[2]  = __builtin_elementwise_fma(_a0, _b2, _ha[2]);  _ha[3]  = __builtin_elementwise_fma(_a0, _b3, _ha[3]);
+            _ha[4]  = __builtin_elementwise_fma(_a1, _b0, _ha[4]);  _ha[5]  = __builtin_elementwise_fma(_a1, _b1, _ha[5]);
+            _ha[6]  = __builtin_elementwise_fma(_a1, _b2, _ha[6]);  _ha[7]  = __builtin_elementwise_fma(_a1, _b3, _ha[7]);
+            _ha[8]  = __builtin_elementwise_fma(_a2, _b0, _ha[8]);  _ha[9]  = __builtin_elementwise_fma(_a2, _b1, _ha[9]);
+            _ha[10] = __builtin_elementwise_fma(_a2, _b2, _ha[10]); _ha[11] = __builtin_elementwise_fma(_a2, _b3, _ha[11]);
+            _ha[12] = __builtin_elementwise_fma(_a3, _b0, _ha[12]); _ha[13] = __builtin_elementwise_fma(_a3, _b1, _ha[13]);
+            _ha[14] = __builtin_elementwise_fma(_a3, _b2, _ha[14]); _ha[15] = __builtin_elementwise_fma(_a3, _b3, _ha[15]); }}
+          if ((++_k_cnt & 1) == 0) {{
+            _Pragma("unroll") for (int _i = 0; _i < 16; ++_i) {{
+              unsigned int _hu = __builtin_bit_cast(unsigned int, _ha[_i]);
+              asm("v_mad_mix_f32 %0, %1, 1.0, %0 op_sel_hi:[1,0,0]" : "+v"(_acc[_i]) : "v"(_hu));
+              asm("v_mad_mix_f32 %0, %1, 1.0, %0 op_sel:[1,0,0] op_sel_hi:[1,0,0]" : "+v"(_acc[_i]) : "v"(_hu));
+              _ha[_i] = __builtin_bit_cast(_h2, 0u); }} }}
+          asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory"); }}
+        _Pragma("unroll") for (int _i = 0; _i < 16; ++_i) {{
+          unsigned int _hu = __builtin_bit_cast(unsigned int, _ha[_i]);
+          asm("v_mad_mix_f32 %0, %1, 1.0, %0 op_sel_hi:[1,0,0]" : "+v"(_acc[_i]) : "v"(_hu));
+          asm("v_mad_mix_f32 %0, %1, 1.0, %0 op_sel:[1,0,0] op_sel_hi:[1,0,0]" : "+v"(_acc[_i]) : "v"(_hu)); }}
+        __builtin_amdgcn_s_barrier();
+        _Pragma("unroll") for (int _i = 0; _i < 16; ++_i) _sm.red[(_wv * 64 + _l) * 16 + _i] = _acc[_i];
+        __builtin_amdgcn_s_barrier();
+        if (_wv == 0) {{
+          _Pragma("unroll") for (int _r = 0; _r < 4; ++_r) {{
+            int _gm = _mb * 32 + _m0 + _r;
+            if (_gm < _vtok) {{
+              float _s0 = _acc[_r*4+0], _s1 = _acc[_r*4+1], _s2 = _acc[_r*4+2], _s3 = _acc[_r*4+3];
+              _Pragma("unroll") for (int _ww = 1; _ww < {n_waves}; ++_ww) {{
+                int _idx = (_ww * 64 + _l) * 16 + _r * 4;
+                _s0 += _sm.red[_idx+0]; _s1 += _sm.red[_idx+1]; _s2 += _sm.red[_idx+2]; _s3 += _sm.red[_idx+3]; }}
+              {st4} }} }} }} }}
+      0; }})"""
+    tok_r = UOp.alloc((1,), dtypes.int32, addrspace=AddrSpace.REG)
+    dt_tags = tuple(UOp.const(0.0, dt) for dt in (dtypes.half, dtypes.bfloat16) if dt in (w.dtype, x.dtype, out.dtype))
+    return tok_r[0].store(_g9_nat(src_sk, w[0, 0], x[0, 0, 0], out[0, 0, 0], bid, tid, vt_v, *dt_tags)).end(tid, bid).sink(
+      arg=_nat_ki(f"gfx900_gemm_dense_{w_dt.name}", (0,)))
+  n_mb, n_nb = n_mb64, n_nb64
   bid, tid = UOp.range(n_mb * n_nb, 0, AxisType.GLOBAL), UOp.range(256, 1, AxisType.LOCAL)
   def _ld4(ptr_e:str, dt:DType, dst:str) -> str:
     if dt == dtypes.float32:
