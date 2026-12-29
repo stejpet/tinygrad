@@ -337,5 +337,117 @@ class TestFastWarmupAndJitCloning(unittest.TestCase):
         loaded.decode_batch((0, 1), [3, 4], [1, 1], [[1, 3], [2, 4]], [0.0, 0.0])
 
 
+  def test_scratch_pool_sharing_across_all_jits_and_mtp(self):
+    from tinygrad.llm.runner import BatchMTPBundle, LLMRunner, MTPBundle
+    from tinygrad.engine.jit import TinyJit
+    with Context(DEV="CPU"):
+      def _mk_j(): return TinyJit(lambda x: ((x + 1).contiguous() * 2).realize())
+      srs = []
+      for sid in range(4):
+        mtp_b = MTPBundle(
+          max_draft=2,
+          draft_jits={1: _mk_j(), 2: _mk_j()},
+          draft_chain_jit=_mk_j(),
+          verify_jits={2: _mk_j(), 3: _mk_j()},
+          rollback_jits={0: _mk_j(), 1: _mk_j()},
+          sync_pending_jits={0: _mk_j(), 1: _mk_j()},
+          tok_dev="CPU",
+          draft2_jits={1: _mk_j()},
+          draft_full_jits={1: _mk_j()},
+          draft_chain_full_jit=_mk_j(),
+          draft2_full_jits={1: _mk_j()},
+        )
+        srs.append(LLMRunner(
+          {1: _mk_j(), 64: _mk_j()}, {}, max_context=128, recurrent=True, slot_idx=sid, mtp=mtp_b,
+          pipe_stages=3,
+          pipe_stage_jits={64: [[_mk_j(), _mk_j(), _mk_j()] for _ in range(3)]},
+          embed_toks_jits={64: _mk_j()},
+          embd_step_jits={64: _mk_j()},
+          embd_stage0_jits={64: [_mk_j(), _mk_j(), _mk_j()]},
+        ))
+      bmtp = BatchMTPBundle(
+        max_draft=2, mtp_slots=4,
+        draft_jits={1: _mk_j()}, draft_chain_jit=_mk_j(), verify_jits={2: _mk_j(), 3: _mk_j()},
+        tok_dev="CPU", draft2_jits={1: _mk_j()},
+        draft_full_jits={1: _mk_j()}, draft_chain_full_jit=_mk_j(), draft2_full_jits={1: _mk_j()},
+      )
+      root = LLMRunner(
+        srs[0].jits, {}, max_context=128, recurrent=True, slot_runners=srs,
+        mtp=srs[0].mtp, batch_mtp=bmtp, pipe_stages=3,
+        static_batch_jits={1: _mk_j(), 2: _mk_j(), 4: _mk_j()},
+        batch_decode_jits={(0, 1): _mk_j()},
+      )
+      pool = root._prefill_scratch_pool
+      et_pool = root._embed_toks_scratch_pool
+      self.assertIsNot(pool, et_pool)
+      for sr in root.slot_runners:
+        for cs, j in sr.jits.items(): self.assertIs(j._scratch_pool, pool, f"slot {sr._slot_idx} jits[{cs}]")
+        for mb in range(3):
+          sp = root._pipe_scratch_pool(mb)
+          for sj in sr._pipe_stage_jits[64][mb]: self.assertIs(sj._scratch_pool, sp)
+          self.assertIs(sr._embd_stage0_jits[64][mb]._scratch_pool, sp)
+        self.assertIs(sr._embd_step_jits[64]._scratch_pool, pool)
+        self.assertIs(sr._embed_toks_jits[64]._scratch_pool, et_pool)
+        for grp in (sr.mtp.verify_jits, sr.mtp.draft_jits, sr.mtp.draft2_jits, sr.mtp.draft_full_jits,
+                    sr.mtp.draft2_full_jits, sr.mtp.rollback_jits, sr.mtp.sync_pending_jits):
+          for j in grp.values(): self.assertIs(j._scratch_pool, pool)
+        self.assertIs(sr.mtp.draft_chain_jit._scratch_pool, pool)
+        self.assertIs(sr.mtp.draft_chain_full_jit._scratch_pool, pool)
+      for j in root.static_batch_jits.values(): self.assertIs(j._scratch_pool, pool)
+      for j in root.batch_decode_jits.values(): self.assertIs(j._scratch_pool, pool)
+      for grp in (bmtp.verify_jits, bmtp.draft_jits, bmtp.draft2_jits, bmtp.draft_full_jits, bmtp.draft2_full_jits):
+        for j in grp.values(): self.assertIs(j._scratch_pool, pool)
+      self.assertIs(bmtp.draft_chain_jit._scratch_pool, pool)
+      self.assertIs(bmtp.draft_chain_full_jit._scratch_pool, pool)
+
+      # Verify prelink_jits actually reuses the largest bucket's buffer across decode/MTP/static_batch with 0 extra scratch!
+      x64 = Tensor.zeros(64, device="CPU").realize()
+      x1 = Tensor.zeros(1, device="CPU").realize()
+      for _ in range(2): root.slot_runners[0].jits[64](x64)
+      for _ in range(2): root.slot_runners[0].jits[1](x1)
+      for _ in range(2): root.slot_runners[1].mtp.verify_jits[2](x1)
+      for _ in range(2): root.static_batch_jits[2](x1)
+      # Clear _linked so prelink_jits links from scratch largest-first
+      for j in (root.slot_runners[0].jits[64], root.slot_runners[0].jits[1], root.slot_runners[1].mtp.verify_jits[2], root.static_batch_jits[2]):
+        j._linked = None
+      pool.clear()
+      root.prelink_jits()
+      # Default fast prelink links hot slots 0..1 (cs=64, cs=1, mtp verify) and leaves static_batch lazy when batch_mtp is active
+      self.assertIsNotNone(root.slot_runners[0].jits[64]._linked)
+      self.assertIsNotNone(root.slot_runners[0].jits[1]._linked)
+      self.assertIsNotNone(root.slot_runners[1].mtp.verify_jits[2]._linked)
+      self.assertIsNone(root.static_batch_jits[2]._linked)
+      # Eager prelink (or lazy first-call link) links static_batch into the exact same 1 buffer in pool!
+      root.prelink_jits(eager_all=True)
+      self.assertIsNotNone(root.static_batch_jits[2]._linked)
+      cpu_bufs = [b for (dev, _), bufs in pool.items() if dev == "CPU" for b in bufs]
+      self.assertEqual(len(cpu_bufs), 1)
+      self.assertEqual(cpu_bufs[0].nbytes, 64 * 4)
+
+  def test_pick_mmproj_device_uses_total_vram_not_weights_alone(self):
+    from unittest.mock import patch
+    from tinygrad import GlobalCounters
+    from tinygrad.llm.cli import _pick_mmproj_device
+    with Context(DEV="NULL"):
+      # GPU 0 has heavier weights (1000 floats) + light KV (100 floats) = 1100 total
+      # GPU 1 has lighter weights (900 floats)  + heavy KV (500 floats) = 1400 total
+      # GPU 2 has weights (950 floats)          + heavy KV (800 floats) = 1750 total
+      w0 = Tensor.zeros(1000, device="NULL:0").realize()
+      w1 = Tensor.zeros(900, device="NULL:1").realize()
+      w2 = Tensor.zeros(950, device="NULL:2").realize()
+      c0 = Tensor.zeros(100, device="NULL:0").realize()
+      c1 = Tensor.zeros(500, device="NULL:1").realize()
+      c2 = Tensor.zeros(800, device="NULL:2").realize()
+      class _MockModel:
+        weights = {"w0": w0, "w1": w1, "w2": w2}
+        _cache_tensors = [c0, c1, c2]
+        slot_runners = ()
+      # 1. Fallback path (GlobalCounters.mem_used_per_device == 0 on NULL): must count weights + caches -> picks NULL:0!
+      with patch.dict(GlobalCounters.mem_used_per_device, {}, clear=True):
+        self.assertEqual(_pick_mmproj_device(_MockModel()), Device.canonicalize("NULL:0"))
+      # 2. Live VRAM path (GlobalCounters.mem_used_per_device populated): must pick lowest live allocated device -> NULL:2!
+      with patch.dict(GlobalCounters.mem_used_per_device, {Device.canonicalize("NULL:0"): 14_000, "NULL:1": 15_000, "NULL:2": 12_000}, clear=True):
+        self.assertEqual(_pick_mmproj_device(_MockModel()), "NULL:2")
+
 if __name__ == "__main__":
   unittest.main()

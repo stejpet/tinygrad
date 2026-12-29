@@ -247,9 +247,11 @@ def export_llm_jit(model:LLMRunner, fn:str, refs:dict[str, Any], *, arch:str="",
   return jit_save(jits, fn, metadata, refs=save_refs)
 
 def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, tuple[int, ...], int]], refs:dict[str, Any], *,
-                 shard:int=1, loras:list[tuple[pathlib.Path|str|Tensor, float]]|None=None) -> tuple[LLMRunner, int]:
+                 shard:int=1, loras:list[tuple[pathlib.Path|str|Tensor, float]]|None=None,
+                 meta:dict[str, str]|None=None) -> tuple[LLMRunner, int]:
   """Loads an exported LLMRunner JIT (supporting both legacy upstream and extended pipeline/MTP/parallel formats)."""
-  meta = nn.state.safe_load_metadata(str(fn))[2]["__metadata__"]
+  t_j0 = time.perf_counter()
+  if meta is None: meta = nn.state.safe_load_metadata(str(fn))[2]["__metadata__"]
   max_context, n_draft, shapes = ast.literal_eval(meta["llm"])
   ext = json.loads(meta["llm_ext"]) if "llm_ext" in meta else None
   cache_aliases = (ext.get("cache_aliases") or {}) if ext is not None else {}
@@ -279,6 +281,7 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
         caches[idx_c] = Tensor(UOp.from_buffer(pbuf.view(nb, int(off_b)), dt).reshape(shape))
   caches_final: list[Tensor] = [unwrap(c_t) for c_t in caches]
   caches = caches_final
+  t_caches = time.perf_counter()
   load_refs = {**refs, "caches": caches}
   weight_dict: dict[str, Tensor] = {}
   if ext is not None and ext.get("use_weight_refs"):
@@ -291,7 +294,9 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
     for k, (a, bt, sc) in lora_map.items():
       weight_dict[f"__lora__.{k}.a"], weight_dict[f"__lora__.{k}.bt"], weight_dict[f"__lora__.{k}.s"] = a, bt, sc
     load_refs["w"] = _weight_buffer_refs(weight_dict)
+  t_weights = time.perf_counter()
   jits = jit_load(str(fn), refs=load_refs)
+  t_ir = time.perf_counter()
   ple_entry = entries.get('per_layer_token_embd.weight')
   vocab_size = len(kv['tokenizer.ggml.tokens'])
 
@@ -514,7 +519,12 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
                        page_manager=page_manager, max_pages=max_pages, sync_slot_bt_fn=sync_fn,
                        batch_ple_writes=batch_ple_writes, prefill_chunk=prefill_chunk,
                        kv_cache_specs=slot_runners[0]._kv_cache_specs, set_mrope_fn=set_mrope_fn, vision_kernels=vision_kernels)
-  loaded_r.prelink_jits()
+  t_link0 = time.perf_counter()
+  n_linked = loaded_r.prelink_jits()
+  t_link1 = time.perf_counter()
+  if DEBUG >= 1:
+    print(f"jit load: {t_link1-t_j0:.2f}s (caches {t_caches-t_j0:.2f}s, weights {t_weights-t_caches:.2f}s, "
+          f"ir {t_ir-t_weights:.2f}s, prelink {t_link1-t_link0:.2f}s [{n_linked} jits])")
   return loaded_r, max_context
 
 from tinygrad.llm.serve import LLMServer
@@ -662,6 +672,33 @@ def parse_args(argv:list[str]|None=None, *, reexec:bool=True) -> argparse.Namesp
   if args.lora is None and cfg_lora is not None: args.lora = cfg_lora
   return args
 
+def _pick_mmproj_device(model:Any) -> str:
+  """Selects the model GPU with the lowest total allocated VRAM (weights + KV/state caches + JIT scratch)."""
+  w_vals = list(model.weights.values()) if isinstance(getattr(model, "weights", None), dict) and model.weights else nn.state.get_parameters(model)
+  first_dev = w_vals[0].device
+  if isinstance(first_dev, tuple): return first_dev[0]
+  model_devs: list[str] = []
+  dev_bytes: dict[str, int] = {}
+  seen_bufs: set[int] = set()
+  extra_ts = list(getattr(model, "_cache_tensors", None) or ())
+  for sr in getattr(model, "slot_runners", ()):
+    if sr is not model: extra_ts.extend(getattr(sr, "_cache_tensors", None) or ())
+  for t in (*w_vals, *extra_ts):
+    d = getattr(t, "device", None)
+    if isinstance(d, str) and not d.startswith(("DISK", "CPU", "PYTHON")):
+      cd = Device.canonicalize(d)
+      if cd not in model_devs: model_devs.append(cd)
+      sb = t.uop.storage_base
+      b = sb.buffer if sb.op is Ops.BUFFER else None
+      if b is not None:
+        b = getattr(b, "base", b)
+        if id(b) not in seen_bufs:
+          seen_bufs.add(id(b))
+          dev_bytes[cd] = dev_bytes.get(cd, 0) + b.nbytes
+  if len(model_devs) <= 1: return model_devs[0] if model_devs else first_dev
+  live_used = {d: GlobalCounters.mem_used_per_device.get(d, 0) for d in model_devs}
+  return min(model_devs, key=(lambda d: live_used[d]) if any(live_used.values()) else (lambda d: dev_bytes.get(d, 0)))
+
 def main():
   parser = build_arg_parser()
   args = parse_args()
@@ -690,9 +727,10 @@ def main():
     path = fetch(models.get(args.model, args.model))
     assert not (args.draft and path.is_dir()), "draft model is only supported with GGUF models"
     jit_pipe_n = 1
+    jmeta: dict[str, str]|None = None
     if args.jit:
-      jmeta_pre = nn.state.safe_load_metadata(args.jit)[2]["__metadata__"]
-      if "llm_ext" in jmeta_pre: jit_pipe_n = max(1, len(json.loads(jmeta_pre["llm_ext"]).get("pipe_splits") or ()))
+      jmeta = nn.state.safe_load_metadata(args.jit)[2]["__metadata__"]
+      if "llm_ext" in jmeta: jit_pipe_n = max(1, len(json.loads(jmeta["llm_ext"]).get("pipe_splits") or ()))
     n_devs = max(args.shard, len(args.pipeline) if isinstance(args.pipeline, tuple) else args.pipeline, jit_pipe_n)
     for i in range(n_devs): Tensor._next_counter(Device.canonicalize(f"{Device.DEFAULT}:{i}"), 0)[0].realize()
     refs: dict[str, Any] = dict(Tensor._device_seeds)
@@ -700,16 +738,13 @@ def main():
     is_pipe = isinstance(args.pipeline, tuple) or args.pipeline > 1
     if args.export or args.jit:
       ggufs = [gguf_parse(p) for p in files]
-      jit_uses_wrefs = False
-      if args.jit:
-        jmeta = nn.state.safe_load_metadata(args.jit)[2]["__metadata__"]
-        jit_uses_wrefs = bool("llm_ext" in jmeta and json.loads(jmeta["llm_ext"]).get("use_weight_refs"))
+      jit_uses_wrefs = bool(jmeta is not None and "llm_ext" in jmeta and json.loads(jmeta["llm_ext"]).get("use_weight_refs"))
       exp_uses_wrefs = bool(is_pipe or loras or (ggufs and ggufs[0][0].get("general.architecture") == "qwen4exp"))
       if args.shard == 1 and not (jit_uses_wrefs if args.jit else exp_uses_wrefs):
         refs |= {f"{p.name} {p.stat().st_size}":gguf_copy(entries) for p, (_, entries) in zip(files, ggufs)}
     if args.jit:
       kv, entries = ggufs[0]
-      model, args.max_context = load_llm_jit(args.jit, kv, entries, refs, shard=args.shard, loras=loras or None)
+      model, args.max_context = load_llm_jit(args.jit, kv, entries, refs, shard=args.shard, loras=loras or None, meta=jmeta)
     elif path.is_dir(): model, kv = Transformer.from_hf(path, args.max_context, shard=args.shard)
     else:
       draft = ggufs[1] if args.draft else None
@@ -759,20 +794,7 @@ def main():
   if args.mmproj:
     from tinygrad.llm.mmproj import Qwen3VLVisionEncoder
     mm_st = time.perf_counter()
-    w_vals = list(model.weights.values()) if isinstance(getattr(model, "weights", None), dict) and model.weights else nn.state.get_parameters(model)
-    first_dev = w_vals[0].device
-    if isinstance(first_dev, tuple):
-      mm_dev = first_dev[0]
-    else:
-      dev_bytes: dict[str, int] = {}
-      seen_bufs: set[int] = set()
-      for w in w_vals:
-        if isinstance(w.device, str) and not w.device.startswith("DISK"):
-          b = w.uop.base.buffer if w.uop.base.op is Ops.BUFFER else None
-          if b is not None and id(b) not in seen_bufs:
-            seen_bufs.add(id(b))
-            dev_bytes[w.device] = dev_bytes.get(w.device, 0) + b.nbytes
-      mm_dev = min(dev_bytes, key=dev_bytes.__getitem__) if len(dev_bytes) > 1 else first_dev
+    mm_dev = _pick_mmproj_device(model)
     if args.jit and not getattr(model.slot_runners[0], "_embed_toks_jits", None) and getattr(model.slot_runners[0], "_embed_toks_fn", None) is None:
       print("warning: --jit file was exported without --mmproj; re-export with --mmproj to enable image requests!", file=sys.stderr)
     mmproj = Qwen3VLVisionEncoder.from_gguf(args.mmproj, device=mm_dev,

@@ -1034,22 +1034,41 @@ class LLMRunner:
     self.is_sharded: bool = any(isinstance(w.device, tuple) for w in weights.values()) or (
       self._slot_runners is not None and any(getattr(sr, "is_sharded", False) for sr in self._slot_runners))
     self.prefill_chunk: int = int(prefill_chunk) if prefill_chunk is not None else (256 if self.is_sharded else 512)
-    # Share anonymous prefill scratch allocations across all prefill buckets (cs > 1) and across all slot runners.
-    # For overlapped pipeline microbatches, keep each concurrent microbatch index s isolated in its own pool while sharing across slot runners.
+    # Share anonymous scratch allocations across all mutually-exclusive JITs (prefill, decode, multimodal, MTP, static batch)
+    # and across all slot runners. Overlapped pipeline microbatches keep each concurrent microbatch index s isolated in its own pool.
     self._prefill_scratch_pool: dict = {}
     self._pipe_stage_scratch_pools: dict[int, dict] = {0: self._prefill_scratch_pool}
+    self._embed_toks_scratch_pool: dict = {}
+    def _bind_pool(j:Any, pool:dict) -> None:
+      if isinstance(j, _TinyJit): j._scratch_pool = pool
+    def _bind_mtp_pool(bundle:MTPBundle|BatchMTPBundle|None, pool:dict) -> None:
+      if bundle is None: return
+      for grp in (bundle.verify_jits, getattr(bundle, "draft3_jits", None) or {}, bundle.draft2_jits or {}, bundle.draft_jits,
+                  getattr(bundle, "draft3_full_jits", None) or {}, bundle.draft2_full_jits or {}, bundle.draft_full_jits or {},
+                  getattr(bundle, "rollback_jits", None) or {}, getattr(bundle, "sync_pending_jits", None) or {}):
+        for j in grp.values(): _bind_pool(j, pool)
+      _bind_pool(bundle.draft_chain_jit, pool)
+      _bind_pool(bundle.draft_chain_full_jit, pool)
     targets = self._slot_runners if self._slot_runners is not None else [self]
     for sr in targets:
       sr._prefill_scratch_pool = self._prefill_scratch_pool
       sr._pipe_stage_scratch_pools = self._pipe_stage_scratch_pools
-      for cs, j in sr.jits.items():
-        if cs > 1: j._scratch_pool = self._prefill_scratch_pool
+      sr._embed_toks_scratch_pool = self._embed_toks_scratch_pool
+      for j in sr.jits.values(): _bind_pool(j, self._prefill_scratch_pool)
       for mb_list in sr._pipe_stage_jits.values():
         for s, st_jits in enumerate(mb_list):
           sp = sr._pipe_scratch_pool(s)
-          for sj in st_jits: sj._scratch_pool = sp
+          for sj in st_jits: _bind_pool(sj, sp)
       for pj_list in sr._pipe_jits.values():
-        for s, pj in enumerate(pj_list): pj._scratch_pool = sr._pipe_scratch_pool(s)
+        for s, pj in enumerate(pj_list): _bind_pool(pj, sr._pipe_scratch_pool(s))
+      for j in sr._embd_step_jits.values(): _bind_pool(j, self._prefill_scratch_pool)
+      for es0_list in sr._embd_stage0_jits.values():
+        for s, es0 in enumerate(es0_list): _bind_pool(es0, sr._pipe_scratch_pool(s))
+      for j in sr._embed_toks_jits.values(): _bind_pool(j, self._embed_toks_scratch_pool)
+      _bind_mtp_pool(sr.mtp, self._prefill_scratch_pool)
+    for j in self.static_batch_jits.values(): _bind_pool(j, self._prefill_scratch_pool)
+    for j in self.batch_decode_jits.values(): _bind_pool(j, self._prefill_scratch_pool)
+    _bind_mtp_pool(self.batch_mtp, self._prefill_scratch_pool)
 
   @property
   def slot_runners(self) -> list[LLMRunner]:
@@ -1203,13 +1222,17 @@ class LLMRunner:
     if cs not in self._embd_stage0_jits:
       assert self._embd_stage0_fxn is not None
       n_slots = min(self._pipe_stages, 3)
-      self._embd_stage0_jits[cs] = [TinyJit(self._embd_stage0_fxn) for _ in range(n_slots)]
+      es0_list = [TinyJit(self._embd_stage0_fxn) for _ in range(n_slots)]
+      for s, es0 in enumerate(es0_list): es0._scratch_pool = self._pipe_scratch_pool(s)
+      self._embd_stage0_jits[cs] = es0_list
     return self._embd_stage0_jits[cs]
 
   def _get_embd_step_jit(self, cs:int) -> _TinyJit:
     if cs not in self._embd_step_jits:
       assert self._embd_step_fxn is not None
-      self._embd_step_jits[cs] = TinyJit(self._embd_step_fxn)
+      j = TinyJit(self._embd_step_fxn)
+      j._scratch_pool = self._prefill_scratch_pool
+      self._embd_step_jits[cs] = j
     return self._embd_step_jits[cs]
 
   def _build_chunk_x0(self, tokens:list[int], start:int, n_toks:int, cs:int,
@@ -2036,45 +2059,58 @@ class LLMRunner:
       self._checkpoints.clear()
     self._sync_pipe_stage_clones(stage_slots)
 
-  def prelink_jits(self) -> int:
-    """Pre-links all captured JITs across all slots largest-bucket-first (0 extra VRAM via shared scratch pools, 0 first-call stall)."""
+  def prelink_jits(self, *, eager_all:bool=False) -> int:
+    """Pre-links hot captured JITs largest-bucket-first (0 extra VRAM via shared scratch pools, fast --jit startup).
+    Cold JITs (CJK *_full fallbacks, multimodal embd_*, slots >= 2, and B>=3 static batch) stay lazy-linked on first use
+    and still reuse the already-allocated peak scratch pools unless `eager_all=True`."""
     linked = 0
-    for sr in self.slot_runners:
-      for cs in sorted(sr.jits, reverse=True):
-        if _prelink_jit(sr.jits[cs]): linked += 1
-      for cs in sorted(sr._pipe_stage_jits, reverse=True):
-        for st_jits in sr._pipe_stage_jits[cs]:
-          for sj in st_jits:
-            if _prelink_jit(sj): linked += 1
-      for cs in sorted(sr._pipe_jits, reverse=True):
-        for pj in sr._pipe_jits[cs]:
-          if _prelink_jit(pj): linked += 1
-      for cs in sorted(sr._embed_toks_jits, reverse=True):
-        if _prelink_jit(sr._embed_toks_jits[cs]): linked += 1
-      for cs in sorted(sr._embd_step_jits, reverse=True):
-        if _prelink_jit(sr._embd_step_jits[cs]): linked += 1
-      for cs in sorted(sr._embd_stage0_jits, reverse=True):
-        for es0 in sr._embd_stage0_jits[cs]:
-          if _prelink_jit(es0): linked += 1
+    hot_srs = self.slot_runners if eager_all else self.slot_runners[:2]
+    # Link largest prefill/pipe buckets FIRST so shared scratch pools allocate at peak size once.
+    all_cs = sorted({cs for sr in hot_srs for cs in (*sr._pipe_stage_jits, *sr._pipe_jits, *sr.jits)}, reverse=True)
+    for cs in all_cs:
+      for sr in hot_srs:
+        if cs in sr._pipe_stage_jits:
+          for st_jits in sr._pipe_stage_jits[cs]:
+            for sj in st_jits:
+              if _prelink_jit(sj): linked += 1
+        if cs in sr._pipe_jits:
+          for pj in sr._pipe_jits[cs]:
+            if _prelink_jit(pj): linked += 1
+        if cs in sr.jits:
+          if _prelink_jit(sr.jits[cs]): linked += 1
+    for sr in hot_srs:
+      if eager_all:
+        for cs in sorted(sr._embed_toks_jits, reverse=True):
+          if _prelink_jit(sr._embed_toks_jits[cs]): linked += 1
+        for cs in sorted(sr._embd_step_jits, reverse=True):
+          if _prelink_jit(sr._embd_step_jits[cs]): linked += 1
+        for cs in sorted(sr._embd_stage0_jits, reverse=True):
+          for es0 in sr._embd_stage0_jits[cs]:
+            if _prelink_jit(es0): linked += 1
       if sr.mtp is not None:
-        for grp in (sr.mtp.verify_jits, sr.mtp.draft3_jits or {}, sr.mtp.draft2_jits or {}, sr.mtp.draft_jits,
-                    sr.mtp.draft3_full_jits or {}, sr.mtp.draft2_full_jits or {}, sr.mtp.draft_full_jits or {},
-                    sr.mtp.rollback_jits, sr.mtp.sync_pending_jits):
+        mtp_grps = (sr.mtp.verify_jits, sr.mtp.draft3_jits or {}, sr.mtp.draft2_jits or {}, sr.mtp.draft_jits,
+                    sr.mtp.rollback_jits, sr.mtp.sync_pending_jits)
+        if eager_all:
+          mtp_grps = (*mtp_grps, sr.mtp.draft3_full_jits or {}, sr.mtp.draft2_full_jits or {}, sr.mtp.draft_full_jits or {})
+        for grp in mtp_grps:
           for j in grp.values():
             if _prelink_jit(j): linked += 1
-        if sr.mtp.draft_chain_jit is not None and _prelink_jit(sr.mtp.draft_chain_jit): linked += 1
-        if sr.mtp.draft_chain_full_jit is not None and _prelink_jit(sr.mtp.draft_chain_full_jit): linked += 1
-    for b in sorted(self.static_batch_jits, reverse=True):
-      if _prelink_jit(self.static_batch_jits[b]): linked += 1
+        if (eager_all or not sr.mtp.draft2_jits) and sr.mtp.draft_chain_jit is not None and _prelink_jit(sr.mtp.draft_chain_jit): linked += 1
+        if eager_all and sr.mtp.draft_chain_full_jit is not None and _prelink_jit(sr.mtp.draft_chain_full_jit): linked += 1
+    if eager_all or self.batch_mtp is None:
+      for b in sorted(self.static_batch_jits, reverse=True):
+        if _prelink_jit(self.static_batch_jits[b]): linked += 1
     for bj in self.batch_decode_jits.values():
       if _prelink_jit(bj): linked += 1
     if self.batch_mtp is not None:
-      for grp in (self.batch_mtp.verify_jits, self.batch_mtp.draft2_jits or {}, self.batch_mtp.draft_jits,
-                  self.batch_mtp.draft2_full_jits or {}, self.batch_mtp.draft_full_jits or {}):
+      bmtp_grps = (self.batch_mtp.verify_jits, self.batch_mtp.draft2_jits or {}, self.batch_mtp.draft_jits)
+      if eager_all:
+        bmtp_grps = (*bmtp_grps, self.batch_mtp.draft2_full_jits or {}, self.batch_mtp.draft_full_jits or {})
+      for grp in bmtp_grps:
         for j in grp.values():
           if _prelink_jit(j): linked += 1
-      if self.batch_mtp.draft_chain_jit is not None and _prelink_jit(self.batch_mtp.draft_chain_jit): linked += 1
-      if self.batch_mtp.draft_chain_full_jit is not None and _prelink_jit(self.batch_mtp.draft_chain_full_jit): linked += 1
+      if (eager_all or not self.batch_mtp.draft2_jits) and self.batch_mtp.draft_chain_jit is not None and _prelink_jit(self.batch_mtp.draft_chain_jit): linked += 1
+      if eager_all and self.batch_mtp.draft_chain_full_jit is not None and _prelink_jit(self.batch_mtp.draft_chain_full_jit): linked += 1
     return linked
 
   def warmup(self, prefill:int=1):
@@ -2239,7 +2275,9 @@ class LLMRunner:
       for cs in reversed(warm_cs):
         v_t = UOp.variable("toks", 1, cs)
         if cs not in sr0._embed_toks_jits:
-          sr0._embed_toks_jits[cs] = TinyJit(lambda t_in, vt, _fn=sr0._embed_toks_fn: _fn(t_in, vt))
+          et_j = TinyJit(lambda t_in, vt, _fn=sr0._embed_toks_fn: _fn(t_in, vt))
+          et_j._scratch_pool = sr0._embed_toks_scratch_pool
+          sr0._embed_toks_jits[cs] = et_j
         et_jit = sr0._embed_toks_jits[cs]
         es_jit = sr0._get_embd_step_jit(cs)
         x0 = Tensor.zeros(1, cs, embd_dim, dtype=dtypes.float32).realize()
