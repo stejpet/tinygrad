@@ -854,5 +854,87 @@ class TestQwen4RamCacheNullGfx900(unittest.TestCase):
       self.assertEqual((n2, src2), (len(SYS), "RAM"))
       self.assertEqual(sr0._cached_tokens, SYS)
 
+  def test_active_decode_preemption_offloads_to_ram_and_resumes_bit_exact(self):
+    # Two concurrent requests fit at admission (2+2=4 pages of 6), then both grow during decode
+    # until 4+4=8 > 6 pages. The newer active slot must be preempted to host RAM, the older slot
+    # finishes, and the preempted slot restores from RAM with zero re-prefill and bit-exact tokens.
+    with Context(DEV="CPU"):
+      ids_a = [10 + (i % 30) for i in range(28)]
+      ids_b = [50 + (i % 30) for i in range(28)]
+
+      # Solo bit-exact baselines
+      r_ref, _, _, _, _, _ = _make_paged_stateful_cpu_runner(
+        n_slots=2, num_pages=16, page_size=16, max_pages=16, max_context=256, chunk_sizes=(16,))
+      ad_ref = RunnerAdapter(r_ref, ram_cache_bytes=0)
+      sched_ref = Scheduler(ad_ref, prefill_chunk=16)
+      ref_a = SchedulerRequest(ids_a, max_tokens=24)
+      sched_ref.submit(ref_a)
+      while not sched_ref.idle: sched_ref.step()
+      ref_b = SchedulerRequest(ids_b, max_tokens=24)
+      sched_ref.submit(ref_b)
+      while not sched_ref.idle: sched_ref.step()
+
+      # Tight 6-page (96-tok) pool forces mid-decode preemption when both active slots grow past 32 tokens
+      runner, pm, _, _, _, _ = _make_paged_stateful_cpu_runner(
+        n_slots=2, num_pages=6, page_size=16, max_pages=6, max_context=96, chunk_sizes=(16,))
+      ad = RunnerAdapter(runner, ram_cache_bytes=4 * 1024 * 1024)
+      sched = Scheduler(ad, prefill_chunk=16)
+      req_a = SchedulerRequest(ids_a, max_tokens=24)
+      req_b = SchedulerRequest(ids_b, max_tokens=24)
+      req_a.cached_tokens, req_a.cache_source = 0, "miss"
+      req_b.cached_tokens, req_b.cache_source = 0, "miss"
+      sched.submit(req_a)
+      sched.submit(req_b)
+      steps = 0
+      while not sched.idle and steps < 250:
+        sched.step()
+        steps += 1
+      self.assertTrue(sched.idle)
+      self.assertIsNone(req_a.error)
+      self.assertIsNone(req_b.error)
+      self.assertEqual(req_a.generated, ref_a.generated)
+      self.assertEqual(req_b.generated, ref_b.generated)
+      self.assertGreaterEqual(ad.preemptions, 1)
+      self.assertGreaterEqual(ad.ram_cache_hits, 1)
+      # Resuming from RAM must preserve original prompt cached_tokens (<= len(ids_b))
+      self.assertLessEqual(req_b.cached_tokens, len(ids_b))
+
+  def test_active_decode_preemption_without_ram_cache_replays_bit_exact(self):
+    # Even with RAM cache disabled (or oversize entry), mid-decode preemption must pause the newer
+    # active slot, let the older finish, and cleanly replay + resume with zero duplicate tokens.
+    with Context(DEV="CPU"):
+      ids_a = [15 + (i % 25) for i in range(28)]
+      ids_b = [65 + (i % 25) for i in range(28)]
+
+      r_ref, _, _, _, _, _ = _make_paged_stateful_cpu_runner(
+        n_slots=2, num_pages=16, page_size=16, max_pages=16, max_context=256, chunk_sizes=(16,))
+      ad_ref = RunnerAdapter(r_ref, ram_cache_bytes=0)
+      sched_ref = Scheduler(ad_ref, prefill_chunk=16)
+      ref_a = SchedulerRequest(ids_a, max_tokens=24)
+      sched_ref.submit(ref_a)
+      while not sched_ref.idle: sched_ref.step()
+      ref_b = SchedulerRequest(ids_b, max_tokens=24)
+      sched_ref.submit(ref_b)
+      while not sched_ref.idle: sched_ref.step()
+
+      runner, _, _, _, _, _ = _make_paged_stateful_cpu_runner(
+        n_slots=2, num_pages=6, page_size=16, max_pages=6, max_context=96, chunk_sizes=(16,))
+      ad = RunnerAdapter(runner, ram_cache_bytes=0)
+      sched = Scheduler(ad, prefill_chunk=16)
+      req_a = SchedulerRequest(ids_a, max_tokens=24)
+      req_b = SchedulerRequest(ids_b, max_tokens=24)
+      sched.submit(req_a)
+      sched.submit(req_b)
+      steps = 0
+      while not sched.idle and steps < 250:
+        sched.step()
+        steps += 1
+      self.assertTrue(sched.idle)
+      self.assertIsNone(req_a.error)
+      self.assertIsNone(req_b.error)
+      self.assertEqual(req_a.generated, ref_a.generated)
+      self.assertEqual(req_b.generated, ref_b.generated)
+      self.assertGreaterEqual(ad.preemptions, 1)
+
 if __name__ == "__main__":
   unittest.main()

@@ -201,6 +201,17 @@ class Scheduler:
         do_prefill = True
         self._decode_burst_count = 0
 
+    cap_fn = getattr(self.adapter, "prepare_step_capacity", None)
+    def _apply_preemptions(preempted:list[Request], *extra_lists:list[Request]) -> None:
+      if not preempted: return
+      for v in preempted:
+        v._owned = False
+        if v in self.filling: self.filling.remove(v)
+        if v in self.decoding: self.decoding.remove(v)
+        for lst in extra_lists:
+          if v in lst: lst.remove(v)
+      self.pending = [*reversed(preempted), *self.pending]
+
     prefill_tokens = 0
     if do_prefill and self.filling:
       req = self.filling.pop(fill_idx)
@@ -214,42 +225,57 @@ class Scheduler:
       if pb_fn is not None:
         if (b_end := pb_fn(req)) is not None and req.n < b_end < end:
           end = b_end
-      start_n = req.n
-      if self._on_prefill_start is not None: self._on_prefill_start(req)
-      prog_cb = (lambda pos, r=req: self._on_prefill_progress(r, pos)) if self._on_prefill_progress is not None else None
-      try:
-        if can_preempt:
-          pf_kw: dict[str, Any] = {"replay": bool(req.generated),
-                                   "should_yield": lambda: req.disconnected() or not self.waiting.empty() or (self._external_waiting is not None and self._external_waiting())}
-          if prog_cb is not None: pf_kw["on_progress"] = prog_cb
-          result = self.adapter.prefill(req, end, **pf_kw)
-        elif prog_cb is not None and bool(getattr(self.adapter, "supports_preemptible_prefill", False)):
-          result = self.adapter.prefill(req, end, replay=bool(req.generated), on_progress=prog_cb)
-        else:
-          result = self.adapter.prefill(req, end, replay=bool(req.generated))
-      except Exception as e:
-        self._finish(req, keep=False, error=e)
-      else:
-        bad_n = (not (start_n < result.n <= end)) if can_preempt else (result.n != end)
-        if bad_n:
-          self._finish(req, keep=False, error=RuntimeError(f"prefill advanced to {result.n}, expected {end}"))
-        else:
-          prefill_tokens = result.n - start_n
-          req.n = result.n
-          if req.max_tokens == 0:
-            if result.n == target: self._finish(req, keep=True, reason="length")
-            else: self.filling.append(req)
+      req_preempted = False
+      if cap_fn is not None:
+        pre_p = cap_fn([req], {req: end}, [*self.decoding, *self.filling, req])
+        if pre_p:
+          _apply_preemptions(pre_p, decode_rows)
+          changed = True
+          req_preempted = req in pre_p
+      if req_preempted:
+        req = None  # type: ignore[assignment]
+      if req is not None:
+        start_n = req.n
+        if self._on_prefill_start is not None: self._on_prefill_start(req)
+        prog_cb = (lambda pos, r=req: self._on_prefill_progress(r, pos)) if self._on_prefill_progress is not None else None
+        try:
+          if can_preempt:
+            pf_kw: dict[str, Any] = {"replay": bool(req.generated),
+                                     "should_yield": lambda: req.disconnected() or not self.waiting.empty() or (self._external_waiting is not None and self._external_waiting())}
+            if prog_cb is not None: pf_kw["on_progress"] = prog_cb
+            result = self.adapter.prefill(req, end, **pf_kw)
+          elif prog_cb is not None and bool(getattr(self.adapter, "supports_preemptible_prefill", False)):
+            result = self.adapter.prefill(req, end, replay=bool(req.generated), on_progress=prog_cb)
           else:
-            self._emit(req, result.tokens)
-            if not req.done:
-              if result.n == target: self.decoding.append(req)
+            result = self.adapter.prefill(req, end, replay=bool(req.generated))
+        except Exception as e:
+          self._finish(req, keep=False, error=e)
+        else:
+          bad_n = (not (start_n < result.n <= end)) if can_preempt else (result.n != end)
+          if bad_n:
+            self._finish(req, keep=False, error=RuntimeError(f"prefill advanced to {result.n}, expected {end}"))
+          else:
+            prefill_tokens = result.n - start_n
+            req.n = result.n
+            if req.max_tokens == 0:
+              if result.n == target: self._finish(req, keep=True, reason="length")
               else: self.filling.append(req)
-      changed = True
+            else:
+              self._emit(req, result.tokens)
+              if not req.done:
+                if result.n == target: self.decoding.append(req)
+                else: self.filling.append(req)
+        changed = True
 
     if prefill_tokens > 0: changed |= self._cancel_disconnected()
     self.decoding = [r for r in self.decoding if not r.done]
     rows = [r for r in decode_rows if not r.done] if do_decode else []
     decode_count = 0
+    if rows and cap_fn is not None:
+      pre_d = cap_fn(rows, {r: r.n + 4 for r in rows}, [*self.decoding, *self.filling])
+      if pre_d:
+        _apply_preemptions(pre_d, rows)
+        changed = True
     if rows:
       try: results = self.adapter.decode(rows)
       except Exception as e:

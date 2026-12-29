@@ -2734,6 +2734,7 @@ class RunnerAdapter:
     self._slot_mtp_valid: list[bool] = [sr.mtp is not None for sr in runner.slot_runners]
     self._slot_mtp_pos: list[int] = [0] * runner.n_slots
     self.mtp_slot_swaps: int = 0
+    self.preemptions: int = 0
     self.mtp_rearms: int = 0
     mtp_adaptive = bool(MTP_ADAPTIVE.value) and not bool(getenv("MTP_FIXED", 0))
     self._batch2_mtp_ctrl: _JointAdaptiveMTP|None = (
@@ -2972,8 +2973,9 @@ class RunnerAdapter:
     lease.cached_tokens = ram_n
     lease.cache_source = "RAM"
     req.n = ram_n
-    if hasattr(req, "cached_tokens"): req.cached_tokens = ram_n
-    if hasattr(req, "cache_source"): req.cache_source = "RAM"
+    if not req.generated:
+      if hasattr(req, "cached_tokens"): req.cached_tokens = ram_n
+      if hasattr(req, "cache_source"): req.cache_source = "RAM"
     return True
 
   def _find_best_slot(self, req:SchedulerRequest) -> tuple[int, int, list[list[memoryview]]|None]:
@@ -3027,7 +3029,7 @@ class RunnerAdapter:
       sr = self.runner.slot_runners[slot]
       dst_pages: list[int] = []
       if pm is not None:
-        req_pages = pm.logical_pages_for_tokens(max(target, 1))
+        req_pages = pm.logical_pages_for_tokens(max(min(target + (1 if req.generated else 0), self.max_context), 1))
         reserved = self._reserved_active_pages()
         if pm.num_free_pages - reserved + self._reclaimable_free_slot_pages() < req_pages + watermark:
           return False
@@ -3064,16 +3066,17 @@ class RunnerAdapter:
       req.n = ram_n
       req.state = _SlotLease(slot=slot, cached_tokens=ram_n, cache_source="RAM", base_checkpoints=0,
                              mtp_ready=mtp_ready, mtp_ctrl=mtp_ctrl, mtp_vocab_win=mtp_vocab_win)
-      if hasattr(req, "cached_tokens"): req.cached_tokens = ram_n
-      if hasattr(req, "cache_source"): req.cache_source = "RAM"
-      if hasattr(req, "_attach_t"): req._attach_t = attach_t0
+      if not req.generated:
+        if hasattr(req, "cached_tokens"): req.cached_tokens = ram_n
+        if hasattr(req, "cache_source"): req.cache_source = "RAM"
+        if hasattr(req, "_attach_t"): req._attach_t = attach_t0
       return True
 
     slot, best_n, snap = gpu_slot, gpu_n, gpu_snap
     sr = self.runner.slot_runners[slot]
     if pm is not None:
       cur_tbl = pm.get_block_table(slot)
-      req_pages = pm.logical_pages_for_tokens(max(target, 1))
+      req_pages = pm.logical_pages_for_tokens(max(min(target + (1 if req.generated else 0), self.max_context), 1))
       reserved = self._reserved_active_pages()
       if best_n == 0:
         if pm.num_free_pages - reserved + self._reclaimable_free_slot_pages() < req_pages + watermark:
@@ -3122,9 +3125,10 @@ class RunnerAdapter:
     req.n = best_n
     req.state = _SlotLease(slot=slot, cached_tokens=best_n, cache_source=cache_source, base_checkpoints=len(sr._checkpoints),
                            mtp_ready=mtp_ready, mtp_ctrl=mtp_ctrl, mtp_vocab_win=mtp_vocab_win)
-    if hasattr(req, "cached_tokens"): req.cached_tokens = best_n
-    if hasattr(req, "cache_source"): req.cache_source = cache_source
-    if hasattr(req, "_attach_t"): req._attach_t = attach_t0
+    if not req.generated:
+      if hasattr(req, "cached_tokens"): req.cached_tokens = best_n
+      if hasattr(req, "cache_source"): req.cache_source = cache_source
+      if hasattr(req, "_attach_t"): req._attach_t = attach_t0
     return True
 
   @staticmethod
@@ -3208,6 +3212,76 @@ class RunnerAdapter:
     lease.mtp_prev_toks = []
     self.mtp_slot_swaps += 1
     return True
+
+  def preempt(self, req:SchedulerRequest) -> bool:
+    """Pauses an active request, offloads its KV+recurrent state to host RAM (if enabled), frees its VRAM pages & slot."""
+    if req.state is None: return False
+    lease: _SlotLease = req.state
+    slot = lease.slot
+    if slot not in self.active: return False
+    sr = self.runner.slot_runners[slot]
+    pm = self.runner.page_manager
+    committed_len = min(len(req.history), req.n)
+    if lease.mtp_steps > 0 and lease.mtp_ready and sr.mtp is not None:
+      sync_need = lease.mtp_last_pos + max(lease.mtp_prev_acc, lease.mtp_last_depth) + 2
+      can_sync = (pm is None or pm.logical_pages_for_tokens(sync_need) <= len(pm.get_block_table(slot)) + pm.num_free_pages)
+      if can_sync:
+        emitted_from_step = max(0, len(req.history) - (lease.mtp_last_pos + 1))
+        keep_acc = sr.sync_mtp_on_exit(lease.mtp_last_pos, lease.mtp_last_depth, lease.mtp_prev_acc,
+                                       lease.mtp_prev_toks, emitted_from_step, temperature=req.temperature)
+        committed_len = min(len(req.history), lease.mtp_last_pos + keep_acc + 1)
+      else:
+        sr._flush_mtp_rollback()
+        self._slot_mtp_valid[slot] = False
+    if committed_len > 0:
+      committed = list(req.history[:committed_len])
+      sr._cached_tokens = committed
+      sr._cached_media = ()
+      if sr.recurrent: sr._save_checkpoint(committed)
+      self._offload_slot_to_ram(slot)
+    if pm is not None: pm.free_slot(slot)
+    sr._cached_tokens = []
+    sr._cached_media = ()
+    sr._checkpoints.clear()
+    sr._ring_hwm = 0
+    sr._mtp_rec_slot = 0
+    self._slot_mtp_valid[slot] = (sr.mtp is not None)
+    self._slot_mtp_pos[slot] = 0
+    self.active.pop(slot, None)
+    if slot not in self.free_slots: self.free_slots.append(slot)
+    req.state = None
+    req.n = 0
+    self.preemptions += 1
+    return True
+
+  def prepare_step_capacity(self, step_reqs:list[SchedulerRequest], target_pos:dict[SchedulerRequest, int],
+                            active_order:list[SchedulerRequest]) -> list[SchedulerRequest]:
+    """Ensures enough free KV pages for `step_reqs`: evicts idle cached slots first, then LIFO-preempts active slots to RAM."""
+    pm = self.runner.page_manager
+    if pm is None or not step_reqs: return []
+    def _need_pages(reqs_list:list[SchedulerRequest]) -> int:
+      tot = 0
+      for r in reqs_list:
+        if r.state is None: continue
+        end_p = min(max(target_pos.get(r, r.n + 1), 1), self.max_context)
+        need_tot = pm.logical_pages_for_tokens(end_p)
+        cur = len(pm.get_block_table(r.state.slot))
+        if need_tot > cur: tot += need_tot - cur
+      return tot
+    need = _need_pages(step_reqs)
+    if need <= pm.num_free_pages: return []
+    self._evict_idle_pages(-1, need, watermark=0)
+    if need <= pm.num_free_pages: return []
+    candidates = [r for r in active_order if r.state is not None and not r.done]
+    surviving = list(step_reqs)
+    preempted: list[SchedulerRequest] = []
+    # Never preempt the last active request so forward progress is always guaranteed.
+    while len(candidates) > 1 and pm.num_free_pages < _need_pages(surviving):
+      victim = candidates.pop()
+      if self.preempt(victim):
+        preempted.append(victim)
+        if victim in surviving: surviving.remove(victim)
+    return preempted
 
   def decode(self, reqs:list[SchedulerRequest]) -> list[StepResult]:
     if (pm := self.runner.page_manager) is not None:

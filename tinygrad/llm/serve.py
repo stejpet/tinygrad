@@ -1051,6 +1051,8 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
         mb_u = adapter.ram_cache.total_bytes / (1024 * 1024)
         mb_t = adapter.ram_cache.max_bytes / (1024 * 1024)
         parts.append(f"ram: {mb_u:.0f}/{mb_t:.0f} MB ({adapter.ram_cache.num_entries})")
+      if getattr(adapter, "preemptions", 0) > 0:
+        parts.append(f"preempts: {adapter.preemptions}")
       return colored("  [live] " + "  |  ".join(parts), "BLACK")
 
     live = _LiveLog(footer_fn=_live_footer)
@@ -1059,7 +1061,9 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       if req.state is not None and hasattr(req.state, "slot"):
         meta.slot = req.state.slot
         if meta.attach_t is None: meta.attach_t = req._attach_t if req._attach_t is not None else now
-      return f"[slot {meta.slot}] " if meta.slot is not None else ""
+      elif not req.done and meta.attach_t is not None:
+        meta.slot = None
+      return f"[slot {meta.slot}] " if meta.slot is not None else ("[paused] " if (not req.done and meta.attach_t is not None) else "")
 
     def _format_req_line(req:Request, meta:_ParallelReqMeta, now:float, done:bool=False) -> str:
       slot_s = _sync_slot(req, meta, now)
@@ -1067,6 +1071,8 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       new_in = len(req.ids) - cached
       cache_s = _format_cache_hit(cached, len(req.ids), req.cache_source)
       head = f"{req.log_prefix}{slot_s}in:{colored(f'{cached:5d}', 'green')} +{new_in:5d}  {colored('--', 'BLACK')}  {cache_s}  {colored('--', 'BLACK')}  "
+      if not done and req.state is None and meta.attach_t is not None:
+        return head + colored(f"paused (waiting for KV, out:{len(req.generated)})...", "yellow")
       if meta.pt is None and not done:
         pf_done = max(0, req.n - cached)
         prog = f"prefilling {pf_done}/{new_in}..." if pf_done > 0 and new_in > 0 else "prefilling..."
@@ -1162,7 +1168,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
           tracked.pop(req, None)
           live.finish(req, _format_req_line(req, meta, now, done=True))
           if req.error is not None: traceback.print_exception(type(req.error), req.error, req.error.__traceback__)
-        elif live.tty and meta.slot is not None and (just_prefilled or now - meta.last_live_t >= 0.25):
+        elif live.tty and (meta.slot is not None or meta.attach_t is not None) and (just_prefilled or now - meta.last_live_t >= 0.25):
           meta.last_live_t = now
           live.update(req, _format_req_line(req, meta, now, done=False))
       for i in range(self.n_slots): self._slot_busy[i] = i in busy
