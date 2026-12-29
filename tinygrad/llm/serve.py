@@ -997,7 +997,8 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
                else RunnerAdapter(self.model, ram_cache_bytes=self.cache_ram_bytes,
                                   disk_cache_dir=self.cache_dir, disk_cache_bytes=self.cache_disk_bytes,
                                   disk_cache_ttl_days=self.cache_disk_ttl_days,
-                                  model_path=self.model_path, lora_specs=self.lora_specs))
+                                  model_path=self.model_path, lora_specs=self.lora_specs,
+                                  reserve_slot0_for_media=(self.mmproj is not None)))
     self._adapter = adapter
     if getattr(adapter, "disk_store", None) is not None and getattr(adapter, "disk_preload_summary", None) is not None:
       loaded, matching, loaded_bytes, pruned = adapter.disk_preload_summary
@@ -1039,7 +1040,6 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
                   else getattr(adapter, "decode_burst", None)))
     tracked: dict[Request, _ParallelReqMeta] = {}
     media_queue: list[Request] = []
-    deferred_text: list[Request] = []
     shutting_down = False
     def _live_footer() -> str:
       parts = [f"slots: {len(adapter.active)}/{self.n_slots}"]
@@ -1051,6 +1051,11 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
         mb_u = adapter.ram_cache.total_bytes / (1024 * 1024)
         mb_t = adapter.ram_cache.max_bytes / (1024 * 1024)
         parts.append(f"ram: {mb_u:.0f}/{mb_t:.0f} MB ({adapter.ram_cache.num_entries})")
+      if media_queue or sched.pending:
+        q_parts = []
+        if sched.pending: q_parts.append(f"{len(sched.pending)} text")
+        if media_queue: q_parts.append(f"{len(media_queue)} media")
+        parts.append(f"queued: {', '.join(q_parts)}")
       if getattr(adapter, "preemptions", 0) > 0:
         parts.append(f"preempts: {adapter.preemptions}")
       return colored("  [live] " + "  |  ".join(parts), "BLACK")
@@ -1118,13 +1123,27 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       if req.image_specs:
         media_queue.append(req)
         return
-      if media_queue:
-        deferred_text.append(req)
-        return
       meta = _ParallelReqMeta(st=time.perf_counter(), stop_dec=self.tok.stream_decoder() if req.stop else None,
                               max_stop=max((len(s) for s in req.stop), default=0))
       tracked[req] = meta
       sched.submit(req)
+
+    def _prune_media_queue() -> None:
+      if not media_queue: return
+      kept: list[Request] = []
+      for r in media_queue:
+        if r.disconnected():
+          live.emit(r.log_prefix + f"{colored('cancelled while queued', 'red')}\n")
+          r.out.put(None)
+        else:
+          kept.append(r)
+      media_queue[:] = kept
+
+    def _can_run_media_now() -> bool:
+      if not media_queue: return False
+      if hasattr(adapter, "can_run_media_on_slot0"):
+        return bool(adapter.can_run_media_on_slot0(media_queue[0].ids))
+      return bool(sched.idle)
 
     def _run_media(req:Request) -> None:
       live.clear_all()
@@ -1136,7 +1155,18 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       except Exception as e:
         traceback.print_exc()
         req.error = e
-      finally: self._slot_busy[0] = False
+      finally:
+        gen_runner = self.model.runner if isinstance(self.model, RunnerAdapter) else self.model
+        slot0 = gen_runner.slot_runners[0] if isinstance(gen_runner, LLMRunner) else gen_runner
+        if getattr(slot0, "_mrope_dirty", False) and getattr(slot0, "_set_mrope_fn", None) is not None:
+          slot0._set_mrope_fn(None, 0)
+          slot0._mrope_dirty = False
+        if (inv := getattr(getattr(slot0, "_sync_slot_bt_fn", None), "invalidate", None)) is not None:
+          inv()
+        if isinstance(adapter, RunnerAdapter) and isinstance(slot0, LLMRunner):
+          adapter._slot_mtp_pos[0] = len(slot0._cached_tokens)
+        self._slot_busy[0] = False
+        for m in tracked.values(): m.last_live_t = 0.0
       req.out.put(None)
 
     def _check_tracked() -> None:
@@ -1179,7 +1209,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
 
     try:
       while not shutting_down:
-        if sched.idle and not media_queue and not deferred_text:
+        if sched.idle and not media_queue:
           item = self.waiting.get()
           if item is None: break
           _enqueue(item)
@@ -1191,31 +1221,16 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
             break
           _enqueue(item)
         if shutting_down: break
-        if media_queue and sched.idle:
-          while media_queue and not shutting_down:
-            _run_media(media_queue.pop(0))
-            while True:
-              try: item = self.waiting.get_nowait()
-              except queue.Empty: break
-              if item is None:
-                shutting_down = True
-                break
-              _enqueue(item)
-          gen_runner = self.model.runner if isinstance(self.model, RunnerAdapter) else self.model
-          slot0 = gen_runner.slot_runners[0] if isinstance(gen_runner, LLMRunner) else gen_runner
-          if getattr(slot0, "_mrope_dirty", False) and getattr(slot0, "_set_mrope_fn", None) is not None:
-            slot0._set_mrope_fn(None, 0)
-            slot0._mrope_dirty = False
+        _prune_media_queue()
+        if _can_run_media_now():
+          _run_media(media_queue.pop(0))
           if shutting_down: break
-          if deferred_text:
-            for treq in deferred_text: _enqueue(treq)
-            deferred_text.clear()
           continue
         for req, meta in tracked.items():
           if meta.attach_t is None and req.state is not None: meta.attach_t = time.perf_counter()
         changed = sched.step()
         _check_tracked()
-        if not changed and not sched.idle: time.sleep(0.001)
+        if not changed and (not sched.idle or media_queue): time.sleep(0.001)
     except KeyboardInterrupt:
       pass
     finally:
@@ -1223,7 +1238,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       for req in list(tracked):
         sched._finish(req, keep=False)
         tracked.pop(req, None)
-      for req in [*media_queue, *deferred_text]:
+      for req in media_queue:
         req.out.put(None)
       if getattr(adapter, "disk_store", None) is not None:
         adapter.disk_store.close()

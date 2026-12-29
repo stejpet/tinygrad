@@ -2716,9 +2716,11 @@ class RunnerAdapter:
                disk_cache_dir:str|os.PathLike[str]|None=None, disk_cache_bytes:int=4096*1024*1024,
                disk_cache_ttl_days:float=14.0, disk_cache_min_hits:int|None=None,
                disk_cache_min_tokens:int|None=None, disk_cache_all:bool|None=None,
-               model_path:str|os.PathLike[str]|None=None, lora_specs:Sequence[Any]|None=None):
+               model_path:str|os.PathLike[str]|None=None, lora_specs:Sequence[Any]|None=None,
+               reserve_slot0_for_media:bool=False):
     self.runner = runner
     self.n_slots = runner.n_slots
+    self.reserve_slot0_for_media: bool = bool(reserve_slot0_for_media and runner.n_slots > 1)
     self.max_context = runner.max_context
     self.prefill_chunk: int = int(getattr(runner, "prefill_chunk", 256 if getattr(runner, "is_sharded", False) else 512))
     pipe_ov = getattr(runner, "_pipe_stages", 1) >= 2 and self.prefill_chunk >= 1024 and not getattr(runner, "is_sharded", False)
@@ -2892,11 +2894,12 @@ class RunnerAdapter:
 
   def _pick_victim_free_slot(self) -> int:
     pm = self.runner.page_manager
-    def _rank(s:int) -> tuple[int, int, int]:
+    def _rank(s:int) -> tuple[int, int, int, int]:
       sr = self.runner.slot_runners[s]
       is_non_empty = 0 if (not sr._cached_tokens and (pm is None or len(pm.get_block_table(s)) == 0)) else 1
       no_mtp = 0 if sr.mtp is not None else 1
-      return (no_mtp, is_non_empty, s)
+      reserve0 = 1 if (self.reserve_slot0_for_media and s == 0) else 0
+      return (no_mtp, reserve0, is_non_empty, s)
     return min(self.free_slots, key=_rank)
 
   def _reclaimable_free_slot_pages(self, *, exclude_slot:int|None=None) -> int:
@@ -2982,14 +2985,18 @@ class RunnerAdapter:
     history, target = req.history, req.prefill_target
     limit = target if req.generated else target - 1
     best_slot, best_n, best_snap = self.free_slots[0], -1, None
-    best_has_mtp = False
+    best_pref = (-1, -1)
+    has_other_free = len(self.free_slots) > 1
     for s in sorted(self.free_slots):
       sr = self.runner.slot_runners[s]
+      # Keep warm multimodal sessions on slot 0 untouched by text requests when another free slot is available.
+      if self.reserve_slot0_for_media and s == 0 and has_other_free and sr._cached_media:
+        continue
       if sr.recurrent: n, snap = sr._find_recurrent_match(history, max_len=limit)
       else: n, snap = sr.get_start_pos(history, max_len=limit), None
-      has_mtp = sr.mtp is not None
-      if n > best_n or (n == best_n and has_mtp and not best_has_mtp):
-        best_slot, best_n, best_snap, best_has_mtp = s, n, snap, has_mtp
+      pref = (1 if sr.mtp is not None else 0, 0 if (self.reserve_slot0_for_media and s == 0) else 1)
+      if n > best_n or (n == best_n and pref > best_pref):
+        best_slot, best_n, best_snap, best_pref = s, n, snap, pref
     if best_n <= 0: return self._pick_victim_free_slot(), 0, None
     return best_slot, best_n, best_snap
 
@@ -3349,7 +3356,7 @@ class RunnerAdapter:
       l0: _SlotLease = r0.state
       l1: _SlotLease = r1.state
       pair_key = (id(r0), id(r1))
-      if s0 == 0 and s1 == 1 and s1 < bmtp.mtp_slots and l0.mtp_ready and l1.mtp_ready:
+      if s0 < bmtp.mtp_slots and s1 < bmtp.mtp_slots and l0.mtp_ready and l1.mtp_ready:
         lim = self.max_context - bmtp.max_draft - 1
         g0 = (r0.temperature <= 0.0 or r0.top_k == 1 or r0.top_p <= 0.0 or r0.min_p >= 1.0)
         g1 = (r1.temperature <= 0.0 or r1.top_k == 1 or r1.top_p <= 0.0 or r1.min_p >= 1.0)
@@ -3452,21 +3459,37 @@ class RunnerAdapter:
         i += 1
     return [r for r in results if r is not None]
 
+  def can_run_media_on_slot0(self, req_ids:list[int]) -> bool:
+    """Returns True when slot 0 is free and the KV pool has enough capacity (after idle eviction) to run a media
+    request on slot 0 without starving any currently active text slots."""
+    if 0 not in self.free_slots: return False
+    if not self.active: return True
+    pm = self.runner.page_manager
+    if pm is None: return True
+    req_pages = pm.logical_pages_for_tokens(len(req_ids) + 4)
+    res_active = self._reserved_active_pages(exclude_slot=0)
+    watermark = max(1, len(self.active))
+    avail = pm.num_free_pages + self._reclaimable_free_slot_pages()
+    return avail >= req_pages + res_active + watermark
+
   def prepare_slot0_for_media(self, req_ids:list[int], media_spans:tuple[MediaSpan, ...]=()) -> tuple[int, str]:
     """Prepares slot 0 for a multimodal request: checks VRAM & RamPrefixCache (incl. disk-preloaded system prompts)
     and ensures KV page capacity so image sessions share the exact same prefix cache as text sessions."""
     sr0 = self.runner.slot_runners[0]
+    sr0._flush_mtp_rollback()
     pm = self.runner.page_manager
     vram_n = sr0.get_start_pos(req_ids, media_spans=media_spans)
     limit = max(0, len(req_ids) - 1)
     ram_entry, ram_n = (self.ram_cache.find_longest_match(req_ids, media_spans, max_len=limit, recurrent=sr0.recurrent)
                         if self.ram_cache.enabled and limit > 0 else (None, 0))
     req_pages = pm.logical_pages_for_tokens(len(req_ids) + 4) if pm is not None else 0
+    res_active = self._reserved_active_pages(exclude_slot=0) if pm is not None else 0
+    watermark = (max(1, len(self.active)) if self.active else 0) if pm is not None else 0
     if ram_entry is not None and ram_n > vram_n:
       if sr0._cached_tokens: self._offload_slot_to_ram(0)
       if pm is not None:
         if len(pm.get_block_table(0)) > 0: pm.free_slot(0)
-        self._evict_idle_pages(0, req_pages, watermark=0)
+        self._evict_idle_pages(0, req_pages + res_active, watermark=watermark)
         pm.allocate_for_range(0, 0, max(ram_n, 1))
         dst_pages = list(pm.get_block_table(0))
       else:
@@ -3488,7 +3511,7 @@ class RunnerAdapter:
       self._slot_mtp_valid[0] = (sr0.mtp is not None)
     if pm is not None:
       extra = max(0, req_pages - len(pm.get_block_table(0)))
-      if extra > 0: self._evict_idle_pages(0, extra, watermark=0)
+      if extra > 0: self._evict_idle_pages(0, extra + res_active, watermark=watermark)
     if vram_n > 0 and self.ram_cache.enabled and len(req_ids) >= vram_n:
       self.ram_cache.mark_reused(req_ids[:vram_n], _media_in_prefix(media_spans, vram_n))
     return vram_n, ("VRAM" if vram_n > 0 else "miss")

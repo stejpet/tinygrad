@@ -1325,5 +1325,150 @@ class TestServeCacheHitLog(unittest.TestCase):
     self.assertEqual(len(ansistrip(tr)), 6)
     self.assertTrue(ansistrip(tr).endswith("…"))
 
+  def test_media_queue_no_hol_blocking_and_immediate_slot0(self):
+    from tinygrad import Context, Tensor
+    from tinygrad.helpers import ansistrip
+    from tinygrad.llm.runner import RunnerAdapter
+    from tinygrad.llm.scheduler import Scheduler, Request as SchedulerRequest
+    from tinygrad.llm.serve import LLMServer, Request
+    from test.null.test_llm_ram_cache import _make_paged_stateful_cpu_runner
+
+    class _DummyMMProj:
+      device = "CPU"
+      def encode_preprocessed(self, patches, gh, gw, sha=None):
+        return Tensor.zeros(1, 2, 4, device="CPU"), 1, 2
+    class _ByteTok:
+      eos_id, bos_id = 0, None
+      _special_tokens: dict[str, int] = {}
+      def encode(self, s:str) -> list[int]: return [max(1, ord(c)) for c in s]
+      def decode(self, toks:list[int]) -> str: return "".join(chr(max(32, min(126, t))) for t in toks)
+      def is_end(self, tid:int) -> bool: return tid == 0
+      def stream_decoder(self): return lambda tid=None: "" if tid is None else self.decode([tid])
+    class _Tmpl:
+      def render(self, messages, tools=None, add_generation_prompt=True, **kwargs):
+        return "".join(f"{m['role']}:{m['content']}" for m in messages)
+
+    with Context(DEV="CPU"):
+      # 1. reserve_slot0_for_media prefers slots 1..3 for text, protects warm media cache on slot 0,
+      #    and still uses slot 0 as the 4th concurrent text slot.
+      runner, _, _, _, _, _ = _make_paged_stateful_cpu_runner(
+        n_slots=4, num_pages=64, page_size=16, max_pages=32, max_context=512, chunk_sizes=(16,))
+      ad = RunnerAdapter(runner, ram_cache_bytes=4 * 1024 * 1024, reserve_slot0_for_media=True)
+      r_t1 = SchedulerRequest([10, 11, 12, 13], max_tokens=2)
+      r_t2 = SchedulerRequest([20, 21, 22, 23], max_tokens=2)
+      r_t3 = SchedulerRequest([30, 31, 32, 33], max_tokens=2)
+      r_t4 = SchedulerRequest([40, 41, 42, 43], max_tokens=2)
+      self.assertTrue(ad.attach(r_t1)); self.assertEqual(r_t1.state.slot, 1)
+      self.assertTrue(ad.attach(r_t2)); self.assertEqual(r_t2.state.slot, 2)
+      self.assertTrue(ad.attach(r_t3)); self.assertEqual(r_t3.state.slot, 3)
+      self.assertTrue(ad.can_run_media_on_slot0([1, 2, 3, 4]))
+      self.assertTrue(ad.attach(r_t4)); self.assertEqual(r_t4.state.slot, 0)
+      self.assertFalse(ad.can_run_media_on_slot0([1, 2, 3, 4]))
+      for r in (r_t1, r_t2, r_t3, r_t4): ad.release(r, keep=False)
+      # Warm media session on slot 0 must not be clobbered by a text request sharing its prefix when another slot is free.
+      runner.slot_runners[0]._cached_tokens = [10, 11, 12, 13, 99]
+      runner.slot_runners[0]._cached_media = ((4, 1, 2, "sha_img"),)
+      r_t5 = SchedulerRequest([10, 11, 12, 13, 55], max_tokens=2)
+      self.assertTrue(ad.attach(r_t5))
+      self.assertNotEqual(r_t5.state.slot, 0)
+      self.assertEqual(runner.slot_runners[0]._cached_media, ((4, 1, 2, "sha_img"),))
+      ad.release(r_t5, keep=False)
+
+      # 2. Live _serve_parallel: image request runs immediately on free slot 0 while slot 1 is actively decoding,
+      #    resets M-RoPE in finally, and does not disturb slot 1 output!
+      runner2, _, _, _, _, _ = _make_paged_stateful_cpu_runner(
+        n_slots=4, num_pages=64, page_size=16, max_pages=32, max_context=512, chunk_sizes=(16,))
+      mrope_calls: list[tuple] = []
+      def _spy_mrope(pos, n):
+        mrope_calls.append((pos, n))
+      runner2.slot_runners[0]._set_mrope_fn = _spy_mrope
+
+      # Capture reference output for the text request
+      ref_runner, _, _, _, _, _ = _make_paged_stateful_cpu_runner(
+        n_slots=4, num_pages=64, page_size=16, max_pages=32, max_context=512, chunk_sizes=(16,))
+      ref_ad = RunnerAdapter(ref_runner, reserve_slot0_for_media=True)
+      ref_sched = Scheduler(ref_ad, prefill_chunk=16)
+      ref_req = SchedulerRequest([10, 11, 12, 13, 14, 15], max_tokens=16)
+      ref_sched.submit(ref_req)
+      while not ref_req.done: ref_sched.step()
+
+      srv = LLMServer(("127.0.0.1", 0), runner2, "mock-mm", _ByteTok(), _Tmpl(),
+                      n_slots=4, prefill_chunk=16, mmproj=_DummyMMProj(), cache_ram_mb=4)
+      orig_gen = srv.generate
+      media_ran_while_slot1_active = [False]
+      def _wrapped_gen(req):
+        if req.image_specs:
+          media_ran_while_slot1_active[0] = (1 in srv._adapter.active)
+          runner2.slot_runners[0]._mrope_dirty = True
+          yield 42
+          return
+        yield from orig_gen(req)
+      srv.generate = _wrapped_gen
+
+      # Gate slot 1 decode slightly so the image request arrives mid-decode on slot 1
+      ad2 = srv._ensure_parallel_adapter()
+      orig_decode = ad2.decode
+      slot1_decoding_ev = threading.Event()
+      img_submitted_ev = threading.Event()
+      def _gated_decode(reqs):
+        res = orig_decode(reqs)
+        if any(r.state is not None and r.state.slot == 1 for r in reqs) and not slot1_decoding_ev.is_set():
+          slot1_decoding_ev.set()
+          img_submitted_ev.wait(timeout=2.0)
+        return res
+      ad2.decode = _gated_decode
+
+      th = threading.Thread(target=srv.serve_forever, daemon=True)
+      th.start()
+      try:
+        t_req = Request([10, 11, 12, 13, 14, 15], lambda: False, max_tokens=16)
+        srv.waiting.put(t_req)
+        self.assertTrue(slot1_decoding_ev.wait(timeout=3.0))
+        img_req = Request([20, 21, 22, 23], lambda: False, max_tokens=2,
+                          image_specs=[(2, None, 1, 2, "sha_img_live")])
+        srv.waiting.put(img_req)
+        img_submitted_ev.set()
+
+        # Drain image request output — must finish BEFORE or alongside slot 1 without hanging!
+        img_toks = []
+        while (tk := img_req.out.get(timeout=5.0)) is not None: img_toks.append(tk)
+        t_toks = []
+        while (tk := t_req.out.get(timeout=5.0)) is not None: t_toks.append(tk)
+        self.assertEqual(img_toks, [42])
+        self.assertTrue(media_ran_while_slot1_active[0], "image request should run on free slot 0 while slot 1 is active")
+        self.assertIn((None, 0), mrope_calls, "M-RoPE must be reset to 1D in _run_media finally")
+        self.assertFalse(runner2.slot_runners[0]._mrope_dirty)
+        self.assertEqual(t_toks, ref_req.generated)
+
+        # 3. When slot 0 IS busy, a queued image request MUST NOT HOL-block new text requests,
+        #    and cancelling the queued image must prune it immediately!
+        logs: list[str] = []
+        cancel_ev = threading.Event()
+        with patch("tinygrad.llm.serve.stderr_log", side_effect=lambda s: (logs.append(s), cancel_ev.set() if "cancelled while queued" in ansistrip(s) else None)):
+          # Temporarily hold slot 0 out of free_slots to simulate slot 0 busy serving a 4th text session
+          ad2.free_slots.remove(0)
+          try:
+            img_disc = [False]
+            img_q = Request([30, 31, 32, 33], lambda: img_disc[0], max_tokens=2,
+                            image_specs=[(2, None, 1, 2, "sha_img_queued")])
+            text_after = Request([50, 51, 52, 53], lambda: False, max_tokens=4)
+            srv.waiting.put(img_q)
+            srv.waiting.put(text_after)
+            # text_after MUST complete immediately on a free slot even while img_q is queued waiting for slot 0!
+            after_toks = []
+            while (tk := text_after.out.get(timeout=5.0)) is not None: after_toks.append(tk)
+            self.assertEqual(len(after_toks), 4)
+            # Now disconnect img_q while slot 0 is STILL busy — must be pruned immediately!
+            img_disc[0] = True
+            self.assertIsNone(img_q.out.get(timeout=3.0))
+            self.assertTrue(cancel_ev.wait(timeout=2.0))
+            self.assertIn("cancelled while queued", ansistrip("".join(logs)))
+          finally:
+            if 0 not in ad2.free_slots: ad2.free_slots.append(0)
+      finally:
+        srv.shutdown()
+        th.join(5)
+        srv.server_close()
+
 if __name__ == '__main__':
   unittest.main()

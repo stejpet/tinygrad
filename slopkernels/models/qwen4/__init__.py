@@ -485,7 +485,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   shared_kps: dict[int, Tensor] = {}
   bt_prefill_by_dev: dict[str|tuple[str, ...], Tensor] = {}
   page_manager: PageManager|None = None
-  mtp_slots = min(n_slots, 2) if (has_mtp and use_paged_kv and n_slots > 1) else (1 if has_mtp else 0)
+  mtp_slots = min(n_slots, max(1, int(getenv("MTP_MAX_SLOTS", 8)))) if (has_mtp and use_paged_kv and n_slots > 1) else (1 if has_mtp else 0)
   max_batch_ple_rows = 6 if (has_mtp and use_paged_kv and mtp_slots >= 2 and max_draft >= 2) else 4
   if use_paged_kv:
     shared_kvs = {i: Tensor.zeros(2, 1, n_kv, pool_phys, c.head_dim, dtype=dtypes.int8, device=layer_devs[i])
@@ -566,13 +566,14 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   kgs, kps, ple_tables, ple_states = bank0.kgs, bank0.kps, bank0.ple_tables, bank0.ple_states
   frq_by_dev = {d: rope_freqs(c.rope_dim, f_len, c.rope_theta, d) for d in unique_devs}
 
-  # Allocate MTP layer (blk.40) KV/indexer caches + zero-copy recurrent rollback snapshots for mtp_slots (1 or 2)
+  # Allocate MTP layer (blk.40) KV/indexer caches + zero-copy recurrent rollback snapshots for mtp_slots
   conv_snaps_all: dict[int, Tensor] = {}
   rec_snaps_all: dict[int, Tensor] = {}
   ple_snaps_all: dict[int, Tensor] = {}
   mtp_pending_h_all: Tensor|None = None
   mtp_verify_h_all: Tensor|None = None
   mtp_draft_h_all: Tensor|None = None
+  bmtp_draft_h: Tensor|None = None
   if has_mtp:
     if not use_paged_kv:
       kvs[mtp_blk] = Tensor.zeros(2, 1, n_kv, max_phys, c.head_dim, dtype=dtypes.int8 if use_kv_q8 else dtypes.half,
@@ -590,8 +591,9 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       mtp_pending_h_all = Tensor.zeros(mtp_slots, 1, C_hc, D, device=out_dev)
       mtp_verify_h_all = Tensor.zeros(mtp_slots, max_draft + 1, C_hc, D, device=out_dev)
       mtp_draft_h_all = Tensor.zeros(mtp_slots, 1, C_hc, D, device=out_dev)
+      bmtp_draft_h = Tensor.zeros(2, 1, C_hc, D, device=out_dev)
       Tensor.realize(*conv_snaps_all.values(), *rec_snaps_all.values(), *ple_snaps_all.values(),
-                     mtp_pending_h_all, mtp_verify_h_all, mtp_draft_h_all)
+                     mtp_pending_h_all, mtp_verify_h_all, mtp_draft_h_all, bmtp_draft_h)
       for s in range(mtp_slots):
         bs = banks[s]
         bs.conv_snaps = {i: _slot_view_snap(t, s) for i, t in conv_snaps_all.items()}
@@ -1777,8 +1779,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     else:
       h_last_2 = Tensor.cat(x_out[:, K_max - 1:K_max], x_out[:, T_d - 1:T_d], dim=1).contiguous()
       xn_last_2 = Tensor.cat(xn_out[:, K_max - 1:K_max], xn_out[:, T_d - 1:T_d], dim=1).contiguous()
-    assert mtp_draft_h_all is not None
-    dh_st = mtp_draft_h_all.uop.after(_effect_dep(x_out)).store(h_last_2.reshape(2, 1, C_hc, D).contiguous().uop) if save_draft_h else None
+    assert bmtp_draft_h is not None
+    dh_st = bmtp_draft_h.uop.after(_effect_dep(x_out)).store(h_last_2.reshape(2, 1, C_hc, D).contiguous().uop) if save_draft_h else None
     h_head, _ = _hc_mix(xn_last_2, p_m+"nextn.hc_head_down.weight", p_m+"nextn.hc_head_up.weight", 2, 2, dtypes.float32)
     if dh_st is not None: h_head = Tensor(h_head.uop.after(dh_st))
     out_d = _sample_head_batch(h_head, temps_t, 2, draft_vocab=draft_vocab)
@@ -2127,7 +2129,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
 
   batch_mtp_bundle: BatchMTPBundle|None = None
   if has_mtp and use_paged_kv and mtp_slots >= 2:
-    assert mtp_verify_h_all is not None and mtp_draft_h_all is not None
+    assert mtp_verify_h_all is not None and bmtp_draft_h is not None
     tok_dev_b = dev if isinstance(dev, str) else dev[0]
     def _make_b2_draft(K_max:int, d_vocab:int=0) -> TinyJit:
       T_d = 2 * K_max
@@ -2145,7 +2147,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       tag = "bdraft_chain" if d_vocab == 0 else f"bdraft_chain_v{d_vocab}"
       def _b2_draft_chain_fn(tokens:Tensor, pos_t:Tensor, bt_t:Tensor, temps:Tensor, max_pos:int|UOp) -> Tensor:
         t_in = tokens.to(dev)
-        h_in = mtp_draft_h_all.reshape(1, 2, C_hc, D).contiguous()
+        h_in = bmtp_draft_h.reshape(1, 2, C_hc, D).contiguous()
         out_d, _, _ = _mtp_block_paged_batch(t_in, h_in, pos_t, bt_t, max_pos, 1, temps, save_draft_h=False, draft_vocab=d_vocab)
         if out_d.dtype == dtypes.int32 and isinstance(out_d.device, str) and out_d.device.startswith("AMD"): return out_d
         return _to_host_out(tag, out_d)
@@ -2185,8 +2187,14 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
         if T_ver < max_draft + 1:
           pad_z = Tensor.zeros(1, max_draft + 1 - T_ver, C_hc, D, device=out_dev)
           x0_v, x1_v = x0_v.cat(pad_z, dim=1), x1_v.cat(pad_z, dim=1)
-        vh_both = Tensor.cat(x0_v, x1_v, dim=0).contiguous()
-        vh_st = mtp_verify_h_all.uop.store(vh_both.uop)
+        if mtp_slots == 2:
+          vh_both = Tensor.cat(x0_v, x1_v, dim=0).contiguous()
+          vh_st = mtp_verify_h_all.uop.store(vh_both.uop)
+        else:
+          sids_o = _place_meta(slot_ids_t, out_dev)
+          idx_s = Tensor(list(range(mtp_slots)), dtype=dtypes.int32, device=out_dev).reshape(mtp_slots, 1, 1, 1)
+          vh_upd = (idx_s == sids_o[0]).where(x0_v, (idx_s == sids_o[1]).where(x1_v, mtp_verify_h_all)).contiguous()
+          vh_st = mtp_verify_h_all.uop.after(vh_upd.uop).store(vh_upd.uop)
         h_out, _ = _hc_mix(xn_all, "output_hc_down.weight", "output_hc_up.weight", T_tot, T_tot, dtypes.float32)
         h_out = Tensor(h_out.uop.after(vh_st))
         lg_all = _lin("output.weight", h_out, T_tot).float()
@@ -2302,8 +2310,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   batch_decode_factory = None if use_paged_kv else (lambda sids: TinyJit(_make_batch_step(sids)))
   root_extra_caches = ([*conv_states_all.values(), *rec_states_all.values(), *ple_states_all.values(),
                         *conv_snaps_all.values(), *rec_snaps_all.values(), *ple_snaps_all.values(),
-                        *([mtp_pending_h_all, mtp_verify_h_all, mtp_draft_h_all]
-                          if (mtp_pending_h_all is not None and mtp_verify_h_all is not None and mtp_draft_h_all is not None) else []),
+                        *([mtp_pending_h_all, mtp_verify_h_all, mtp_draft_h_all, bmtp_draft_h]
+                          if (mtp_pending_h_all is not None and mtp_verify_h_all is not None and mtp_draft_h_all is not None and bmtp_draft_h is not None) else []),
                         *bt_prefill_by_dev.values(), *(pt.rows for pt in batch_ple_tables.values()), *frq_by_dev.values()]
                        if use_paged_kv else [*frq_by_dev.values()])
   runner = LLMRunner(slot_runners[0].jits, runner_weights, c.max_context, recurrent=True, caches=root_extra_caches,

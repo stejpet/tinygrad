@@ -36,6 +36,7 @@ def _make_mock_batched_mtp_runner(
   max_draft:int=2,
   use_cands:bool=False,
   draft_offset_fn=None,
+  mtp_slots:int=2,
 ):
   """Builds a deterministic stateful 2-slot-MTP mock LLMRunner whose trunk oracle is
   next_tok(slot_id, prev_tok, pos) = (prev_tok * 3 + pos + 7 + slot_bias) % vocab (or custom)."""
@@ -85,7 +86,7 @@ def _make_mock_batched_mtp_runner(
       return _step
 
     mtp_s: MTPBundle|None = None
-    if s < 2:
+    if s < mtp_slots:
       def _make_s_mtp(sid:int) -> MTPBundle:
         def _d(k:int):
           def _fn(toks:Tensor, temp:Tensor, sp:int|UOp) -> Tensor:
@@ -220,7 +221,7 @@ def _make_mock_batched_mtp_runner(
     return _fn
 
   bmtp = BatchMTPBundle(
-    max_draft=max_draft, mtp_slots=2,
+    max_draft=max_draft, mtp_slots=mtp_slots,
     draft_jits={k: _make_bd(k) for k in range(1, max_draft + 2)},
     draft_chain_jit=_bdc if max_draft >= 2 else None,
     verify_jits={tv: _make_bv(tv) for tv in range(2, max_draft + 2)},
@@ -515,11 +516,10 @@ class TestBatchedMTPB2(unittest.TestCase):
       weights = {k: ggml_data_to_tensor(d.flatten(), prod(sh), typ).reshape(sh) for k, (d, sh, typ) in entries.items()}
       runner = qwen4_mod.build(kv, weights, max_context=ctx, chunk_sizes=(64,), ple_entry=ple_entry, mtp=2, n_slots=4)
       self.assertEqual(runner.n_slots, 4)
-      self.assertIsNotNone(runner.slot_runners[0].mtp)
-      self.assertIsNotNone(runner.slot_runners[1].mtp)
-      self.assertIsNone(runner.slot_runners[2].mtp)
-      self.assertIsNone(runner.slot_runners[3].mtp)
+      for s_i in range(4):
+        self.assertIsNotNone(runner.slot_runners[s_i].mtp)
       self.assertIsNotNone(runner.batch_mtp)
+      self.assertEqual(runner.batch_mtp.mtp_slots, 4)
       self.assertEqual(sorted(runner.batch_mtp.verify_jits.keys()), [2, 3])
       self.assertEqual(sorted(runner.batch_mtp.draft_jits.keys()), [1, 2, 3])
       self.assertEqual(sorted(runner.batch_mtp.draft2_jits.keys()), [1, 2, 3])
@@ -543,31 +543,34 @@ class TestBatchedMTPB2(unittest.TestCase):
                     "qwen4_ple_conv_bsnap_b2_t3"):
         self.assertIn(req_k, log, f"missing B=2 d=2 kernel {req_k}")
 
-      # Exercise slot 1 B=1 MTP directly!
-      s1_res = runner.slot_runners[1].decode_mtp_step(5, 10, [0]*11, _AdaptiveMTP(max_draft=2, enabled=True), 0, [], temperature=0.0)
-      self.assertGreaterEqual(len(s1_res[0]), 1)
-      # Verify warmup() captures slot 0, clones slot 1 MTP JITs, warms batch_mtp (d=1 & d=2), and prelinks cleanly!
+      # Exercise non-(0,1) B=2 pairs (1,3) and (2,3) and slot 3 B=1 MTP directly!
+      res3 = runner.decode_mtp_batch2_step((1, 3), [3, 4], [6, 9], [[0]*7, [0]*10], ctrl_d2, [0, 0], [[], []],
+                                           [0.0, 0.0], [0, 0], [1.0, 1.0], [0.0, 0.0])
+      self.assertIsNotNone(res3)
+      s3_res = runner.slot_runners[3].decode_mtp_step(5, 10, [0]*11, _AdaptiveMTP(max_draft=2, enabled=True), 0, [], temperature=0.0)
+      self.assertGreaterEqual(len(s3_res[0]), 1)
+      # Verify warmup() captures slot 0, clones MTP JITs to all slots 1..3, warms batch_mtp (d=1 & d=2), and prelinks cleanly!
       runner.warmup(1)
-      self.assertIsNotNone(runner.slot_runners[1].mtp.verify_jits[2].captured)
-      self.assertIsNotNone(runner.slot_runners[1].mtp.verify_jits[3].captured)
+      for s_i in range(1, 4):
+        self.assertIsNotNone(runner.slot_runners[s_i].mtp.verify_jits[2].captured)
+        self.assertIsNotNone(runner.slot_runners[s_i].mtp.verify_jits[3].captured)
       self.assertIsNotNone(runner.batch_mtp.verify_jits[2].captured)
       self.assertIsNotNone(runner.batch_mtp.verify_jits[3].captured)
       self.assertIsNotNone(runner.batch_mtp.draft2_jits[1].captured)
 
-      # Verify --export / --jit roundtrip preserves mtp_slots=2 (cloned slot 1 MTP) and batch_mtp JITs cleanly!
+      # Verify --export / --jit roundtrip preserves mtp_slots=4 (cloned slots 1..3 MTP) and batch_mtp JITs on any pair!
       import tempfile
       from tinygrad.llm.cli import export_llm_jit, load_llm_jit
       with tempfile.TemporaryDirectory() as td:
         fn = f"{td}/qwen4_bmtp.jit"
         export_llm_jit(runner, fn, weights, arch="qwen4exp", pipe_splits=())
         loaded = load_llm_jit(fn, kv, entries, weights)[0]
-        self.assertIsNotNone(loaded.slot_runners[0].mtp)
-        self.assertIsNotNone(loaded.slot_runners[1].mtp)
-        self.assertIsNone(loaded.slot_runners[2].mtp)
-        self.assertIsNone(loaded.slot_runners[3].mtp)
+        for s_i in range(4):
+          self.assertIsNotNone(loaded.slot_runners[s_i].mtp)
         self.assertIsNotNone(loaded.batch_mtp)
-        self.assertIsNot(loaded.slot_runners[0].mtp.verify_jits[2], loaded.slot_runners[1].mtp.verify_jits[2])
-        self.assertIsNotNone(loaded.decode_mtp_batch2_step((0, 1), [1, 2], [4, 7], [[0]*5, [0]*8],
+        self.assertEqual(loaded.batch_mtp.mtp_slots, 4)
+        self.assertIsNot(loaded.slot_runners[0].mtp.verify_jits[2], loaded.slot_runners[3].mtp.verify_jits[2])
+        self.assertIsNotNone(loaded.decode_mtp_batch2_step((2, 3), [1, 2], [4, 7], [[0]*5, [0]*8],
                                                            _JointAdaptiveMTP(max_draft=2, enabled=False),
                                                            [0, 0], [[], []], [0.0, 0.0], [0, 0], [1.0, 1.0], [0.0, 0.0]))
 
@@ -941,6 +944,39 @@ class TestBatchedMTPB2(unittest.TestCase):
       res2 = adapter.decode([req])
       self.assertGreaterEqual(adapter.mtp_decode_calls, 1)
       self.assertEqual(len(res2[0].tokens), 2)
+
+  def test_batch_mtp_any_slot_pair_with_reserve_slot0(self):
+    # With mtp_slots=4 and reserve_slot0_for_media=True, 2 concurrent text requests land on slots (1, 2)
+    # and MUST use B=2 Batched MTP (not fall back to non-MTP batch decode) with bit-exact greedy parity!
+    with Context(DEV="CPU", MTP_BATCH2=1, MTP_ADAPTIVE=1):
+      ref_runner, _, _ = _make_mock_batched_mtp_runner(n_slots=4, max_draft=2, use_cands=False, mtp_slots=4)
+      ref_adapter = RunnerAdapter(ref_runner, reserve_slot0_for_media=False)
+      ref_sched = Scheduler(ref_adapter, prefill_chunk=8)
+      ref1 = SchedulerRequest([3, 7, 11, 15], max_tokens=10, temperature=0.0)
+      ref2 = SchedulerRequest([4, 8, 12, 16], max_tokens=10, temperature=0.0)
+      ref_sched.submit(ref1)
+      while not ref1.done: ref_sched.step()
+      ref_sched.submit(ref2)
+      while not ref2.done: ref_sched.step()
+
+      runner, st, _ = _make_mock_batched_mtp_runner(n_slots=4, max_draft=2, use_cands=False, mtp_slots=4)
+      adapter = RunnerAdapter(runner, reserve_slot0_for_media=True)
+      sched = Scheduler(adapter, prefill_chunk=8)
+      r1 = SchedulerRequest([3, 7, 11, 15], max_tokens=10, temperature=0.0)
+      r2 = SchedulerRequest([4, 8, 12, 16], max_tokens=10, temperature=0.0)
+      sched.submit(r1)
+      sched.submit(r2)
+      slots_seen = set()
+      while not (r1.done and r2.done):
+        sched.step()
+        for r in (r1, r2):
+          if r.state is not None: slots_seen.add(r.state.slot)
+      self.assertEqual(slots_seen, {1, 2})
+      self.assertGreater(adapter.batch_mtp_decode_calls, 0)
+      self.assertEqual(adapter.batch_decode_calls, 0)
+      self.assertTrue(any(sl == [1, 2] for _, sl, _, _ in st["verify_calls"]))
+      self.assertEqual(r1.generated, ref1.generated)
+      self.assertEqual(r2.generated, ref2.generated)
 
 if __name__ == "__main__":
   unittest.main()

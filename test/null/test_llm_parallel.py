@@ -957,7 +957,7 @@ class TestPhase1BStaticBucketsAndB2b(unittest.TestCase):
       self.assertIsNotNone(runner.slot_runners[0].mtp)
       self.assertIsNotNone(runner.slot_runners[1].mtp)
       self.assertIsNotNone(runner.batch_mtp)
-      for s in (2, 3): self.assertIsNone(runner.slot_runners[s].mtp)
+      for s in (2, 3): self.assertIsNotNone(runner.slot_runners[s].mtp)
 
       # Verify ALL 4 static buckets B=1, 2, 3, 4 compile, execute, and capture cleanly (including B=4 t4 kernels!)
       for B in (1, 2, 3, 4):
