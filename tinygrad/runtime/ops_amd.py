@@ -475,7 +475,10 @@ class MECRenderer(QueueRenderer):
   def ctx(self, q:UOp) -> MECCtx: return MECCtx((q.device,), gc_for(q.device), xccs_for(q.device), itertools.count())
 
 def amd_compute_submit(s:UOp, q:UOp, renderer:type[QueueRenderer]=MECRenderer) -> UOp:
-  dev, devs, cmdbuf, log = q.device, (q.device,), assemble(s, renderer), prof_buf(q.device, "prof_log", dtypes.uint64, 1 + prof_slots())
+  # PM4 cmdbuf/kernargs are CPU-patched at runtime before doorbell; keep them coherent/uncached
+  # (matching ring/slots) so MEC CP never fetches stale L2-cached PM4 packets (e.g. on gfx900 KFD).
+  cmd_spec = BufferSpec(host=True, uncached=True, cpu_access=True)
+  dev, devs, cmdbuf, log = q.device, (q.device,), assemble(s, renderer, spec=cmd_spec), prof_buf(q.device, "prof_log", dtypes.uint64, 1 + prof_slots())
   prgs = [c.body for c in s.without_after.body.src if c.op is Ops.CALL and c.body.op is Ops.PROGRAM] if pmc_on() or sqtt_on() else []
   keys = [UOp.const(int.from_bytes(prg.key[:8], "little"), dtypes.uint64) for prg in prgs]
   profiled = [log.index(1 + prof_slot(dev, nth).cast(dtypes.int)).store(key) for nth, key in enumerate(keys)]

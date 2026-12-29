@@ -378,11 +378,11 @@ def loopify_patches(patches:Sequence[tuple[int, UOp]]) -> list[tuple[int|UOp, UO
   dwords = [(off + 4 * k, (w >> 32 * k).cast(dtypes.u32)) for w, off in looped.items() for k in range(w.dtype.itemsize // 4)]
   return rest + [(o, w) for o, w in loopable if w not in looped] + dwords
 
-def assemble(s:UOp, renderer:type[QueueRenderer], device:str|None=None) -> UOp:
+def assemble(s:UOp, renderer:type[QueueRenderer], device:str|None=None, spec:BufferSpec|None=None) -> UOp:
   # submit(lines) -> patched cmdbuf
   q, lines, deps = s.without_after.src[1], s.without_after.body.src, s.src[1:]
   blob, patches = encode_words(renderer(Device.target_for(q.device)).select(q, lines))
-  cmdbuf = UOp.alloc((len(blob),), dtypes.u8, device=device or q.device, name=to_name("cmdbuf", q.arg.name)).after(*deps)
+  cmdbuf = UOp.alloc((len(blob),), dtypes.u8, device=device or q.device, spec=spec, name=to_name("cmdbuf", q.arg.name)).after(*deps)
   stream = patch(cmdbuf, loopify_patches(patches), blob)
 
   # nested linears (like kernargs) merge into a buffer, patched before the stream
@@ -398,7 +398,7 @@ def assemble(s:UOp, renderer:type[QueueRenderer], device:str|None=None) -> UOp:
     nested += lin_blob
 
   # a nested linear is its view of the buffer
-  buf = UOp.alloc((len(nested),), dtypes.u8, device=q.device, name=to_name(lins[0].arg, q.arg.name))
+  buf = UOp.alloc((len(nested),), dtypes.u8, device=q.device, spec=spec, name=to_name(lins[0].arg, q.arg.name))
   views = {lin: buf.shrink(((start, end),)) for lin, (start, end) in spans.items()}
   return stream.after(patch(buf.after(*deps), loopify_patches(nested_patches), bytes(nested))).substitute(views)
 
