@@ -1511,5 +1511,211 @@ class TestServeCacheHitLog(unittest.TestCase):
         th.join(5)
         srv.server_close()
 
+  def test_mrope_setter_patch_slice_bit_exact(self):
+    import numpy as np
+    from tinygrad import Context, Tensor, dtypes
+    from tinygrad.llm.mmproj import compute_mrope_table
+    from tinygrad.llm.runner import make_mrope_setter
+
+    with Context(DEV="CPU"):
+      f_len, rope_dim, theta, secs = 256, 64, 1e7, (11, 11, 10)
+      spans = [(10, 4, 8)]  # occupies [10, 42), delta = 32 - 8 = 24
+      ref_1d = compute_mrope_table(f_len, (), rope_dim=rope_dim, sections=secs, theta=theta)
+      ref_mr = compute_mrope_table(f_len, spans, rope_dim=rope_dim, sections=secs, theta=theta)
+
+      frq = Tensor.zeros(f_len, rope_dim, dtype=dtypes.float32, device="CPU").realize()
+      setter = make_mrope_setter([frq], f_len, rope_dim, theta, secs, initialized=False)
+      setter(None, 0)
+      np.testing.assert_allclose(frq.numpy(), ref_1d, atol=0.0, rtol=0.0)
+
+      # Full multimodal prefill set + restore
+      setter(spans, 64)
+      np.testing.assert_allclose(frq.numpy()[:64], ref_mr[:64], atol=0.0, rtol=0.0)
+      setter(None, 0)
+      np.testing.assert_allclose(frq.numpy(), ref_1d, atol=0.0, rtol=0.0)
+
+      # Fast decode slice strictly after image end (uses 1D shifted delta)
+      lo, hi = setter.patch_slice(96, 160, spans)
+      self.assertEqual((lo, hi), (96, 160))
+      arr = frq.numpy()
+      np.testing.assert_allclose(arr[lo:hi], ref_mr[lo:hi], atol=0.0, rtol=0.0)
+      np.testing.assert_allclose(arr[:lo], ref_1d[:lo], atol=0.0, rtol=0.0)
+      np.testing.assert_allclose(arr[hi:], ref_1d[hi:], atol=0.0, rtol=0.0)
+      setter(None, 0)
+      np.testing.assert_allclose(frq.numpy(), ref_1d, atol=0.0, rtol=0.0)
+
+      # Slice overlapping image tail (uses exact 3D IMRoPE fallback)
+      lo2, hi2 = setter.patch_slice(38, 80, spans)
+      arr2 = frq.numpy()
+      np.testing.assert_allclose(arr2[lo2:hi2], ref_mr[lo2:hi2], atol=0.0, rtol=0.0)
+      np.testing.assert_allclose(arr2[:lo2], ref_1d[:lo2], atol=0.0, rtol=0.0)
+      np.testing.assert_allclose(arr2[hi2:], ref_1d[hi2:], atol=0.0, rtol=0.0)
+      setter(None, 0)
+      np.testing.assert_allclose(frq.numpy(), ref_1d, atol=0.0, rtol=0.0)
+
+  def test_media_interleaves_with_text_and_keeps_live_log(self):
+    from tinygrad import Context, Tensor
+    from tinygrad.llm.serve import LLMServer, Request
+    from test.null.test_llm_ram_cache import _make_paged_stateful_cpu_runner
+
+    class _DummyMMProj:
+      device = "CPU"
+      def encode_preprocessed(self, patches, gh, gw, sha=None):
+        return Tensor.zeros(1, 2, 4, device="CPU"), 1, 2
+    class _ByteTok:
+      eos_id, bos_id = 0, None
+      _special_tokens: dict[str, int] = {}
+      def encode(self, s:str) -> list[int]: return [max(1, ord(c)) for c in s]
+      def decode(self, toks:list[int]) -> str: return "".join(chr(max(32, min(126, t))) for t in toks)
+      def is_end(self, tid:int) -> bool: return tid == 0
+      def stream_decoder(self): return lambda tid=None: "" if tid is None else self.decode([tid])
+    class _Tmpl:
+      def render(self, messages, tools=None, add_generation_prompt=True, **kwargs):
+        return "".join(f"{m['role']}:{m['content']}" for m in messages)
+
+    with Context(DEV="CPU"):
+      runner, _, _, _, _, _ = _make_paged_stateful_cpu_runner(
+        n_slots=4, num_pages=64, page_size=16, max_pages=32, max_context=512, chunk_sizes=(16,))
+      mrope_state = [False]
+      def _spy_mrope(spans, n=0):
+        mrope_state[0] = bool(spans)
+      def _spy_patch(lo, hi, spans):
+        mrope_state[0] = True
+        return (lo, hi)
+      _spy_mrope.patch_slice = _spy_patch
+      runner.slot_runners[0]._set_mrope_fn = _spy_mrope
+
+      srv = LLMServer(("127.0.0.1", 0), runner, "mock-mm-interleave", _ByteTok(), _Tmpl(),
+                      n_slots=4, prefill_chunk=16, mmproj=_DummyMMProj(), cache_ram_mb=4)
+      events: list[str] = []
+      orig_gen = srv.generate
+      def _slow_media_gen(req):
+        if req.image_specs:
+          req._media_mrope_spans = [(2, 1, 2)]
+          runner.slot_runners[0]._mrope_dirty = True
+          mrope_state[0] = True
+          for k in range(32):
+            events.append("M")
+            time.sleep(0.02)
+            yield 100 + k
+          return
+        yield from orig_gen(req)
+      srv.generate = _slow_media_gen
+
+      ad = srv._ensure_parallel_adapter()
+      orig_decode = ad.decode
+      text_saw_dirty_mrope = [False]
+      def _spy_decode(reqs):
+        if mrope_state[0]: text_saw_dirty_mrope[0] = True
+        events.append("T")
+        time.sleep(0.02)
+        return orig_decode(reqs)
+      ad.decode = _spy_decode
+
+      th = threading.Thread(target=srv.serve_forever, daemon=True)
+      th.start()
+      try:
+        t_req = Request([10, 11, 12, 13, 14, 15], lambda: False, max_tokens=20)
+        img_req = Request([20, 21, 22, 23], lambda: False, max_tokens=32,
+                          image_specs=[(2, None, 1, 2, "sha_img_interleave")])
+        srv.waiting.put(t_req)
+        srv.waiting.put(img_req)
+        t_toks, m_toks = [], []
+        while (tk := t_req.out.get(timeout=10.0)) is not None: t_toks.append(tk)
+        while (tk := img_req.out.get(timeout=10.0)) is not None: m_toks.append(tk)
+        self.assertEqual(len(t_toks), 20)
+        self.assertEqual(m_toks, list(range(100, 132)))
+        self.assertFalse(text_saw_dirty_mrope[0], "text decode must ALWAYS see 1D RoPE, never slot-0 mRoPE")
+        self.assertFalse(mrope_state[0], "mRoPE must be restored to 1D after media finishes")
+        transitions = sum(1 for a, b in zip(events, events[1:]) if a != b)
+        self.assertGreaterEqual(transitions, 2, f"expected interleaved M/T bursts, got {''.join(events)}")
+      finally:
+        srv.shutdown()
+        th.join(5)
+        srv.server_close()
+
+  def test_trace_bus_unix_socket_zero_overhead_and_pubsub(self):
+    import os, socket, tempfile, requests as req_lib
+    from tinygrad.helpers import Context
+    from tinygrad.llm.serve import LLMServer
+    from test.null.test_llm_ram_cache import _make_paged_stateful_cpu_runner
+
+    class _ByteTok:
+      eos_id, bos_id = 0, None
+      _special_tokens: dict[str, int] = {}
+      def encode(self, s:str) -> list[int]: return [max(1, ord(c)) for c in s]
+      def decode(self, toks:list[int]) -> str: return "".join(chr(max(32, min(126, t))) for t in toks)
+      def is_end(self, tid:int) -> bool: return tid == 0
+      def stream_decoder(self): return lambda tid=None: "" if tid is None else self.decode([tid])
+    class _Tmpl:
+      def render(self, messages, tools=None, add_generation_prompt=True, **kwargs):
+        return "".join(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in messages)
+
+    with tempfile.TemporaryDirectory() as td, Context(DEV="CPU"):
+      sock_path = os.path.join(td, "trace.sock")
+      runner, _, _, _, _, _ = _make_paged_stateful_cpu_runner(
+        n_slots=2, num_pages=64, page_size=16, max_pages=32, max_context=512, chunk_sizes=(128,))
+      srv = LLMServer(("127.0.0.1", 0), runner, "trace-model", _ByteTok(), _Tmpl(),
+                      n_slots=2, prefill_chunk=128, cache_ram_mb=4, api_key="secret123", trace_sock=sock_path)
+      th = threading.Thread(target=srv.serve_forever, daemon=True)
+      th.start()
+      time.sleep(0.05)
+      try:
+        self.assertFalse(srv.trace.has_subscribers)
+        called = [False]
+        srv.trace.emit_lazy("noop", lambda: (called.__setitem__(0, True), {})[1])
+        self.assertFalse(called[0])
+
+        cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        cli.settimeout(3.0)
+        cli.connect(sock_path)
+        f = cli.makefile("r", encoding="utf-8")
+        hello = json.loads(f.readline())
+        self.assertEqual(hello["event"], "hello")
+        self.assertEqual(hello["model"], "trace-model")
+        for _ in range(50):
+          if srv.trace.has_subscribers: break
+          time.sleep(0.01)
+        self.assertTrue(srv.trace.has_subscribers)
+
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        hdrs = {"Authorization": "Bearer secret123", "User-Agent": "opencode-test/1.0"}
+        sys_txt = "S" * 160
+        r1 = req_lib.post(f"{base}/v1/chat/completions", headers=hdrs, json={
+          "messages": [{"role": "system", "content": sys_txt}, {"role": "user", "content": "A" * 100}],
+          "tools": [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}],
+          "max_tokens": 2,
+        }, timeout=10)
+        self.assertEqual(r1.status_code, 200)
+
+        evts: list[dict] = []
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+          ev = json.loads(f.readline())
+          evts.append(ev)
+          if ev["event"] == "req_done": break
+        names = [e["event"] for e in evts]
+        self.assertIn("req_received", names)
+        self.assertIn("req_attached", names)
+        self.assertIn("prefill_done", names)
+        self.assertIn("req_done", names)
+        recv = next(e for e in evts if e["event"] == "req_received")
+        self.assertEqual(recv["headers"].get("Authorization"), "***")
+        self.assertEqual(recv["headers"].get("User-Agent"), "opencode-test/1.0")
+        self.assertEqual(recv["tool_names"], ["read_file"])
+
+        # Disconnect subscriber -> must clean up without affecting subsequent requests
+        f.close(); cli.close()
+        r2 = req_lib.post(f"{base}/v1/chat/completions", headers=hdrs, json={
+          "messages": [{"role": "system", "content": sys_txt}, {"role": "user", "content": "B" * 100}],
+          "max_tokens": 2,
+        }, timeout=10)
+        self.assertEqual(r2.status_code, 200)
+      finally:
+        srv.shutdown()
+        th.join(5)
+        srv.server_close()
+      self.assertFalse(os.path.exists(sock_path), "trace socket must be unlinked on shutdown")
+
 if __name__ == '__main__':
   unittest.main()

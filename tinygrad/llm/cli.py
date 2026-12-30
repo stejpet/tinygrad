@@ -444,15 +444,10 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
   mrope_meta = ext.get("mrope_meta")
   set_mrope_fn = None
   if mrope_frq_ts and mrope_meta:
-    from tinygrad.llm.mmproj import compute_mrope_table
+    from tinygrad.llm.runner import make_mrope_setter
     _mr_flen, _mr_rdim, _mr_theta, _mr_secs = int(mrope_meta[0]), int(mrope_meta[1]), float(mrope_meta[2]), tuple(int(x) for x in mrope_meta[3])
-    def _set_mrope_loaded(image_spans, prompt_len:int=0) -> None:
-      if _mr_rdim <= 0: return
-      tbl = compute_mrope_table(_mr_flen, image_spans or (), rope_dim=_mr_rdim, sections=_mr_secs, theta=_mr_theta)
-      raw = memoryview(tbl).cast("B")
-      _copy_host_to_bufs([(b, raw) for ft in mrope_frq_ts for b in _tensor_buffers(ft)])
-    _set_mrope_loaded(None, 0)
-    set_mrope_fn = _set_mrope_loaded
+    set_mrope_fn = make_mrope_setter(mrope_frq_ts, _mr_flen, _mr_rdim, _mr_theta, _mr_secs, initialized=False)
+    set_mrope_fn(None, 0)
   vision_kernels = get_vision_kernels(arch)
   prefill_chunk = ext.get("prefill_chunk")
   max_batch_decode = int(ext.get("max_batch_decode", min(n_slots, 4)))
@@ -648,6 +643,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
                       help="Directory for persistent on-disk system-prompt prefix cache across restarts (supports ~; disabled if unset)")
   parser.add_argument("--cache_disk_mb", "--cache-disk-mb", dest="cache_disk_mb", type=int, default=4096,
                       help="Disk quota in MiB for persistent prefix cache (default 4096)")
+  parser.add_argument("--trace_sock", "--trace-sock", dest="trace_sock", default=None, metavar="PATH",
+                      help="Unix domain socket path for live NDJSON trace events (default /tmp/tinygrad-llm-<port>.sock; '' or 0 disables)")
   parser.add_argument("--cache_disk_ttl_days", "--cache-disk-ttl-days", dest="cache_disk_ttl_days", type=float, default=14.0,
                       help="Automatically expire unused on-disk prefix cache entries after N days (default 14.0; 0 disables)")
   parser.add_argument("--mmproj", default=None, metavar="PATH",
@@ -814,12 +811,16 @@ def main():
     import signal
     model._model_path = str(path)
     model._lora_specs = loras
+    tsock = args.trace_sock if args.trace_sock is not None else os.environ.get("LLM_TRACE_SOCK")
+    if tsock is None: tsock = f"/tmp/tinygrad-llm-{args.serve}.sock"
+    elif tsock in ("", "0", "none", "off", "false"): tsock = None
     srv = LLMServer((args.host, args.serve), model, model_name, tok, template,
                     default_temp=args.temp, default_top_p=args.top_p, default_top_k=args.top_k, default_min_p=args.min_p,
                     default_max_tokens=args.predict, api_key=args.api_key, chat_template_kwargs=chat_template_kwargs,
                     n_slots=args.parallel, mmproj=mmproj, cache_ram_mb=args.cache_ram,
                     cache_dir=args.cache_dir, cache_disk_mb=args.cache_disk_mb,
-                    cache_disk_ttl_days=args.cache_disk_ttl_days, model_path=str(path), lora_specs=loras)
+                    cache_disk_ttl_days=args.cache_disk_ttl_days, model_path=str(path), lora_specs=loras,
+                    trace_sock=tsock)
     signal.signal(signal.SIGTERM, lambda *_: srv.shutdown())
     try:
       srv.serve_forever()

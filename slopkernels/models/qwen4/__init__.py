@@ -1901,17 +1901,8 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     return _embd_step
 
   mrope_sections = tuple(int(x) for x in kv.get("qwen4exp.rope.dimension_sections", (11, 11, 10, 0)))
-  def _set_mrope(image_spans:Sequence[tuple[int, int, int]]|None, prompt_len:int=0) -> None:
-    if c.rope_dim <= 0: return
-    tbl = compute_mrope_table(f_len, image_spans or (), rope_dim=c.rope_dim, sections=mrope_sections, theta=c.rope_theta)
-    raw = memoryview(tbl).cast("B")
-    for frq_t in frq_by_dev.values():
-      for b in _tensor_buffers(frq_t):
-        b.ensure_allocated()
-        if Device.DEFAULT == "NULL" or (isinstance(b.device, str) and b.device.startswith("NULL")): continue
-        b.allocator.dev.synchronize()
-        if (host := b._host_mv()) is not None: host[:] = raw
-        else: b.copy_from(Buffer("NPY", b.nbytes, opaque=raw))
+  from tinygrad.llm.runner import make_mrope_setter
+  _set_mrope = make_mrope_setter(list(frq_by_dev.values()), f_len, c.rope_dim, c.rope_theta, mrope_sections, initialized=True)
 
   def _make_pipe_stage_fxns(bank:_SlotBank, use_mtp:bool=False) -> list[Callable]|None:
     if not (amd_pipe and len(stages) >= 2 and len(stages) == len({d for d, _ in stages})): return None

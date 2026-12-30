@@ -132,6 +132,78 @@ def _copy_host_to_bufs(ops:Sequence[tuple[Buffer, memoryview]]) -> None:
       b.copy_from(Buffer("NPY", b.nbytes, opaque=raw))
   if by_dev: _run_batch_copy_host(by_dev, to_device=True)
 
+def _copy_host_to_bufs_slice(ops:Sequence[tuple[Buffer, int, memoryview]]) -> None:
+  by_dev: dict[Any, list[tuple[Buffer, int, memoryview, int]]] = {}
+  for b, off, raw in ops:
+    nbytes = len(raw)
+    if nbytes <= 0: continue
+    b.ensure_allocated()
+    if Device.DEFAULT == "NULL" or (isinstance(b.device, str) and b.device.startswith("NULL")): continue
+    if (host := b._host_mv()) is not None:
+      b.allocator.dev.synchronize()
+      host[off:off+nbytes] = raw
+    elif _dev_can_batch_copy(dev := Device[b.device]):
+      by_dev.setdefault(dev, []).append((b, off, raw, nbytes))
+    else:
+      b.allocator.dev.synchronize()
+      dst = b if (off == 0 and nbytes == b.nbytes) else b.view(nbytes, off)
+      dst.copy_from(Buffer("NPY", nbytes, opaque=raw))
+  if by_dev: _run_batch_copy_host(by_dev, to_device=True)
+
+def make_mrope_setter(frq_ts:Sequence[Tensor], f_len:int, rope_dim:int, theta:float,
+                      sections:Sequence[int], *, initialized:bool=False) -> Callable:
+  """Creates a fast slice-aware M-RoPE setter with .patch_slice(lo, hi, spans) for concurrent media+text."""
+  from tinygrad.llm.mmproj import compute_mrope_table, compute_rope_1d_slice, mrope_delta
+  row_bytes = rope_dim * 4
+  dirty: list[tuple[int, int]|None] = [None]
+  inited: list[bool] = [initialized]
+  def _write(lo:int, tbl:np.ndarray) -> None:
+    if tbl.shape[0] <= 0: return
+    raw = memoryview(tbl).cast("B")
+    off = lo * row_bytes
+    _copy_host_to_bufs_slice([(b, off, raw) for ft in frq_ts for b in _tensor_buffers(ft)])
+  def _restore_dirty() -> None:
+    if dirty[0] is None: return
+    lo, hi = dirty[0]
+    _write(lo, compute_rope_1d_slice(lo, hi, rope_dim=rope_dim, theta=theta))
+    dirty[0] = None
+  def _set_mrope(image_spans:Sequence[tuple[int, int, int]]|None, prompt_len:int=0) -> None:
+    if rope_dim <= 0: return
+    if image_spans:
+      max_img = max((off + ny * nx for off, ny, nx in image_spans), default=0)
+      hi = min(f_len, max(prompt_len + 256, max_img + 256)) if prompt_len > 0 else f_len
+      if dirty[0] is not None and dirty[0][1] > hi:
+        _write(hi, compute_rope_1d_slice(hi, dirty[0][1], rope_dim=rope_dim, theta=theta))
+      tbl = compute_mrope_table(hi, image_spans, rope_dim=rope_dim, sections=sections, theta=theta)
+      _write(0, tbl)
+      dirty[0] = (0, hi)
+      inited[0] = True
+    else:
+      if not inited[0]:
+        _write(0, compute_rope_1d_slice(0, f_len, rope_dim=rope_dim, theta=theta))
+        dirty[0] = None
+        inited[0] = True
+      else:
+        _restore_dirty()
+  def _patch_slice(lo:int, hi:int, image_spans:Sequence[tuple[int, int, int]]) -> tuple[int, int]:
+    if rope_dim <= 0 or not image_spans: return (0, 0)
+    lo_a = max(0, (lo // 16) * 16)
+    hi_a = min(f_len, max(lo_a + 16, hi))
+    if hi_a <= lo_a: return (0, 0)
+    _restore_dirty()
+    max_img = max(off + ny * nx for off, ny, nx in image_spans)
+    if lo_a >= max_img:
+      delta = mrope_delta(image_spans)
+      tbl = compute_rope_1d_slice(lo_a - delta, hi_a - delta, rope_dim=rope_dim, theta=theta)
+    else:
+      tbl = np.ascontiguousarray(compute_mrope_table(hi_a, image_spans, rope_dim=rope_dim, sections=sections, theta=theta)[lo_a:hi_a])
+    _write(lo_a, tbl)
+    dirty[0] = (lo_a, hi_a)
+    inited[0] = True
+    return (lo_a, hi_a)
+  _set_mrope.patch_slice = _patch_slice  # type: ignore[attr-defined]
+  return _set_mrope
+
 def _snapshot_states(states:list[Tensor]) -> list[list[memoryview]]:
   bufs = [[b.ensure_allocated() for b in _tensor_buffers(t)] for t in states]
   out: list[list[memoryview|None]] = [[None] * len(row) for row in bufs]

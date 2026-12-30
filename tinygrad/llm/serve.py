@@ -1,5 +1,5 @@
 from __future__ import annotations
-import collections, functools, hmac, html, inspect, json, os, pathlib, queue, re, shutil, socket, socketserver, sys, threading, time, traceback, typing, urllib.parse, uuid
+import collections, functools, hashlib, hmac, html, inspect, json, os, pathlib, queue, re, select, shutil, socket, socketserver, sys, threading, time, traceback, typing, urllib.parse, uuid
 from tinygrad.helpers import DEBUG, colored, getenv, stderr_log
 from tinygrad.viz.serve import TCPServerWithReuse, Handler as VizHandler
 from tinygrad.llm.tokenizer import SimpleTokenizer
@@ -376,6 +376,114 @@ class _LiveLog:
     self.active.clear()
     self._clear()
 
+_REDACT_HEADERS = frozenset({"authorization", "x-api-key", "proxy-authorization", "cookie"})
+
+def _redact_headers(headers:typing.Any) -> dict[str, str]:
+  out: dict[str, str] = {}
+  if headers is None: return out
+  for k, v in headers.items():
+    out[k] = "***" if k.lower() in _REDACT_HEADERS else v
+  return out
+
+def _tok_sha(ids:typing.Sequence[int]) -> str:
+  h = hashlib.sha256()
+  for t in ids: h.update(int(t).to_bytes(4, "little", signed=True))
+  return h.hexdigest()[:12]
+
+class _TraceBus:
+  """Zero-overhead Unix domain socket NDJSON trace broadcaster (does no work when no subscriber is connected)."""
+  def __init__(self, path:str|os.PathLike[str]|None=None, hello:dict[str, typing.Any]|None=None):
+    self.path: str|None = os.path.expanduser(os.fspath(path)) if path else None
+    self._hello: dict[str, typing.Any] = dict(hello or {})
+    self.snapshot_fn: typing.Callable[[], dict[str, typing.Any]]|None = None
+    self._subs: list[socket.socket] = []
+    self._lock = threading.Lock()
+    self._stop = threading.Event()
+    self._srv: socket.socket|None = None
+    self._th: threading.Thread|None = None
+    if self.path and hasattr(socket, "AF_UNIX"):
+      try:
+        if os.path.exists(self.path): os.unlink(self.path)
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.bind(self.path)
+        os.chmod(self.path, 0o600)
+        s.listen(8)
+        s.setblocking(False)
+        self._srv = s
+        self._th = threading.Thread(target=self._accept_loop, daemon=True, name="TraceSocket")
+        self._th.start()
+      except OSError as e:
+        stderr_log(f"*** trace sock disabled ({self.path}): {e}\n")
+        self.path = None
+        if self._srv is not None:
+          try: self._srv.close()
+          except OSError: pass
+          self._srv = None
+
+  @property
+  def has_subscribers(self) -> bool: return bool(self._subs)
+
+  def _accept_loop(self) -> None:
+    srv = self._srv
+    while srv is not None and not self._stop.is_set():
+      try:
+        r, _, _ = select.select([srv], [], [], 0.25)
+        if not r: continue
+        conn, _ = srv.accept()
+        conn.setblocking(False)
+        if self._hello or self.snapshot_fn is not None:
+          payload = dict(self._hello)
+          if self.snapshot_fn is not None:
+            try: payload.update(self.snapshot_fn())
+            except Exception: pass
+          msg = (json.dumps({"ts": round(time.time(), 3), "event": "hello", **payload}, default=str) + "\n").encode("utf-8")
+          try: conn.sendall(msg)
+          except OSError:
+            try: conn.close()
+            except OSError: pass
+            continue
+        with self._lock: self._subs.append(conn)
+      except OSError:
+        if self._stop.is_set(): break
+
+  def emit(self, event:str, **data:typing.Any) -> None:
+    if not self._subs: return
+    line = (json.dumps({"ts": round(time.time(), 3), "event": event, **data}, default=str) + "\n").encode("utf-8")
+    dead: list[socket.socket] = []
+    with self._lock:
+      for c in self._subs:
+        try: c.sendall(line)
+        except BlockingIOError: pass
+        except OSError: dead.append(c)
+      if dead:
+        for c in dead:
+          try: c.close()
+          except OSError: pass
+        self._subs = [c for c in self._subs if c not in dead]
+
+  def emit_lazy(self, event:str, fn:typing.Callable[[], dict[str, typing.Any]]) -> None:
+    if not self._subs: return
+    try: data = fn()
+    except Exception as e: data = {"trace_error": str(e)}
+    self.emit(event, **data)
+
+  def close(self) -> None:
+    self._stop.set()
+    srv, self._srv = self._srv, None
+    if srv is not None:
+      try: srv.close()
+      except OSError: pass
+    with self._lock:
+      for c in self._subs:
+        try: c.close()
+        except OSError: pass
+      self._subs.clear()
+    if self.path:
+      try:
+        if os.path.exists(self.path): os.unlink(self.path)
+      except OSError: pass
+
 class Request(SchedulerRequest):
   def __init__(self, ids:list[int], disconnected:typing.Callable[[], bool], max_tokens:int|None=None, temperature:float=0.0,
                top_k:int=0, top_p:float=1.0, min_p:float=0.0, stop:list[str]|None=None, log_prefix:str="",
@@ -396,6 +504,9 @@ class Request(SchedulerRequest):
     self.draft_n_accepted = 0
     self._submit_t = time.perf_counter()
     self._attach_t: float|None = None
+    self.req_id: str = uuid.uuid4().hex[:8]
+    self._live_managed: bool = False
+    self._media_mrope_spans: list[tuple[int, int, int]] = []
 
   def format_log_prefix(self) -> str:
     if not self.log_path: return self.log_prefix
@@ -607,6 +718,7 @@ class Handler(VizHandler):
         if use_ping: last_emit = time.monotonic()
         if (parsed := parse_tool_call(inner, tool_schemas)) is None:
           stderr_log(f"{colored('failed to parse tool call', 'red')}: {inner[:200]}\n")
+          self.server.trace.emit("tool_parse_failed", snippet=inner[:300])
           yield chunk({"content":raw})  # don't silently drop output the client can't use
         else:
           name, args = parsed
@@ -741,10 +853,17 @@ class Handler(VizHandler):
       log_prefix += f"prep:{prep_ms:5.0f} ms{_log_sep()}"
       if len(ids) >= self.server.model.max_context:
         stderr_log(log_prefix + f"{colored('context length exceeded', 'red')}  in:{len(ids):5d}  max:{self.server.model.max_context:5d}\n")
+        self.server.trace.emit("req_error", path=path, code="context_length_exceeded", in_tokens=len(ids), max_context=self.server.model.max_context)
         return self._send_error(400, f"prompt has {len(ids)} tokens, but the model context is {self.server.model.max_context}",
                                 param="prompt", code="context_length_exceeded")
       req = Request(ids, functools.partial(disconnected, self.connection), max_tokens=max_tokens, temperature=temperature,
                     top_k=top_k, top_p=top_p, min_p=min_p, stop=stop, log_prefix=log_prefix, log_path=path, prep_ms=prep_ms)
+      self.server.trace.emit_lazy("req_received", lambda: {
+        "req_id": req.req_id, "path": path, "client": f"{self.client_address[0]}:{self.client_address[1]}",
+        "headers": _redact_headers(self.headers), "model": body.get("model") or self.server.model_name,
+        "stream": bool(body.get("stream")), "max_tokens": max_tokens, "temperature": temperature,
+        "in_tokens": len(ids), "prep_ms": round(prep_ms, 1), "prompt_sha": _tok_sha(ids),
+      })
       stream_options = body.get("stream_options") or {}
       include_usage = not body.get("stream") or stream_options.get("include_usage", False)
       continuous_usage = include_usage and stream_options.get("continuous_usage_stats", False)
@@ -884,6 +1003,7 @@ class Handler(VizHandler):
       log_prefix += f"eff:{colored(f'{eff_re:5s}', 'cyan')}{_log_sep()}"
     if len(ids) >= self.server.model.max_context:
       stderr_log(log_prefix + f"{colored('context length exceeded', 'red')}  in:{len(ids):5d}  max:{self.server.model.max_context:5d}\n")
+      self.server.trace.emit("req_error", path=path, code="context_length_exceeded", eff=eff_re, in_tokens=len(ids), max_context=self.server.model.max_context)
       return self._send_error(400, f"prompt has {len(ids)} tokens, but the model context is {self.server.model.max_context}",
                               param="messages", code="context_length_exceeded")
 
@@ -896,6 +1016,26 @@ class Handler(VizHandler):
     req = Request(ids, functools.partial(disconnected, self.connection), max_tokens=max_tokens, temperature=temperature,
                   top_k=top_k, top_p=top_p, min_p=min_p, stop=stop, log_prefix=log_prefix, image_specs=image_specs,
                   system_prefix_len=sys_prefix_len, log_path=path, prep_ms=prep_ms, log_eff=eff_re)
+    if self.server.trace.has_subscribers:
+      def _msg_preview(m:dict, tail:bool=False) -> str:
+        c = m.get("content")
+        s = c if isinstance(c, str) else json.dumps(c, ensure_ascii=False)
+        return (s[-200:] if tail else s[:160]) if s else ""
+      self.server.trace.emit_lazy("req_received", lambda: {
+        "req_id": req.req_id, "path": path, "client": f"{self.client_address[0]}:{self.client_address[1]}",
+        "headers": _redact_headers(self.headers), "model": body.get("model") or self.server.model_name,
+        "eff": eff_re, "stream": bool(body.get("stream")), "max_tokens": max_tokens, "temperature": temperature,
+        "tools_count": len(tools) if isinstance(tools, list) else 0,
+        "tool_names": [(t.get("function") or {}).get("name") for t in (tools or []) if isinstance(t, dict)][:32],
+        "tool_choice": tool_choice, "n_messages": len(messages),
+        "roles": [m.get("role") for m in messages[-16:]],
+        "has_reasoning_history": any(bool(m.get("reasoning_content")) for m in messages),
+        "n_images": len(image_specs) if image_specs else 0, "in_tokens": len(ids),
+        "sys_prefix_len": sys_prefix_len, "prep_ms": round(prep_ms, 1),
+        "sys_sha": _tok_sha(ids[:sys_prefix_len]) if sys_prefix_len > 0 else None, "prompt_sha": _tok_sha(ids),
+        "first_msg": _msg_preview(messages[0]) if messages else "",
+        "last_msg": _msg_preview(messages[-1], tail=True) if messages else "",
+      })
     stream_options = body.get("stream_options") or {}
     include_usage = not body.get("stream") or stream_options.get("include_usage", False)
     continuous_usage = include_usage and stream_options.get("continuous_usage_stats", False)
@@ -940,6 +1080,19 @@ class _ParallelReqMeta:
   last_live_t: float = 0.0
   tg_hist: collections.deque[tuple[float, int]] = field(default_factory=collections.deque)
   pp_hist: collections.deque[tuple[float, int]] = field(default_factory=collections.deque)
+  trace_attached: bool = False
+  last_trace_t: float = 0.0
+
+@dataclass
+class _ActiveMedia:
+  req: Request
+  meta: _ParallelReqMeta
+  gen: typing.Iterator[int]
+  spans: list[tuple[int, int, int]] = field(default_factory=list)
+  slot0: typing.Any = None
+  mrope_active: bool = False
+  mrope_hi: int = 0
+  reserved_slot0: bool = False
 
 class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
   daemon_threads = True
@@ -949,7 +1102,8 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
                n_slots:int|None=None, prefill_chunk:int|None=None, decode_burst:int|None=None,
                mmproj:Qwen3VLVisionEncoder|None=None, image_pad_id:int|None=None, cache_ram_mb:int|None=None,
                cache_dir:str|os.PathLike[str]|None=None, cache_disk_mb:int=4096, cache_disk_ttl_days:float=14.0,
-               model_path:str|os.PathLike[str]|None=None, lora_specs:typing.Sequence[typing.Any]|None=None):
+               model_path:str|os.PathLike[str]|None=None, lora_specs:typing.Sequence[typing.Any]|None=None,
+               trace_sock:str|os.PathLike[str]|None=None):
     self.model, self.model_name, self.tok, self.template = model, model_name, tok, template
     self.default_temp, self.default_top_p, self.default_top_k, self.default_min_p = default_temp, default_top_p, default_top_k, default_min_p
     self.default_max_tokens = default_max_tokens
@@ -1008,6 +1162,9 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
                            for item in self.lora_specs)
         stderr_log(f"*** loras: {lora_s}\n")
     super().__init__(server_address, Handler)
+    self.trace = _TraceBus(trace_sock, hello={"model": self.model_name, "n_slots": self.n_slots,
+                                              "max_context": getattr(self.model, "max_context", 0)})
+    if self.trace.path: stderr_log(f"*** trace sock: {self.trace.path}\n")
 
   def ram_cache_stats(self) -> dict[str, int]:
     if self._adapter is not None and hasattr(self._adapter, "ram_cache_stats"):
@@ -1090,7 +1247,111 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
 
     live = _LiveLog(footer_fn=_live_footer)
 
+    def _prefix_diff_info(req:Request, cur_slot:int|None) -> dict[str, typing.Any]|None:
+      ids = req.ids
+      if not ids or len(ids) - req.cached_tokens <= 64 or not hasattr(adapter, "runner"): return None
+      best_lcp, best_slot, best_peer = -1, None, None
+      for s, sr in enumerate(adapter.runner.slot_runners):
+        if s == cur_slot: continue
+        cand = adapter.active[s].ids if (s in adapter.active and hasattr(adapter.active[s], "ids")) else getattr(sr, "_cached_tokens", None)
+        if not cand: continue
+        lim = min(len(ids), len(cand))
+        lcp = 0
+        while lcp < lim and ids[lcp] == cand[lcp]: lcp += 1
+        if lcp > best_lcp: best_lcp, best_slot, best_peer = lcp, s, cand
+      if best_peer is None or best_lcp <= 0: return None
+      lo = max(0, best_lcp - 12)
+      hi_r = min(len(ids), best_lcp + 24)
+      hi_p = min(len(best_peer), best_lcp + 24)
+      try:
+        req_snip = self.tok.decode(list(ids[lo:hi_r]))
+        peer_snip = self.tok.decode(list(best_peer[lo:hi_p]))
+      except Exception:
+        req_snip, peer_snip = str(list(ids[lo:hi_r])), str(list(best_peer[lo:hi_p]))
+      return {"peer_slot": best_slot, "common_prefix": best_lcp, "peer_len": len(best_peer),
+              "req_at_div": req_snip[-160:], "peer_at_div": peer_snip[-160:]}
+
+    def _footer_stats() -> dict[str, typing.Any]:
+      pm = adapter.runner.page_manager if hasattr(adapter, "runner") else None
+      rc = getattr(adapter, "ram_cache", None)
+      return {
+        "active_slots": sorted(adapter.active.keys()) if hasattr(adapter, "active") else [],
+        "kv_used_toks": (pm.num_used_pages * pm.page_size) if pm is not None else None,
+        "kv_total_toks": (pm.num_pages * pm.page_size) if pm is not None else None,
+        "ram_used_mb": round(rc.used_bytes / (1024 * 1024), 1) if (rc is not None and rc.enabled) else None,
+        "ram_max_mb": round(rc.max_bytes / (1024 * 1024), 1) if (rc is not None and rc.enabled) else None,
+        "ram_entries": len(rc._entries) if (rc is not None and rc.enabled) else None,
+        "preemptions": getattr(adapter, "preemptions", 0),
+      }
+
+    def _trace_progress(req:Request, meta:_ParallelReqMeta, now:float, *, force:bool=False) -> None:
+      if not self.trace.has_subscribers: return
+      if not force and now - meta.last_trace_t < 1.0: return
+      meta.last_trace_t = now
+      def _build():
+        cached = req.cached_tokens
+        new_in = len(req.ids) - cached
+        n_out = len(req.generated)
+        if meta.pt is None:
+          pf_done = max(0, req.n - cached)
+          phase = "encoding_image" if (req._live_managed and req._attach_t is None) else "prefilling"
+          pp_live = round(_window_rate(meta.pp_hist, now, pf_done), 1) if pf_done > 0 else 0.0
+          return {"req_id": req.req_id, "slot": meta.slot, "eff": req.log_eff, "phase": phase,
+                  "cached_tokens": cached, "pf_done": pf_done, "new_in": new_in, "pp_tok_s": pp_live,
+                  "elapsed_s": round(now - meta.st, 2), **_footer_stats()}
+        tg_live = round(_window_tg(meta.tg_hist, now, n_out), 1)
+        mtp_pct = round(100.0 * req.draft_n_accepted / req.draft_n, 1) if req.draft_n > 0 else None
+        return {"req_id": req.req_id, "slot": meta.slot, "eff": req.log_eff, "phase": "decoding",
+                "out_tokens": n_out, "tg_tok_s": tg_live, "mtp_pct": mtp_pct,
+                "elapsed_s": round(now - meta.st, 2), **_footer_stats()}
+      self.trace.emit_lazy("req_progress", _build)
+
+    def _trace_done(req:Request, meta:_ParallelReqMeta, now:float, *, media:bool=False) -> None:
+      if not self.trace.has_subscribers: return
+      def _build():
+        pt = meta.pt if meta.pt is not None else now
+        pf_st = meta.attach_t if meta.attach_t is not None and meta.attach_t < pt else meta.st
+        new_in = len(req.ids) - req.cached_tokens
+        n_out = len(req.generated)
+        pp_s = round(new_in / max(pt - pf_st, 1e-9), 1) if new_in > 0 else 0.0
+        tg_s = round(n_out / (now - pt), 1) if n_out > 1 and now > pt else 0.0
+        mtp_pct = round(100.0 * req.draft_n_accepted / req.draft_n, 1) if req.draft_n > 0 else None
+        return {
+          "req_id": req.req_id, "slot": meta.slot, "media": media, "eff": req.log_eff,
+          "in_tokens": len(req.ids), "cached_tokens": req.cached_tokens, "new_in": new_in,
+          "cache_pct": round(100.0 * req.cached_tokens / max(len(req.ids), 1), 1), "cache_source": req.cache_source,
+          "prep_ms": round(req.prep_ms, 1), "restore_ms": round(req.restore_ms, 1),
+          "prompt_ms": round(req.prompt_ms, 1), "pp_tok_s": pp_s, "tg_tok_s": tg_s,
+          "out_tokens": n_out, "draft_n": req.draft_n, "draft_n_accepted": req.draft_n_accepted, "mtp_pct": mtp_pct,
+          "total_ms": round((now - meta.st) * 1e3, 1), "finish_reason": req.finish_reason,
+          "disconnected": bool(req.disconnected()), "error": str(req.error) if req.error else None,
+          **_footer_stats(),
+        }
+      self.trace.emit_lazy("req_done", _build)
+
+    def _trace_attached(req:Request, meta:_ParallelReqMeta) -> None:
+      if meta.trace_attached or not self.trace.has_subscribers: return
+      meta.trace_attached = True
+      def _build():
+        pm = adapter.runner.page_manager if hasattr(adapter, "runner") else None
+        new_in = len(req.ids) - req.cached_tokens
+        return {
+          "req_id": req.req_id, "slot": meta.slot, "in_tokens": len(req.ids),
+          "cached_tokens": req.cached_tokens, "new_in": new_in,
+          "cache_pct": round(100.0 * req.cached_tokens / max(len(req.ids), 1), 1),
+          "cache_source": req.cache_source, "prep_ms": round(req.prep_ms, 1), "restore_ms": round(req.restore_ms, 1),
+          "mtp_ready": bool(getattr(req.state, "mtp_ready", False)) if req.state is not None else None,
+          "active_slots": sorted(adapter.active.keys()) if hasattr(adapter, "active") else [],
+          "kv_used_pages": pm.num_used_pages if pm is not None else None,
+          "kv_total_pages": pm.num_pages if pm is not None else None,
+          "prefix_diff": _prefix_diff_info(req, meta.slot),
+        }
+      self.trace.emit_lazy("req_attached", _build)
+
     def _sync_slot(req:Request, meta:_ParallelReqMeta, now:float) -> str:
+      if req._live_managed:
+        if req._attach_t is not None: meta.attach_t = req._attach_t
+        return f"[slot {meta.slot}] " if meta.slot is not None else ""
       if req.state is not None and hasattr(req.state, "slot"):
         meta.slot = req.state.slot
         if req._attach_t is not None: meta.attach_t = req._attach_t
@@ -1105,9 +1366,11 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       new_in = len(req.ids) - cached
       cache_s = _format_cache_hit(cached, len(req.ids), req.cache_source)
       head = f"{req.format_log_prefix()}{slot_s}in:{colored(f'{cached:5d}', 'yellow')} +{new_in:5d}{_log_sep()}{cache_s}{_log_sep()}"
-      if not done and req.state is None and meta.attach_t is not None:
+      if not done and not req._live_managed and req.state is None and meta.attach_t is not None:
         return head + colored(f"paused (waiting for KV, out:{len(req.generated)})...", "yellow")
       if meta.pt is None and not done:
+        if req._live_managed and req._attach_t is None:
+          return head + colored("encoding image...", "yellow")
         pf_done = max(0, req.n - cached)
         pp_live = _window_rate(meta.pp_hist, now, pf_done) if pf_done > 0 else 0.0
         pp_part = f"pp:{pp_live:4.0f} tok/s{_log_sep()}" if pp_live > 0 else ""
@@ -1137,6 +1400,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       if (meta := tracked.get(req)) is not None:
         now = time.perf_counter()
         _sync_slot(req, meta, now)
+        _trace_attached(req, meta)
         _record_pp(req, meta, now, req.n)
         meta.last_live_t = now
         line = _format_req_line(req, meta, now, done=False)
@@ -1144,14 +1408,15 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
         live.update(req, line)
 
     def _on_prefill_progress(req:Request, pos:int) -> None:
-      if not live.tty: return
+      if not live.tty and not self.trace.has_subscribers: return
       if (meta := tracked.get(req)) is not None:
         now = time.perf_counter()
         _record_pp(req, meta, now, pos)
-        if now - meta.last_live_t >= 0.25:
-          req.n = pos
+        req.n = pos
+        if live.tty and now - meta.last_live_t >= 0.25:
           meta.last_live_t = now
           live.update(req, _format_req_line(req, meta, now, done=False))
+        _trace_progress(req, meta, now)
 
     auto_pace = (self.decode_burst is None and "SCHED_DECODE_BURST" not in os.environ
                  and "SCHED_DECODE_PREFILL_CHUNK" not in os.environ)
@@ -1164,6 +1429,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     def _enqueue(req:Request) -> None:
       if req.disconnected():
         live.emit(req.format_log_prefix() + f"{colored('cancelled while queued', 'red')}\n")
+        self.trace.emit("req_cancelled", req_id=req.req_id, stage="queue")
         req.out.put(None)
         return
       if req.image_specs:
@@ -1180,6 +1446,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       for r in media_queue:
         if r.disconnected():
           live.emit(r.format_log_prefix() + f"{colored('cancelled while queued', 'red')}\n")
+          self.trace.emit("req_cancelled", req_id=r.req_id, stage="media_queue")
           r.out.put(None)
         else:
           kept.append(r)
@@ -1191,29 +1458,155 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
         return bool(adapter.can_run_media_on_slot0(media_queue[0].ids))
       return bool(sched.idle)
 
-    def _run_media(req:Request) -> None:
-      live.clear_all()
+    active_media: _ActiveMedia|None = None
+
+    def _trace_snapshot() -> dict[str, typing.Any]:
+      now = time.perf_counter()
+      reqs_snap = []
+      for r, m in list(tracked.items()):
+        reqs_snap.append({"req_id": r.req_id, "slot": m.slot, "eff": r.log_eff, "in": len(r.ids),
+                          "cached": r.cached_tokens, "n": r.n, "out": len(r.generated),
+                          "elapsed_s": round(now - m.st, 2)})
+      if active_media is not None:
+        r, m = active_media.req, active_media.meta
+        reqs_snap.append({"req_id": r.req_id, "slot": 0, "media": True, "eff": r.log_eff, "in": len(r.ids),
+                          "cached": r.cached_tokens, "out": len(r.generated), "elapsed_s": round(now - m.st, 2)})
+      return {"active_requests": reqs_snap, "media_queued": len(media_queue), **_footer_stats()}
+    self.trace.snapshot_fn = _trace_snapshot
+
+    def _inv_slot0_bt(slot0:typing.Any) -> None:
+      if (inv := getattr(getattr(slot0, "_sync_slot_bt_fn", None), "invalidate", None)) is not None: inv()
+
+    def _media_restore_1d(am:_ActiveMedia) -> None:
+      s0 = am.slot0
+      if s0 is not None and (am.mrope_active or getattr(s0, "_mrope_dirty", False)):
+        if getattr(s0, "_set_mrope_fn", None) is not None: s0._set_mrope_fn(None, 0)
+        s0._mrope_dirty = False
+      am.mrope_active = False
+      am.mrope_hi = 0
+      if s0 is not None: _inv_slot0_bt(s0)
+
+    def _media_apply_mrope(am:_ActiveMedia, window:int) -> None:
+      s0 = am.slot0
+      if s0 is None: return
+      if am.spans and getattr(s0, "_set_mrope_fn", None) is not None:
+        cur_pos = len(am.req.ids) + len(am.req.generated)
+        if not (am.mrope_active and cur_pos + 16 < am.mrope_hi):
+          patch_fn = getattr(s0._set_mrope_fn, "patch_slice", None)
+          if patch_fn is not None:
+            _, hi = patch_fn(max(0, cur_pos - 4), cur_pos + window, am.spans)
+            am.mrope_hi = hi
+          else:
+            s0._set_mrope_fn(am.spans, cur_pos + window)
+            am.mrope_hi = cur_pos + window
+          s0._mrope_dirty = True
+          am.mrope_active = True
+      _inv_slot0_bt(s0)
+
+    def _finish_media(am:_ActiveMedia) -> None:
+      try: am.gen.close()
+      except Exception: pass
+      _media_restore_1d(am)
+      if isinstance(adapter, RunnerAdapter) and isinstance(am.slot0, LLMRunner):
+        adapter._slot_mtp_pos[0] = len(am.slot0._cached_tokens)
+      if am.reserved_slot0:
+        adapter.active.pop(0, None)
+        if 0 not in adapter.free_slots: adapter.free_slots.append(0)
+      self._slot_busy[0] = False
+      am.req.done = True
+      now = time.perf_counter()
+      live.finish(am.req, _format_req_line(am.req, am.meta, now, done=True))
+      _trace_done(am.req, am.meta, now, media=True)
+      am.req.out.put(None)
+
+    def _start_media(req:Request) -> _ActiveMedia|None:
+      if req.disconnected():
+        live.emit(req.format_log_prefix() + f"{colored('cancelled while queued', 'red')}\n")
+        self.trace.emit("req_cancelled", req_id=req.req_id, stage="media_queue")
+        req.out.put(None)
+        return None
+      gen_runner = self.model.runner if isinstance(self.model, RunnerAdapter) else self.model
+      slot0 = gen_runner.slot_runners[0] if isinstance(gen_runner, LLMRunner) else gen_runner
+      reserved = False
+      if isinstance(adapter, RunnerAdapter) and 0 in adapter.free_slots:
+        adapter.free_slots.remove(0)
+        adapter.active[0] = req
+        reserved = True
       self._slot_busy[0] = True
+      req._live_managed = True
+      now = time.perf_counter()
+      meta = _ParallelReqMeta(st=now, slot=0, last_live_t=now)
+      live.update(req, _format_req_line(req, meta, now, done=False))
+      gen = self.generate(req)
+      am = _ActiveMedia(req=req, meta=meta, gen=gen, slot0=slot0, reserved_slot0=reserved)
+      prev_n = len(req.generated)
       try:
-        if req.disconnected(): stderr_log(req.format_log_prefix() + f"{colored('cancelled while queued', 'red')}\n")
-        else:
-          for next_id in self.generate(req): req.out.put(next_id)
+        tok0 = next(gen)
+      except StopIteration:
+        meta.pt = time.perf_counter()
+        _finish_media(am)
+        return None
       except Exception as e:
         traceback.print_exc()
         req.error = e
-      finally:
-        gen_runner = self.model.runner if isinstance(self.model, RunnerAdapter) else self.model
-        slot0 = gen_runner.slot_runners[0] if isinstance(gen_runner, LLMRunner) else gen_runner
-        if getattr(slot0, "_mrope_dirty", False) and getattr(slot0, "_set_mrope_fn", None) is not None:
-          slot0._set_mrope_fn(None, 0)
-          slot0._mrope_dirty = False
-        if (inv := getattr(getattr(slot0, "_sync_slot_bt_fn", None), "invalidate", None)) is not None:
-          inv()
-        if isinstance(adapter, RunnerAdapter) and isinstance(slot0, LLMRunner):
-          adapter._slot_mtp_pos[0] = len(slot0._cached_tokens)
-        self._slot_busy[0] = False
-        for m in tracked.values(): m.last_live_t = 0.0
-      req.out.put(None)
+        meta.pt = time.perf_counter()
+        _finish_media(am)
+        return None
+      t1 = time.perf_counter()
+      if req._attach_t is not None: meta.attach_t = req._attach_t
+      meta.pt = t1
+      am.spans = list(req._media_mrope_spans)
+      am.mrope_active = bool(getattr(slot0, "_mrope_dirty", False))
+      am.mrope_hi = len(req.ids) + 256 if am.mrope_active else 0
+      if len(req.generated) == prev_n: req.generated.append(tok0)
+      meta.tg_hist.append((t1, len(req.generated)))
+      req.out.put(tok0)
+      _trace_attached(req, meta)
+      self.trace.emit_lazy("prefill_done", lambda: {
+        "req_id": req.req_id, "slot": 0, "media": True, "cached_tokens": req.cached_tokens,
+        "new_in": len(req.ids) - req.cached_tokens, "prompt_ms": round(req.prompt_ms, 1),
+      })
+      if not sched.idle: _media_restore_1d(am)
+      meta.last_live_t = t1
+      live.update(req, _format_req_line(req, meta, t1, done=False))
+      return am
+
+    def _step_media_burst(am:_ActiveMedia, max_toks:int, max_s:float, restore_after:bool) -> _ActiveMedia|None:
+      if am.req.disconnected():
+        _finish_media(am)
+        return None
+      _media_apply_mrope(am, window=64 if restore_after else 512)
+      burst_st = time.perf_counter()
+      produced = 0
+      while produced < max_toks:
+        prev_n = len(am.req.generated)
+        try:
+          tok = next(am.gen)
+        except StopIteration:
+          _finish_media(am)
+          return None
+        except Exception as e:
+          traceback.print_exc()
+          am.req.error = e
+          _finish_media(am)
+          return None
+        if len(am.req.generated) == prev_n: am.req.generated.append(tok)
+        am.req.out.put(tok)
+        produced += 1
+        now = time.perf_counter()
+        if not am.meta.tg_hist or len(am.req.generated) > am.meta.tg_hist[-1][1]:
+          am.meta.tg_hist.append((now, len(am.req.generated)))
+        if am.req.disconnected():
+          _finish_media(am)
+          return None
+        if now - burst_st >= max_s: break
+      now = time.perf_counter()
+      if restore_after: _media_restore_1d(am)
+      if live.tty and now - am.meta.last_live_t >= 0.25:
+        am.meta.last_live_t = now
+        live.update(am.req, _format_req_line(am.req, am.meta, now, done=False))
+      _trace_progress(am.req, am.meta, now)
+      return am
 
     def _check_tracked() -> None:
       now = time.perf_counter()
@@ -1224,12 +1617,18 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
         just_prefilled = False
         if meta.pt is None and not req.done and meta.attach_t is not None:
           _record_pp(req, meta, now, req.n)
+        if meta.slot is not None: _trace_attached(req, meta)
         if meta.pt is None and (req.generated or req.done):
           meta.pt = now
           pf_st = meta.attach_t if meta.attach_t is not None and meta.attach_t < now else meta.st
           req.prompt_ms = (now - pf_st) * 1e3
           if req.generated: meta.tg_hist.append((now, len(req.generated)))
           just_prefilled = True
+          self.trace.emit_lazy("prefill_done", lambda r=req, m=meta: {
+            "req_id": r.req_id, "slot": m.slot, "cached_tokens": r.cached_tokens,
+            "new_in": len(r.ids) - r.cached_tokens, "prompt_ms": round(r.prompt_ms, 1),
+            "pp_tok_s": round((len(r.ids) - r.cached_tokens) / max(r.prompt_ms / 1e3, 1e-9), 1) if len(r.ids) > r.cached_tokens else 0.0,
+          })
         if req.generated:
           req.predicted_n = len(req.generated)
           if meta.pt is not None:
@@ -1249,10 +1648,15 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
         if req.done:
           tracked.pop(req, None)
           live.finish(req, _format_req_line(req, meta, now, done=True))
+          _trace_done(req, meta, now, media=False)
           if req.error is not None: traceback.print_exception(type(req.error), req.error, req.error.__traceback__)
-        elif live.tty and (meta.slot is not None or meta.attach_t is not None) and (just_prefilled or now - meta.last_live_t >= 0.25):
-          meta.last_live_t = now
-          live.update(req, _format_req_line(req, meta, now, done=False))
+        else:
+          if live.tty and (meta.slot is not None or meta.attach_t is not None) and (just_prefilled or now - meta.last_live_t >= 0.25):
+            meta.last_live_t = now
+            live.update(req, _format_req_line(req, meta, now, done=False))
+          if meta.slot is not None or meta.attach_t is not None:
+            _trace_progress(req, meta, now)
+      if active_media is not None: busy.add(0)
       for i in range(self.n_slots): self._slot_busy[i] = i in busy
       if stopped_any:
         sched.pending = [r for r in sched.pending if not r.done]
@@ -1261,7 +1665,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
 
     try:
       while not shutting_down:
-        if sched.idle and not media_queue:
+        if sched.idle and active_media is None and not media_queue:
           item = self.waiting.get()
           if item is None: break
           _enqueue(item)
@@ -1274,9 +1678,25 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
           _enqueue(item)
         if shutting_down: break
         _prune_media_queue()
-        if _can_run_media_now():
-          _run_media(media_queue.pop(0))
+        if active_media is None and _can_run_media_now():
+          active_media = _start_media(media_queue.pop(0))
           if shutting_down: break
+          if active_media is not None and sched.idle: continue
+        if active_media is not None:
+          if not sched.idle:
+            if active_media.mrope_active: _media_restore_1d(active_media)
+            txt_st = time.perf_counter()
+            while not sched.idle and not shutting_down:
+              for req, meta in tracked.items():
+                if req.state is not None:
+                  if req._attach_t is not None: meta.attach_t = req._attach_t
+                  elif meta.attach_t is None: meta.attach_t = time.perf_counter()
+              changed = sched.step()
+              _check_tracked()
+              if not changed or time.perf_counter() - txt_st >= 0.25 or not self.waiting.empty(): break
+            active_media = _step_media_burst(active_media, max_toks=16, max_s=0.25, restore_after=True)
+          else:
+            active_media = _step_media_burst(active_media, max_toks=32, max_s=0.25, restore_after=False)
           continue
         for req, meta in tracked.items():
           if req.state is not None:
@@ -1288,6 +1708,9 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     except KeyboardInterrupt:
       pass
     finally:
+      if active_media is not None:
+        _finish_media(active_media)
+        active_media = None
       live.clear_all()
       for req in list(tracked):
         sched._finish(req, keep=False)
@@ -1296,11 +1719,13 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
         req.out.put(None)
       if getattr(adapter, "disk_store", None) is not None:
         adapter.disk_store.close()
+      self.trace.close()
 
   def shutdown(self):
     # a request queued after the sentinel is never picked up, so its handler thread waits forever. fine since handlers are daemon threads
     super().shutdown()
     self.waiting.put(None)
+    self.trace.close()
 
   def generate(self, req:Request):
     n, finished = 0, False
@@ -1328,14 +1753,17 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     req.restore_ms += (time.perf_counter() - restore_t0) * 1e3
     req.cached_tokens = cache_start_pos
     req.cache_source = cache_src
+    if images is not None: req._media_mrope_spans = [(off, ny, nx) for off, _, ny, nx, _ in images]
     cache_s = _format_cache_hit(cache_start_pos, len(req.ids), req.cache_source)
     slot_s = "[slot 0] " if self.n_slots > 1 else ""
-    stderr_log(req.format_log_prefix() + f"{slot_s}in:{colored(f'{cache_start_pos:5d}', 'yellow')} +{len(req.ids)-cache_start_pos:5d}"
-               f"{_log_sep()}{cache_s}{_log_sep()}")
+    if not req._live_managed:
+      stderr_log(req.format_log_prefix() + f"{slot_s}in:{colored(f'{cache_start_pos:5d}', 'yellow')} +{len(req.ids)-cache_start_pos:5d}"
+                 f"{_log_sep()}{cache_s}{_log_sep()}")
     prompt_tokens = len(req.ids)
     stop_dec = self.tok.stream_decoder() if req.stop else None
     stop_tail, max_stop = "", max((len(s) for s in req.stop), default=0)
     st = pt = time.perf_counter()
+    req._attach_t = st
     # If this multimodal request has an uncached pure-text system prompt before the first image,
     # prefill & checkpoint/pin that system prefix FIRST so future text and image sessions reuse it!
     if images is not None and isinstance(gen_model, LLMRunner):
@@ -1362,12 +1790,14 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
         if n == 0:
           pt = time.perf_counter()
           req.prompt_ms = (pt - st) * 1e3
-          stderr_log(f"pp:{(prompt_tokens-cache_start_pos)/max(pt-st, 1e-9):4.0f} tok/s{_log_sep()}")
+          if not req._live_managed:
+            stderr_log(f"pp:{(prompt_tokens-cache_start_pos)/max(pt-st, 1e-9):4.0f} tok/s{_log_sep()}")
         if req.max_tokens == 0:
           req.finish_reason = "length"
           break
         if self.tok.is_end(next_id): break
         if req.disconnected(): return
+        if req._live_managed: req.generated.append(next_id)
         yield next_id
         n += 1
         req.predicted_n = n
@@ -1394,6 +1824,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       if isinstance(mtp_stats, dict) and mtp_stats.get("drafts", 0) > 0:
         req.draft_n, req.draft_n_accepted = int(mtp_stats["drafts"]), int(mtp_stats.get("accepted", 0))
       total = f"tot:{et-st:6.2f}s"
-      stderr_log(f"tg:{n/(et-pt) if n > 1 else 0:4.0f} tok/s{_log_sep()}"
-                 f"{_format_mtp_acc(req.draft_n, req.draft_n_accepted)}"
-                 f"out:{n:5d}{_log_sep()}{colored(total, 'red') if not finished else total}\n")
+      if not req._live_managed:
+        stderr_log(f"tg:{n/(et-pt) if n > 1 else 0:4.0f} tok/s{_log_sep()}"
+                   f"{_format_mtp_acc(req.draft_n, req.draft_n_accepted)}"
+                   f"out:{n:5d}{_log_sep()}{colored(total, 'red') if not finished else total}\n")

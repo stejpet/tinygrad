@@ -225,6 +225,18 @@ def compute_mrope_table(total_len:int, image_spans:Sequence[tuple[int, int, int]
   ang = pos_mat * inv_freq[None, :]
   return np.ascontiguousarray(np.concatenate([np.cos(ang), np.sin(ang)], axis=-1), dtype=np.float32)
 
+def compute_rope_1d_slice(start:int, end:int, rope_dim:int=64, theta:float=1e7) -> np.ndarray:
+  """Exact 1D RoPE frequency rows [start, end) matching compute_mrope_table(..., image_spans=())."""
+  assert rope_dim % 2 == 0 and end >= start
+  if end <= start: return np.empty((0, rope_dim), dtype=np.float32)
+  pos = np.arange(start, end, dtype=np.float64)[:, None]
+  inv_freq = 1.0 / (theta ** (np.arange(0, rope_dim, 2, dtype=np.float64) / float(rope_dim)))
+  ang = pos * inv_freq[None, :]
+  return np.ascontiguousarray(np.concatenate([np.cos(ang), np.sin(ang)], axis=-1), dtype=np.float32)
+
+def mrope_delta(image_spans:Sequence[tuple[int, int, int]]) -> int:
+  return sum(ny * nx - max(nx, ny) for _, ny, nx in image_spans)
+
 class Qwen3VLVisionEncoder:
   BUCKETS: tuple[int, ...] = (256, 512, 1024, 2048, 4096, 4608, 8192)
   CACHE_SIZE: int = 4
