@@ -3230,6 +3230,7 @@ class RunnerAdapter:
     media_spans: tuple[MediaSpan, ...] = tuple(getattr(req, "media_spans", ()))
     ram_entry, ram_n = self.ram_cache.find_longest_match(req.history, media_spans, max_len=limit, recurrent=sr.recurrent)
     if ram_entry is None or ram_n <= req.n: return False
+    promote_t0 = time.perf_counter()
     self.ram_cache.touch_entry(ram_entry)
     pm = self.runner.page_manager
     dst_pages: list[int] = []
@@ -3262,9 +3263,12 @@ class RunnerAdapter:
     lease.cached_tokens = ram_n
     lease.cache_source = "RAM"
     req.n = ram_n
+    promote_t1 = time.perf_counter()
     if not req.generated:
       if hasattr(req, "cached_tokens"): req.cached_tokens = ram_n
       if hasattr(req, "cache_source"): req.cache_source = "RAM"
+      if hasattr(req, "restore_ms"): req.restore_ms += (promote_t1 - promote_t0) * 1e3
+      if hasattr(req, "_attach_t"): req._attach_t = promote_t1
     return True
 
   def _find_best_slot(self, req:SchedulerRequest) -> tuple[int, int, list[list[memoryview]]|None]:
@@ -3359,10 +3363,12 @@ class RunnerAdapter:
       req.n = ram_n
       req.state = _SlotLease(slot=slot, cached_tokens=ram_n, cache_source="RAM", base_checkpoints=0,
                              mtp_ready=mtp_ready, mtp_ctrl=mtp_ctrl, mtp_vocab_win=mtp_vocab_win)
+      attach_t1 = time.perf_counter()
       if not req.generated:
         if hasattr(req, "cached_tokens"): req.cached_tokens = ram_n
         if hasattr(req, "cache_source"): req.cache_source = "RAM"
-        if hasattr(req, "_attach_t"): req._attach_t = attach_t0
+        if hasattr(req, "restore_ms"): req.restore_ms += (attach_t1 - attach_t0) * 1e3
+        if hasattr(req, "_attach_t"): req._attach_t = attach_t1
       return True
 
     slot, best_n, snap = gpu_slot, gpu_n, gpu_snap
@@ -3418,10 +3424,12 @@ class RunnerAdapter:
     req.n = best_n
     req.state = _SlotLease(slot=slot, cached_tokens=best_n, cache_source=cache_source, base_checkpoints=len(sr._checkpoints),
                            mtp_ready=mtp_ready, mtp_ctrl=mtp_ctrl, mtp_vocab_win=mtp_vocab_win)
+    attach_t1 = time.perf_counter()
     if not req.generated:
       if hasattr(req, "cached_tokens"): req.cached_tokens = best_n
       if hasattr(req, "cache_source"): req.cache_source = cache_source
-      if hasattr(req, "_attach_t"): req._attach_t = attach_t0
+      if hasattr(req, "restore_ms"): req.restore_ms += (attach_t1 - attach_t0) * 1e3
+      if hasattr(req, "_attach_t"): req._attach_t = attach_t1
     return True
 
   @staticmethod

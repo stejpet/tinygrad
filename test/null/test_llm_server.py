@@ -201,7 +201,7 @@ class TestLLMServer(unittest.TestCase):
       gate.wait(2)
       yield 301
     def log(s):
-      if "total:" in s: interrupted.set()
+      if "tot:" in s: interrupted.set()
     with patch.object(self.mock_model, "generate", side_effect=slow_generate), \
          patch("tinygrad.llm.serve.stderr_log", side_effect=log) as log_mock, \
          patch("tinygrad.llm.serve.colored", side_effect=lambda text, color: text) as color:
@@ -215,9 +215,9 @@ class TestLLMServer(unittest.TestCase):
     interrupt = log_mock.call_args.args[0]
     self.assertFalse(interrupt.startswith("\n"))
     self.assertTrue(interrupt.endswith("\n"))
-    self.assertIn("gen:", interrupt)
+    self.assertIn("tg:", interrupt)
     self.assertIn("out:    1", interrupt)
-    self.assertTrue(any(args[0].startswith("total:") and args[1] == "red" for args, _ in color.call_args_list))
+    self.assertTrue(any(args[0].startswith("tot:") and args[1] == "red" for args, _ in color.call_args_list))
 
   def test_stream_disconnect_closes_source(self):
     from tinygrad.llm.serve import Handler
@@ -1133,19 +1133,22 @@ class TestServeCacheHitLog(unittest.TestCase):
 
     with patch("tinygrad.llm.serve.colored", side_effect=spy_color):
       s_miss = _format_cache_hit(0, 555, "miss")
+      s_low = _format_cache_hit(30, 100, "RAM")
       s_ram = _format_cache_hit(1582, 2137, "RAM")
       s_vram = _format_cache_hit(1966, 2137, "VRAM")
       s_full = _format_cache_hit(2136, 2137, "VRAM")
       s_fallback = _format_cache_hit(50, 100, "miss")
+      s_edge80 = _format_cache_hit(80, 100, "VRAM")
 
     self.assertEqual(s_miss, "cache:  0% (miss)")
+    self.assertEqual(s_low, "cache: 30% (RAM) ")
     self.assertEqual(s_ram, "cache: 74% (RAM) ")
     self.assertEqual(s_vram, "cache: 92% (VRAM)")
     self.assertEqual(s_full, "cache:100% (VRAM)")
     self.assertEqual(s_fallback, "cache: 50% (VRAM)")
-    self.assertEqual({len(s) for s in (s_miss, s_ram, s_vram, s_full, s_fallback)}, {17})
-    self.assertEqual(colors_seen[0][1], "BLACK")
-    self.assertTrue(all(c == "green" for _, c in colors_seen[1:]))
+    self.assertEqual(s_edge80, "cache: 80% (VRAM)")
+    self.assertEqual({len(s) for s in (s_miss, s_low, s_ram, s_vram, s_full, s_fallback, s_edge80)}, {17})
+    self.assertEqual([c for _, c in colors_seen], ["BLACK", "red", "yellow", "green", "green", "yellow", "green"])
 
     # Real ANSI output preserves fixed visible column width
     real_lens = {ansilen(_format_cache_hit(c, t, s)) for c, t, s in ((0, 555, "miss"), (1582, 2137, "RAM"), (1966, 2137, "VRAM"))}
@@ -1193,7 +1196,7 @@ class TestServeCacheHitLog(unittest.TestCase):
         line = ansistrip("".join(chunks))
         i_in = line.index("in:")
         i_cache = line.index(expected)
-        i_pf = line.index("prefill:")
+        i_pf = line.index("pp:")
         self.assertLess(i_in, i_cache)
         self.assertLess(i_cache, i_pf)
     finally:
@@ -1230,7 +1233,7 @@ class TestServeCacheHitLog(unittest.TestCase):
       log_ev = threading.Event()
       def _cap(s:str):
         logs.append(s)
-        if "total:" in s: log_ev.set()
+        if "tot:" in s: log_ev.set()
 
       srv = LLMServer(("127.0.0.1", 0), runner, "par-log-model", _ByteTok(), _Tmpl(), n_slots=2, prefill_chunk=128, cache_ram_mb=4)
       th = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -1251,7 +1254,7 @@ class TestServeCacheHitLog(unittest.TestCase):
           line1 = ansistrip("".join(logs))
           self.assertEqual(len(logs), 1)  # non-TTY emits one clean complete line per request
           self.assertLess(line1.index("in:"), line1.index("cache:  0% (miss)"))
-          self.assertLess(line1.index("cache:  0% (miss)"), line1.index("prefill:"))
+          self.assertLess(line1.index("cache:  0% (miss)"), line1.index("pp:"))
 
           # 2. Multi-turn continuation of r1: hits slot 0 directly in VRAM (longer than RAM system prefix)
           logs.clear(); log_ev.clear()
@@ -1268,7 +1271,7 @@ class TestServeCacheHitLog(unittest.TestCase):
           line2 = ansistrip("".join(logs))
           self.assertIn("(VRAM)", line2)
           self.assertLess(line2.index("in:"), line2.index("cache:"))
-          self.assertLess(line2.index("cache:"), line2.index("prefill:"))
+          self.assertLess(line2.index("cache:"), line2.index("pp:"))
 
           # 3. Sibling conversation sharing only system prefix: restores from RAM cache
           logs.clear(); log_ev.clear()
@@ -1281,7 +1284,7 @@ class TestServeCacheHitLog(unittest.TestCase):
           line3 = ansistrip("".join(logs))
           self.assertIn("(RAM) ", line3)
           self.assertLess(line3.index("in:"), line3.index("cache:"))
-          self.assertLess(line3.index("cache:"), line3.index("prefill:"))
+          self.assertLess(line3.index("cache:"), line3.index("pp:"))
       finally:
         srv.shutdown()
         th.join(5)
@@ -1324,6 +1327,33 @@ class TestServeCacheHitLog(unittest.TestCase):
     tr = _ansi_trunc(colored("hello world", "green"), 6)
     self.assertEqual(len(ansistrip(tr)), 6)
     self.assertTrue(ansistrip(tr).endswith("…"))
+
+  def test_window_tg_sliding_3s_and_prep_includes_restore(self):
+    import collections
+    from tinygrad.helpers import ansistrip
+    from tinygrad.llm.serve import Request, _window_tg
+
+    # Sliding 3s window: fast burst (100 tok/s) for 3s, then slows to 20 tok/s for 3s
+    h: collections.deque[tuple[float, int]] = collections.deque([(0.0, 1)])
+    self.assertEqual(_window_tg(h, 0.0, 1), 0.0)
+    h.append((1.0, 101))
+    self.assertAlmostEqual(_window_tg(h, 1.0, 101), 100.0, places=3)
+    h.append((2.0, 201))
+    h.append((3.0, 301))
+    self.assertAlmostEqual(_window_tg(h, 3.0, 301), 100.0, places=3)
+    # Slow down to 20 tok/s for next 3s -> old 100 tok/s samples drop out of 3s window
+    h.append((4.0, 321))
+    h.append((5.0, 341))
+    h.append((6.0, 361))
+    self.assertAlmostEqual(_window_tg(h, 6.0, 361), 20.0, places=3)
+    # Stall for 4s without new tokens -> drops to 0 tok/s
+    self.assertEqual(_window_tg(h, 10.0, 361), 0.0)
+
+    # Request.format_log_prefix adds restore_ms into prep
+    r = Request([1, 2, 3], lambda: False, log_path="/v1/chat/completions", prep_ms=12.0, log_eff="high")
+    self.assertIn("prep:   12 ms", ansistrip(r.format_log_prefix()))
+    r.restore_ms += 188.0
+    self.assertIn("prep:  200 ms", ansistrip(r.format_log_prefix()))
 
   def test_media_queue_no_hol_blocking_and_immediate_slot0(self):
     from tinygrad import Context, Tensor

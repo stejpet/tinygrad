@@ -1,9 +1,9 @@
 from __future__ import annotations
-import functools, hmac, html, inspect, json, os, pathlib, queue, re, shutil, socket, socketserver, sys, threading, time, traceback, typing, urllib.parse, uuid
+import collections, functools, hmac, html, inspect, json, os, pathlib, queue, re, shutil, socket, socketserver, sys, threading, time, traceback, typing, urllib.parse, uuid
 from tinygrad.helpers import DEBUG, colored, getenv, stderr_log
 from tinygrad.viz.serve import TCPServerWithReuse, Handler as VizHandler
 from tinygrad.llm.tokenizer import SimpleTokenizer
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from tinygrad.llm.mmproj import Qwen3VLVisionEncoder, decode_image_with_hash, preprocess_image
 from tinygrad.llm.model import Transformer
 from tinygrad.llm.runner import LLMRunner, RunnerAdapter
@@ -285,13 +285,25 @@ def _format_cache_hit(cached:int, total_in:int, source:str="miss") -> str:
   src = source if cached > 0 and source in ("RAM", "VRAM") else ("VRAM" if cached > 0 else "miss")
   pct = min(100.0, max(0.0, 100.0 * cached / total_in)) if total_in > 0 else 0.0
   tag = f"{pct:3.0f}% {f'({src})':6s}"
-  return f"cache:{colored(tag, 'green' if cached > 0 else 'BLACK')}"
+  color = "BLACK" if cached <= 0 else ("green" if pct >= 80.0 else ("yellow" if pct >= 50.0 else "red"))
+  return f"cache:{colored(tag, color)}"
+
+def _log_sep() -> str: return f" {colored('|', 'BLACK')} "
+
+_TG_WINDOW_S = 3.0
+
+def _window_tg(hist:collections.deque[tuple[float, int]], now:float, n:int, window_s:float=_TG_WINDOW_S) -> float:
+  while len(hist) > 1 and now - hist[1][0] >= window_s: hist.popleft()
+  if not hist or n <= 1: return 0.0
+  t0, n0 = hist[0]
+  dt = now - t0
+  return (n - n0) / dt if dt > 1e-9 and n > n0 else 0.0
 
 def _format_mtp_acc(draft_n:int, draft_n_accepted:int) -> str:
   if draft_n <= 0: return ""
   pct = min(100.0, max(0.0, 100.0 * draft_n_accepted / draft_n))
   color = "green" if pct >= 70.0 else ("yellow" if pct >= 45.0 else "red")
-  return f"mtp:{colored(f'{pct:3.0f}%', color)}  {colored('--', 'BLACK')}  "
+  return f"mtp:{colored(f'{pct:3.0f}%', color)}{_log_sep()}"
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -364,10 +376,13 @@ class _LiveLog:
 class Request(SchedulerRequest):
   def __init__(self, ids:list[int], disconnected:typing.Callable[[], bool], max_tokens:int|None=None, temperature:float=0.0,
                top_k:int=0, top_p:float=1.0, min_p:float=0.0, stop:list[str]|None=None, log_prefix:str="",
-               image_specs:list[tuple[int, typing.Any, int, int, str]]|None=None, system_prefix_len:int=0):
+               image_specs:list[tuple[int, typing.Any, int, int, str]]|None=None, system_prefix_len:int=0,
+               log_path:str="", prep_ms:float=0.0, log_eff:str|None=None):
     super().__init__(ids, disconnected=disconnected, max_tokens=max_tokens, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
                      system_prefix_len=system_prefix_len)
     self.stop, self.log_prefix = stop or [], log_prefix
+    self.log_path, self.prep_ms, self.log_eff = log_path, prep_ms, log_eff
+    self.restore_ms = 0.0
     self.image_specs = image_specs
     self.cached_tokens = 0
     self.cache_source = "miss"
@@ -378,6 +393,12 @@ class Request(SchedulerRequest):
     self.draft_n_accepted = 0
     self._submit_t = time.perf_counter()
     self._attach_t: float|None = None
+
+  def format_log_prefix(self) -> str:
+    if not self.log_path: return self.log_prefix
+    s = f"{self.log_path}{_log_sep()}prep:{self.prep_ms + self.restore_ms:5.0f} ms{_log_sep()}"
+    if self.log_eff is not None: s += f"eff:{colored(f'{self.log_eff:5s}', 'cyan')}{_log_sep()}"
+    return s
 
   def timings(self, n_out:int|None=None) -> dict[str, typing.Any]:
     prompt_n = len(self.ids) - self.cached_tokens
@@ -684,7 +705,7 @@ class Handler(VizHandler):
   def _handle_post(self):
     request_st = time.perf_counter()
     path = self.path.split("?", 1)[0]
-    log_prefix = f"{path}  {colored('--', 'BLACK')}  "
+    log_prefix = f"{path}{_log_sep()}"
     if path not in ("/v1/chat/completions", "/chat/completions", "/v1/completions", "/completions", "/tokenize", "/detokenize"):
       return self._send_error(404, f"Unknown endpoint {path}", code="not_found")
     if not self._check_auth(): return
@@ -713,13 +734,14 @@ class Handler(VizHandler):
       if not ids: return self._send_error(400, "'prompt' must not be empty", param="prompt")
       if (params := self._parse_sampling(body)) is None: return
       max_tokens, temperature, top_p, top_k, min_p, stop = params
-      log_prefix += f"prep:{(time.perf_counter()-request_st)*1e3:5.0f} ms  {colored('--', 'BLACK')}  "
+      prep_ms = (time.perf_counter() - request_st) * 1e3
+      log_prefix += f"prep:{prep_ms:5.0f} ms{_log_sep()}"
       if len(ids) >= self.server.model.max_context:
         stderr_log(log_prefix + f"{colored('context length exceeded', 'red')}  in:{len(ids):5d}  max:{self.server.model.max_context:5d}\n")
         return self._send_error(400, f"prompt has {len(ids)} tokens, but the model context is {self.server.model.max_context}",
                                 param="prompt", code="context_length_exceeded")
       req = Request(ids, functools.partial(disconnected, self.connection), max_tokens=max_tokens, temperature=temperature,
-                    top_k=top_k, top_p=top_p, min_p=min_p, stop=stop, log_prefix=log_prefix)
+                    top_k=top_k, top_p=top_p, min_p=min_p, stop=stop, log_prefix=log_prefix, log_path=path, prep_ms=prep_ms)
       stream_options = body.get("stream_options") or {}
       include_usage = not body.get("stream") or stream_options.get("include_usage", False)
       continuous_usage = include_usage and stream_options.get("continuous_usage_stats", False)
@@ -853,9 +875,10 @@ class Handler(VizHandler):
       return self._send_error(400, f"Failed to render/tokenize prompt: {e}", param="messages")
     eff_re = ("off" if tmpl_kwargs.get("enable_thinking") is False
               else (tmpl_kwargs.get("reasoning_effort") or self.server.chat_template_caps.get("default_reasoning_effort")))
-    log_prefix += f"prep:{(time.perf_counter()-request_st)*1e3:5.0f} ms  {colored('--', 'BLACK')}  "
+    prep_ms = (time.perf_counter() - request_st) * 1e3
+    log_prefix += f"prep:{prep_ms:5.0f} ms{_log_sep()}"
     if eff_re is not None:
-      log_prefix += f"eff:{colored(f'{eff_re:5s}', 'cyan')}  {colored('--', 'BLACK')}  "
+      log_prefix += f"eff:{colored(f'{eff_re:5s}', 'cyan')}{_log_sep()}"
     if len(ids) >= self.server.model.max_context:
       stderr_log(log_prefix + f"{colored('context length exceeded', 'red')}  in:{len(ids):5d}  max:{self.server.model.max_context:5d}\n")
       return self._send_error(400, f"prompt has {len(ids)} tokens, but the model context is {self.server.model.max_context}",
@@ -869,7 +892,7 @@ class Handler(VizHandler):
     # reply
     req = Request(ids, functools.partial(disconnected, self.connection), max_tokens=max_tokens, temperature=temperature,
                   top_k=top_k, top_p=top_p, min_p=min_p, stop=stop, log_prefix=log_prefix, image_specs=image_specs,
-                  system_prefix_len=sys_prefix_len)
+                  system_prefix_len=sys_prefix_len, log_path=path, prep_ms=prep_ms, log_eff=eff_re)
     stream_options = body.get("stream_options") or {}
     include_usage = not body.get("stream") or stream_options.get("include_usage", False)
     continuous_usage = include_usage and stream_options.get("continuous_usage_stats", False)
@@ -912,6 +935,7 @@ class _ParallelReqMeta:
   max_stop: int = 0
   stop_checked: int = 0
   last_live_t: float = 0.0
+  tg_hist: collections.deque[tuple[float, int]] = field(default_factory=collections.deque)
 
 class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
   daemon_threads = True
@@ -1019,7 +1043,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       while (req := self.waiting.get()) is not None:
         self._slot_busy[0] = True
         try:
-          if req.disconnected(): stderr_log(req.log_prefix + f"{colored('cancelled while queued', 'red')}\n")
+          if req.disconnected(): stderr_log(req.format_log_prefix() + f"{colored('cancelled while queued', 'red')}\n")
           else:
             for next_id in self.generate(req): req.out.put(next_id)
         except Exception as e:
@@ -1065,7 +1089,8 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     def _sync_slot(req:Request, meta:_ParallelReqMeta, now:float) -> str:
       if req.state is not None and hasattr(req.state, "slot"):
         meta.slot = req.state.slot
-        if meta.attach_t is None: meta.attach_t = req._attach_t if req._attach_t is not None else now
+        if req._attach_t is not None: meta.attach_t = req._attach_t
+        elif meta.attach_t is None: meta.attach_t = now
       elif not req.done and meta.attach_t is not None:
         meta.slot = None
       return f"[slot {meta.slot}] " if meta.slot is not None else ("[paused] " if (not req.done and meta.attach_t is not None) else "")
@@ -1075,7 +1100,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       cached = req.cached_tokens
       new_in = len(req.ids) - cached
       cache_s = _format_cache_hit(cached, len(req.ids), req.cache_source)
-      head = f"{req.log_prefix}{slot_s}in:{colored(f'{cached:5d}', 'green')} +{new_in:5d}  {colored('--', 'BLACK')}  {cache_s}  {colored('--', 'BLACK')}  "
+      head = f"{req.format_log_prefix()}{slot_s}in:{colored(f'{cached:5d}', 'yellow')} +{new_in:5d}{_log_sep()}{cache_s}{_log_sep()}"
       if not done and req.state is None and meta.attach_t is not None:
         return head + colored(f"paused (waiting for KV, out:{len(req.generated)})...", "yellow")
       if meta.pt is None and not done:
@@ -1086,14 +1111,14 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       pf_st = meta.attach_t if meta.attach_t is not None and meta.attach_t < pt else meta.st
       pf_tok_s = new_in / max(pt - pf_st, 1e-9) if new_in > 0 else 0.0
       n = len(req.generated)
-      gen_tok_s = n / (now - pt) if n > 1 and now > pt else 0.0
-      total = f"total:{now - meta.st:6.2f}s"
+      gen_tok_s = (n / (now - pt) if n > 1 and now > pt else 0.0) if done else _window_tg(meta.tg_hist, now, n)
+      total = f"tot:{now - meta.st:6.2f}s"
       finished = not req.disconnected() and req.error is None
       total_s = colored(total, "red") if (done and not finished) else (total if done else colored(total, "cyan"))
-      return (head + f"prefill:{pf_tok_s:4.0f} tok/s  {colored('--', 'BLACK')}  "
-              f"gen:{gen_tok_s:4.0f} tok/s  {colored('--', 'BLACK')}  "
+      return (head + f"pp:{pf_tok_s:4.0f} tok/s{_log_sep()}"
+              f"tg:{gen_tok_s:4.0f} tok/s{_log_sep()}"
               f"{_format_mtp_acc(req.draft_n, req.draft_n_accepted)}"
-              f"out:{n:5d}  {colored('--', 'BLACK')}  {total_s}")
+              f"out:{n:5d}{_log_sep()}{total_s}")
 
     def _on_prefill_start(req:Request) -> None:
       if (meta := tracked.get(req)) is not None:
@@ -1120,7 +1145,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
 
     def _enqueue(req:Request) -> None:
       if req.disconnected():
-        live.emit(req.log_prefix + f"{colored('cancelled while queued', 'red')}\n")
+        live.emit(req.format_log_prefix() + f"{colored('cancelled while queued', 'red')}\n")
         req.out.put(None)
         return
       if req.image_specs:
@@ -1136,7 +1161,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       kept: list[Request] = []
       for r in media_queue:
         if r.disconnected():
-          live.emit(r.log_prefix + f"{colored('cancelled while queued', 'red')}\n")
+          live.emit(r.format_log_prefix() + f"{colored('cancelled while queued', 'red')}\n")
           r.out.put(None)
         else:
           kept.append(r)
@@ -1152,7 +1177,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       live.clear_all()
       self._slot_busy[0] = True
       try:
-        if req.disconnected(): stderr_log(req.log_prefix + f"{colored('cancelled while queued', 'red')}\n")
+        if req.disconnected(): stderr_log(req.format_log_prefix() + f"{colored('cancelled while queued', 'red')}\n")
         else:
           for next_id in self.generate(req): req.out.put(next_id)
       except Exception as e:
@@ -1183,10 +1208,14 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
           meta.pt = now
           pf_st = meta.attach_t if meta.attach_t is not None and meta.attach_t < now else meta.st
           req.prompt_ms = (now - pf_st) * 1e3
+          if req.generated: meta.tg_hist.append((now, len(req.generated)))
           just_prefilled = True
         if req.generated:
           req.predicted_n = len(req.generated)
-          if meta.pt is not None: req.predicted_ms = (now - meta.pt) * 1e3
+          if meta.pt is not None:
+            req.predicted_ms = (now - meta.pt) * 1e3
+            if not meta.tg_hist or req.predicted_n > meta.tg_hist[-1][1]:
+              meta.tg_hist.append((now, req.predicted_n))
         if not req.done and meta.slot is not None: busy.add(meta.slot)
         if not req.done and meta.stop_dec is not None and len(req.generated) > meta.stop_checked:
           for tid in req.generated[meta.stop_checked:]:
@@ -1230,7 +1259,9 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
           if shutting_down: break
           continue
         for req, meta in tracked.items():
-          if meta.attach_t is None and req.state is not None: meta.attach_t = time.perf_counter()
+          if req.state is not None:
+            if req._attach_t is not None: meta.attach_t = req._attach_t
+            elif meta.attach_t is None: meta.attach_t = time.perf_counter()
         changed = sched.step()
         _check_tracked()
         if not changed and (not sched.idle or media_queue): time.sleep(0.001)
@@ -1255,6 +1286,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     n, finished = 0, False
     adapter = self._adapter if self._adapter is not None else (self.model if isinstance(self.model, RunnerAdapter) else None)
     gen_model = self.model.runner if isinstance(self.model, RunnerAdapter) else self.model
+    restore_t0 = time.perf_counter()
     images = None
     media_spans: tuple = ()
     if req.image_specs:
@@ -1273,12 +1305,13 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     else:
       cache_start_pos = gen_model.get_start_pos(req.ids)
       cache_src = "VRAM" if cache_start_pos > 0 else "miss"
+    req.restore_ms += (time.perf_counter() - restore_t0) * 1e3
     req.cached_tokens = cache_start_pos
     req.cache_source = cache_src
     cache_s = _format_cache_hit(cache_start_pos, len(req.ids), req.cache_source)
     slot_s = "[slot 0] " if self.n_slots > 1 else ""
-    stderr_log(req.log_prefix + f"{slot_s}in:{colored(f'{cache_start_pos:5d}', 'green')} +{len(req.ids)-cache_start_pos:5d}  "
-               f"{colored('--', 'BLACK')}  {cache_s}  {colored('--', 'BLACK')}  ")
+    stderr_log(req.format_log_prefix() + f"{slot_s}in:{colored(f'{cache_start_pos:5d}', 'yellow')} +{len(req.ids)-cache_start_pos:5d}"
+               f"{_log_sep()}{cache_s}{_log_sep()}")
     prompt_tokens = len(req.ids)
     stop_dec = self.tok.stream_decoder() if req.stop else None
     stop_tail, max_stop = "", max((len(s) for s in req.stop), default=0)
@@ -1309,7 +1342,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
         if n == 0:
           pt = time.perf_counter()
           req.prompt_ms = (pt - st) * 1e3
-          stderr_log(f"prefill:{(prompt_tokens-cache_start_pos)/max(pt-st, 1e-9):4.0f} tok/s  {colored('--', 'BLACK')}  ")
+          stderr_log(f"pp:{(prompt_tokens-cache_start_pos)/max(pt-st, 1e-9):4.0f} tok/s{_log_sep()}")
         if req.max_tokens == 0:
           req.finish_reason = "length"
           break
@@ -1340,7 +1373,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       mtp_stats = getattr(stats_src, "mtp_stats", None)
       if isinstance(mtp_stats, dict) and mtp_stats.get("drafts", 0) > 0:
         req.draft_n, req.draft_n_accepted = int(mtp_stats["drafts"]), int(mtp_stats.get("accepted", 0))
-      total = f"total:{et-st:6.2f}s"
-      stderr_log(f"gen:{n/(et-pt) if n > 1 else 0:4.0f} tok/s  {colored('--', 'BLACK')}  "
+      total = f"tot:{et-st:6.2f}s"
+      stderr_log(f"tg:{n/(et-pt) if n > 1 else 0:4.0f} tok/s{_log_sep()}"
                  f"{_format_mtp_acc(req.draft_n, req.draft_n_accepted)}"
-                 f"out:{n:5d}  {colored('--', 'BLACK')}  {colored(total, 'red') if not finished else total}\n")
+                 f"out:{n:5d}{_log_sep()}{colored(total, 'red') if not finished else total}\n")
