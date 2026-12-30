@@ -593,13 +593,19 @@ def _coerce_config_defaults(cfg:dict[str, Any], valid_dests:set[str]) -> tuple[d
     elif k == "benchmark": defaults[k] = _parse_benchmark_val(v)
     elif k == "jit": defaults[k] = pathlib.Path(v) if v is not None else None
     elif k == "chat_template_kwargs": defaults[k] = json.dumps(v) if isinstance(v, dict) else str(v)
-    elif k in ("warmup", "no_chat_template", "loop_guard"): defaults[k] = bool(v)
+    elif k in ("warmup", "no_chat_template"): defaults[k] = bool(v)
+    elif k == "loop_guard":
+      if isinstance(v, bool): defaults[k] = "active" if v else "off"
+      elif isinstance(v, str) and v.strip().lower() in ("off", "false", "0", "none", "shadow", "active", "true", "1", "auto"):
+        lv = v.strip().lower()
+        defaults[k] = "shadow" if lv == "shadow" else ("off" if lv in ("off", "false", "0", "none") else "active")
+      else: raise ValueError(f"invalid loop_guard config value: {v!r}")
     elif k in ("max_context", "shard", "draft_tokens", "mtp", "top_k", "predict", "parallel", "cache_ram", "cache_disk_mb",
                "image_min_tokens", "image_max_tokens"):
       defaults[k] = int(v) if v is not None else None
-    elif k == "presence_penalty" and isinstance(v, str) and v.strip().lower() == "auto":
+    elif k == "presence_penalty" and isinstance(v, str) and v.strip().lower() in ("auto", "shadow"):
       defaults["presence_penalty"] = 0.0
-      defaults["loop_guard"] = True
+      defaults["loop_guard"] = "shadow" if v.strip().lower() == "shadow" else "active"
     elif k in ("temp", "top_p", "min_p", "presence_penalty", "repetition_penalty", "cache_disk_ttl_days"): defaults[k] = float(v)
     elif k == "kv_quant":
       if v is not None and v not in ("f16", "q8_0"): raise ValueError(f"invalid kv_quant config value: {v!r}")
@@ -638,8 +644,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
   parser.add_argument("--repetition_penalty", "--repetition-penalty", "--repeat_penalty", "--repeat-penalty",
                       dest="repetition_penalty", type=float, default=1.0,
                       help="Default repetition penalty applied to recent tokens (1.0 disables)")
-  parser.add_argument("--loop_guard", "--loop-guard", dest="loop_guard", action="store_true", default=False,
-                      help="Dynamic loop-triggered presence/repetition penalty (0 penalty during normal decode; ramps up on loops)")
+  parser.add_argument("--loop_guard", "--loop-guard", dest="loop_guard", nargs="?", const="active", default="off",
+                      choices=("off", "shadow", "active"),
+                      help="Dynamic <think> loop guard mode: off, shadow (calibrate telemetry only, 0 penalty), or active")
   parser.add_argument("--predict", type=int, default=None, help="Default maximum tokens to generate per request")
   parser.add_argument("--chat_template_kwargs", default=None, help="JSON object of extra kwargs passed to chat template.render()")
   parser.add_argument("--reasoning_effort", default=None, help="Default reasoning_effort passed to chat template (e.g. xhigh, high, low, off)")
@@ -730,7 +737,7 @@ def main():
     kv_q8 = 1 if args.kv_quant == "q8_0" else 0
     os.environ["KV_Q8"] = str(kv_q8)
     if "KV_Q8" in ContextVar._cache: ContextVar._cache["KV_Q8"].value = kv_q8
-  if (args.serve or args.temp > 0 or args.top_k > 0 or args.top_p < 1.0 or args.min_p > 0.0 or args.presence_penalty != 0.0 or args.repetition_penalty != 1.0 or args.loop_guard) and "TOPK_SAMPLE" not in os.environ:
+  if (args.serve or args.temp > 0 or args.top_k > 0 or args.top_p < 1.0 or args.min_p > 0.0 or args.presence_penalty != 0.0 or args.repetition_penalty != 1.0 or args.loop_guard == "active") and "TOPK_SAMPLE" not in os.environ:
     os.environ["TOPK_SAMPLE"] = "1"
     if "TOPK_SAMPLE" in ContextVar._cache: ContextVar._cache["TOPK_SAMPLE"].value = 1
   if args.benchmark: args.max_context = max(args.max_context, round_up(sum(args.benchmark)+1, 1024))

@@ -500,7 +500,7 @@ class _TraceBus:
 class Request(SchedulerRequest):
   def __init__(self, ids:list[int], disconnected:typing.Callable[[], bool], max_tokens:int|None=None, temperature:float=0.0,
                top_k:int=0, top_p:float=1.0, min_p:float=0.0, presence_penalty:float=0.0, repetition_penalty:float=1.0,
-               loop_guard:bool=False, stop:list[str]|None=None, log_prefix:str="",
+               loop_guard:bool|str=False, stop:list[str]|None=None, log_prefix:str="",
                image_specs:list[tuple[int, typing.Any, int, int, str]]|None=None, system_prefix_len:int=0,
                log_path:str="", prep_ms:float=0.0, log_eff:str|None=None):
     super().__init__(ids, disconnected=disconnected, max_tokens=max_tokens, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
@@ -693,11 +693,15 @@ class Handler(VizHandler):
       top_k = self.server.default_top_k if body.get("top_k") is None else int(body["top_k"])
       min_p = self.server.default_min_p if body.get("min_p") is None else float(body["min_p"])
       pp_raw = body.get("presence_penalty")
-      if isinstance(pp_raw, str) and pp_raw.strip().lower() == "auto":
-        presence_penalty, loop_guard = 0.0, True
+      if isinstance(pp_raw, str) and pp_raw.strip().lower() in ("auto", "shadow"):
+        presence_penalty = 0.0
+        loop_guard: bool|str = "shadow" if pp_raw.strip().lower() == "shadow" else "active"
       else:
         presence_penalty = self.server.default_presence_penalty if pp_raw is None else float(pp_raw)
-        loop_guard = self.server.default_loop_guard if body.get("loop_guard") is None else bool(body["loop_guard"])
+        lg_raw = body.get("loop_guard")
+        if lg_raw is None: loop_guard = self.server.default_loop_guard
+        elif isinstance(lg_raw, str) and lg_raw.strip().lower() in ("off", "shadow", "active"): loop_guard = lg_raw.strip().lower()
+        else: loop_guard = "active" if bool(lg_raw) else "off"
       rp_raw = body.get("repetition_penalty") if body.get("repetition_penalty") is not None else body.get("repeat_penalty")
       repetition_penalty = self.server.default_repetition_penalty if rp_raw is None else float(rp_raw)
       if repetition_penalty <= 0.0: raise ValueError("repetition_penalty must be positive")
@@ -1120,6 +1124,7 @@ class _ParallelReqMeta:
   trace_attached: bool = False
   last_trace_t: float = 0.0
   last_lg_level: int = 0
+  last_lg_shadow_zone: int = 0
 
 @dataclass
 class _ActiveMedia:
@@ -1136,7 +1141,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
   daemon_threads = True
   def __init__(self, server_address:tuple, model:Transformer|LLMRunner, model_name:str, tok:SimpleTokenizer, template:typing.Any,
                default_temp:float=0.0, default_top_p:float=1.0, default_top_k:int=0, default_min_p:float=0.0,
-               default_presence_penalty:float=0.0, default_repetition_penalty:float=1.0, default_loop_guard:bool=False,
+               default_presence_penalty:float=0.0, default_repetition_penalty:float=1.0, default_loop_guard:bool|str='off',
                default_max_tokens:int|None=None, api_key:str|None=None, chat_template_kwargs:dict[str, typing.Any]|None=None,
                n_slots:int|None=None, prefill_chunk:int|None=None, decode_burst:int|None=None,
                mmproj:Qwen3VLVisionEncoder|None=None, image_pad_id:int|None=None, cache_ram_mb:int|None=None,
@@ -1146,7 +1151,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     self.model, self.model_name, self.tok, self.template = model, model_name, tok, template
     self.default_temp, self.default_top_p, self.default_top_k, self.default_min_p = default_temp, default_top_p, default_top_k, default_min_p
     self.default_presence_penalty, self.default_repetition_penalty = default_presence_penalty, default_repetition_penalty
-    self.default_loop_guard = bool(default_loop_guard)
+    self.default_loop_guard = (default_loop_guard.strip().lower() if isinstance(default_loop_guard, str) else ('active' if default_loop_guard else 'off'))
     self.default_max_tokens = default_max_tokens
     self.api_key = api_key
     self.chat_template_kwargs = dict(chat_template_kwargs or {})
@@ -1351,6 +1356,15 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
                 "elapsed_s": round(now - meta.st, 2), **_footer_stats()}
       self.trace.emit_lazy("req_progress", _build)
 
+    def _build_think_cal(req:Request) -> dict[str, typing.Any]:
+      g = req._loop_guard_state
+      g.sync(req.generated)
+      d = g.cal_summary()
+      if g.peak_pressure >= 0.25 and g.peak_tokens:
+        try: d["peak_snippet"] = self.tok.decode(list(g.peak_tokens))[-140:]
+        except Exception: pass
+      return d
+
     def _trace_done(req:Request, meta:_ParallelReqMeta, now:float, *, media:bool=False) -> None:
       if not self.trace.has_subscribers: return
       def _build():
@@ -1371,6 +1385,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
           "total_ms": round((now - meta.st) * 1e3, 1), "finish_reason": req.finish_reason,
           "disconnected": bool(req.disconnected()), "error": str(req.error) if req.error else None,
           **({"loop_triggers": req.loop_guard_triggers, "loop_max_level": req.loop_guard_max_level} if req.loop_guard_triggers > 0 else {}),
+          **({"think_cal": _build_think_cal(req)} if getattr(req, "_loop_guard_state", None) is not None and getattr(req._loop_guard_state, "think_tokens", 0) >= 64 else {}),
           **_footer_stats(),
         }
       self.trace.emit_lazy("req_done", _build)
@@ -1696,6 +1711,26 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
             if snip: d["snippet"] = snip
             return d
           self.trace.emit_lazy("loop_guard", _lg_ev)
+        if req.loop_guard_shadow_zone != meta.last_lg_shadow_zone:
+          meta.last_lg_shadow_zone = req.loop_guard_shadow_zone
+          def _lgs_ev(r=req, m=meta):
+            g = getattr(r, "_loop_guard_state", None)
+            w_pp, w_rp = g.shadow_would_penalties() if g is not None else (0.0, 1.0)
+            snip = ""
+            if g is not None and g.buf:
+              try: snip = self.tok.decode(list(g.buf[-48:]))[-140:]
+              except Exception: snip = ""
+            d = {"req_id": r.req_id, "slot": m.slot, "zone": r.loop_guard_shadow_zone,
+                 "think_toks": g.think_tokens if g is not None else 0,
+                 "pressure": round(g.pressure, 3) if g is not None else 0.0,
+                 "nov4_128": round(g.nov4_128, 1) if g is not None else 100.0,
+                 "nov4_384": round(g.nov4_384, 1) if g is not None else 100.0,
+                 "vel_128": round(g.vel_128, 1) if g is not None else 100.0,
+                 "zlib_256": round(g.zlib_256, 1) if g is not None else 100.0,
+                 "would_pp": w_pp, "would_rp": w_rp, "out_tokens": len(r.generated)}
+            if snip: d["snippet"] = snip
+            return d
+          self.trace.emit_lazy("loop_shadow", _lgs_ev)
         if not req.done and meta.slot is not None: busy.add(meta.slot)
         if not req.done and meta.stop_dec is not None and len(req.generated) > meta.stop_checked:
           for tid in req.generated[meta.stop_checked:]:
@@ -1851,7 +1886,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
         req.draft_n, req.draft_n_accepted = int(ms["drafts"]), int(ms.get("accepted", 0))
     gen_kwargs: dict[str, typing.Any] = {"temperature": req.temperature, "top_k": req.top_k, "top_p": req.top_p,
                                          "min_p": req.min_p, "presence_penalty": req.presence_penalty,
-                                         "repetition_penalty": req.repetition_penalty, "loop_guard": req.loop_guard,
+                                         "repetition_penalty": req.repetition_penalty, "loop_guard": req.loop_guard_mode,
                                          "cancelled": req.disconnected}
     if req.loop_guard:
       gen_kwargs.update({"think_start_id": req.think_start_id, "think_end_id": req.think_end_id, "start_in_think": req.start_in_think})

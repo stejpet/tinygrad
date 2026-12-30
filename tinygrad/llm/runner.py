@@ -1,6 +1,6 @@
 from __future__ import annotations
 import sys
-import array, collections, concurrent.futures, contextlib, itertools, math, os, random, time
+import array, collections, concurrent.futures, contextlib, itertools, math, os, random, time, zlib
 from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
 import numpy as np
@@ -25,13 +25,13 @@ _PENALTY_LAST_N = 64
 _LOOP_LEVELS: tuple[tuple[float, float], ...] = ((0.0, 1.0), (0.75, 1.0), (1.5, 1.0), (2.0, 1.12))
 
 class _LoopGuard:
-  """Lightweight per-request thinking-segment repetition detector that dynamically escalates penalties only on <think> loops."""
+  """Per-request <think> repetition detector & shadow calibration monitor (4-gram novelty, velocity, zlib ratio, leaky-bucket pressure)."""
   def __init__(self, ngram_n:int=20, window:int=640, min_distinct:int=5, repeat_thresh:int=3,
                cycle_min:int=12, cycle_max:int=160, escalate_cooldown:int=16, decay_tokens:int=48,
-               think_start_id:int|None=None, think_end_id:int|None=None, start_in_think:bool=True):
+               think_start_id:int|None=None, think_end_id:int|None=None, start_in_think:bool=True, shadow:bool=False):
     self.ngram_n, self.window, self.min_distinct, self.repeat_thresh = ngram_n, window, min_distinct, repeat_thresh
     self.cycle_min, self.cycle_max, self.escalate_cooldown, self.decay_tokens = cycle_min, cycle_max, escalate_cooldown, decay_tokens
-    self.think_start_id, self.think_end_id = think_start_id, think_end_id
+    self.think_start_id, self.think_end_id, self.shadow = think_start_id, think_end_id, bool(shadow)
     self.in_think: bool = bool(start_in_think)
     self.buf: list[int] = []
     self.ngrams: dict[tuple[int, ...], int] = {}
@@ -43,18 +43,102 @@ class _LoopGuard:
     self.since_escalate: int = escalate_cooldown
     self.last_reason: str = ""
     self.last_hit_tokens: list[int] = []
+    # Continuous shadow calibration signals (inside <think> only)
+    self.think_tokens: int = 0
+    self._w128: collections.deque[tuple[int, int, int, int]] = collections.deque()
+    self._c128: dict[tuple[int, int, int, int], int] = {}
+    self._w384: collections.deque[tuple[int, int, int, int]] = collections.deque()
+    self._c384: dict[tuple[int, int, int, int], int] = {}
+    self._seen1k: collections.deque[tuple[int, int, int, int]] = collections.deque()
+    self._cseen1k: dict[tuple[int, int, int, int], int] = {}
+    self._vel128: collections.deque[int] = collections.deque()
+    self._vel_sum: int = 0
+    self.nov4_128: float = 100.0
+    self.nov4_384: float = 100.0
+    self.vel_128: float = 100.0
+    self.zlib_256: float = 100.0
+    self.pressure: float = 0.0
+    self.min_nov4_128: float = 100.0
+    self.min_nov4_384: float = 100.0
+    self.min_vel_128: float = 100.0
+    self.min_zlib_256: float = 100.0
+    self.peak_pressure: float = 0.0
+    self.peak_tokens: list[int] = []
+    self.shadow_zone: int = 0
+    self.shadow_hits: int = 0
 
   def recent_tokens(self, n:int=256) -> list[int]: return self.buf[-n:]
+
+  def shadow_would_penalties(self) -> tuple[float, float]:
+    if self.pressure < 0.50: return 0.0, 1.0
+    pp = round(min(2.0, ((self.pressure - 0.50) / 0.50) * 1.6), 2)
+    rp = 1.12 if self.pressure >= 0.90 else 1.0
+    return pp, rp
+
+  def cal_summary(self) -> dict[str, Any]:
+    return {
+      "think_toks": self.think_tokens,
+      "min_nov4_128": round(self.min_nov4_128, 1),
+      "min_nov4_384": round(self.min_nov4_384, 1),
+      "min_vel_128": round(self.min_vel_128, 1),
+      "min_zlib_256": round(self.min_zlib_256, 1),
+      "peak_pressure": round(self.peak_pressure, 3),
+      "shadow_hits": self.shadow_hits,
+    }
 
   def _reset_window(self, reason:str="") -> None:
     self.buf.clear()
     self.ngrams.clear()
+    self._w128.clear(); self._c128.clear()
+    self._w384.clear(); self._c384.clear()
+    self._seen1k.clear(); self._cseen1k.clear()
+    self._vel128.clear(); self._vel_sum = 0
+    self.pressure = 0.0
+    self.shadow_zone = 0
     self.clean_streak = 0
     self.since_escalate = self.escalate_cooldown
     if self.level > 0:
       self.level = 0
       if reason: self.last_reason = reason
       self.last_hit_tokens = []
+
+  def _observe_cal(self) -> None:
+    buf = self.buf
+    n_buf = len(buf)
+    if n_buf >= 4:
+      ng4 = (buf[-4], buf[-3], buf[-2], buf[-1])
+      is_rep = (len(set(ng4)) >= 2) and (self._cseen1k.get(ng4, 0) > 0)
+      vbit = 0 if is_rep else 1
+      self._vel128.append(vbit); self._vel_sum += vbit
+      if len(self._vel128) > 128: self._vel_sum -= self._vel128.popleft()
+      for dq, mp, lim in ((self._w128, self._c128, 128), (self._w384, self._c384, 384), (self._seen1k, self._cseen1k, 1024)):
+        dq.append(ng4)
+        mp[ng4] = mp.get(ng4, 0) + 1
+        if len(dq) > lim:
+          old = dq.popleft()
+          if (c := mp.get(old, 0)) <= 1: mp.pop(old, None)
+          else: mp[old] = c - 1
+      if n_buf >= 96:
+        self.nov4_128 = 100.0 * len(self._c128) / len(self._w128)
+        self.nov4_384 = 100.0 * len(self._c384) / len(self._w384)
+        self.vel_128 = 100.0 * self._vel_sum / len(self._vel128)
+        if self.nov4_128 < self.min_nov4_128: self.min_nov4_128 = self.nov4_128
+        if self.nov4_384 < self.min_nov4_384: self.min_nov4_384 = self.nov4_384
+        if self.vel_128 < self.min_vel_128: self.min_vel_128 = self.vel_128
+        eff_nov = min(self.nov4_128, self.nov4_384)
+        if eff_nov < 68.0: self.pressure = min(1.0, self.pressure + (68.0 - eff_nov) / 2500.0)
+        else: self.pressure = max(0.0, self.pressure - 0.01)
+        if self.pressure > self.peak_pressure:
+          self.peak_pressure = self.pressure
+          self.peak_tokens = list(buf[-48:])
+        new_zone = 2 if self.pressure >= 0.85 else (1 if self.pressure >= 0.50 else (0 if self.pressure < 0.35 else self.shadow_zone))
+        if new_zone > self.shadow_zone and self.shadow_zone == 0: self.shadow_hits += 1
+        self.shadow_zone = new_zone
+    if n_buf >= 128 and (self.think_tokens % 16 == 0):
+      tail = buf[-256:]
+      raw = b"".join((int(x) & 0xFFFFFF).to_bytes(3, "little") for x in tail)
+      self.zlib_256 = 100.0 * len(zlib.compress(raw, 1)) / len(raw)
+      if self.zlib_256 < self.min_zlib_256: self.min_zlib_256 = self.zlib_256
 
   def _observe_one(self, tok:int) -> None:
     if self.think_start_id is not None and tok == self.think_start_id:
@@ -66,6 +150,7 @@ class _LoopGuard:
       self._reset_window("end_think")
       return
     if not self.in_think: return
+    self.think_tokens += 1
     buf = self.buf
     buf.append(tok)
     if len(buf) > self.window:
@@ -74,6 +159,8 @@ class _LoopGuard:
         if (cnt := self.ngrams.get(old_ng, 0)) <= 1: self.ngrams.pop(old_ng, None)
         else: self.ngrams[old_ng] = cnt - 1
       del buf[0]
+    self._observe_cal()
+    if self.shadow: return
     hit_reason, hit_toks = "", []
     if len(buf) >= self.ngram_n:
       ng = tuple(buf[-self.ngram_n:])
@@ -114,7 +201,8 @@ class _LoopGuard:
     if n > self.seen_len:
       for i in range(self.seen_len, n): self._observe_one(int(generated[i]))
       self.seen_len = n
-    return _LOOP_LEVELS[self.level] if self.in_think else (0.0, 1.0)
+    if self.shadow or not self.in_think: return (0.0, 1.0)
+    return _LOOP_LEVELS[self.level]
 
 def _effective_penalties(req:SchedulerRequest) -> tuple[float, float, set[int]|None, list[int]|None]:
   base_pp = getattr(req, "presence_penalty", 0.0)
@@ -124,7 +212,8 @@ def _effective_penalties(req:SchedulerRequest) -> tuple[float, float, set[int]|N
     if guard is None:
       guard = _LoopGuard(think_start_id=getattr(req, "think_start_id", None),
                          think_end_id=getattr(req, "think_end_id", None),
-                         start_in_think=getattr(req, "start_in_think", True))
+                         start_in_think=getattr(req, "start_in_think", True),
+                         shadow=(getattr(req, "loop_guard_mode", "active") == "shadow"))
       req._loop_guard_state = guard
     dyn_pp, dyn_rp = guard.sync(req.generated)
     eff_pp = max(base_pp, dyn_pp)
@@ -136,6 +225,7 @@ def _effective_penalties(req:SchedulerRequest) -> tuple[float, float, set[int]|N
     req.loop_guard_rp = eff_rp
     req.loop_guard_reason = guard.last_reason
     req.loop_guard_hit_tokens = guard.last_hit_tokens
+    req.loop_guard_shadow_zone = guard.shadow_zone
     if base_pp != 0.0: pen_tokens = set(req.generated) if req.generated else None
     elif eff_pp != 0.0: pen_tokens = set(guard.recent_tokens(256))
     else: pen_tokens = None
@@ -2895,7 +2985,7 @@ class LLMRunner:
     return prefix_len if not self.ring or hwm <= self.ring or hwm - prefix_len <= self.ring - self.sw + 1 else 0
 
   def generate(self, tokens:list[int], chunk_size:int|None=None, temperature:float=0.0, top_k:int=0, top_p:float=1.0, min_p:float=0.0,
-               presence_penalty:float=0.0, repetition_penalty:float=1.0, loop_guard:bool=False,
+               presence_penalty:float=0.0, repetition_penalty:float=1.0, loop_guard:bool|str=False,
                think_start_id:int|None=None, think_end_id:int|None=None, start_in_think:bool=True,
                cancelled:Callable[[], bool]|None=None, checkpoint:bool=True,
                images:list[tuple[int, Tensor, int, int, str]]|None=None):
@@ -2936,7 +3026,8 @@ class LLMRunner:
       self._cached_media = _media_in_prefix(media_spans, start_pos)
     if start_pos == 0: self._ring_hwm = 0
     out, prompt_len, saved_prefill_cp, ple_written_to, pipe_in_flight = None, len(tokens), False, start_pos, False
-    gen_lg = _LoopGuard(think_start_id=think_start_id, think_end_id=think_end_id, start_in_think=start_in_think) if loop_guard else None
+    lg_m = (loop_guard.strip().lower() if isinstance(loop_guard, str) else ('active' if loop_guard else 'off'))
+    gen_lg = _LoopGuard(think_start_id=think_start_id, think_end_id=think_end_id, start_in_think=start_in_think, shadow=(lg_m == 'shadow')) if lg_m != 'off' else None
     temp_pf = Tensor([temperature], device=self._pipe_out_dev).realize() if (
       self._pipe_out_dev is not None and (prompt_len - start_pos > 1 or not self._caches)) else temp
     default_dev = Device.canonicalize(Device.DEFAULT)

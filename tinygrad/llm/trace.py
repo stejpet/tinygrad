@@ -89,12 +89,22 @@ def format_event(ev:dict[str, typing.Any], req_sessions:dict[str, str]) -> str:
     snip = f" snippet={ev['snippet']!r}" if ev.get("snippet") else ""
     return f"{ts} {'loop_guard':14s}{rid_tag}{sid_tag} [slot {ev.get('slot')}] level={ev.get('level')} pp={ev.get('pp')} rp={ev.get('rp')} reason={ev.get('reason')} out={ev.get('out_tokens')} triggers={ev.get('triggers')}{snip}"
 
+  if name == "loop_shadow":
+    snip = f" snippet={ev['snippet']!r}" if ev.get("snippet") else ""
+    return f"{ts} {'loop_shadow':14s}{rid_tag}{sid_tag} [slot {ev.get('slot')}] z={ev.get('zone')} P={ev.get('pressure')} nov={ev.get('nov4_128')}%/{ev.get('nov4_384')}% vel={ev.get('vel_128')}% zlib={ev.get('zlib_256')}% would=({ev.get('would_pp')},{ev.get('would_rp')}) think={ev.get('think_toks')}t{snip}"
+
   if name == "req_done":
     mtp = f" mtp={ev['mtp_pct']}%" if ev.get("mtp_pct") is not None else ""
     lg = f" loop=L{ev.get('loop_max_level')}({ev.get('loop_triggers')}x)" if ev.get("loop_triggers") else ""
+    tc_str = ""
+    if isinstance(tc := ev.get("think_cal"), dict):
+      tc_str = f" think={tc.get('think_toks')}t(nov={tc.get('min_nov4_128')}/{tc.get('min_nov4_384')}% vel={tc.get('min_vel_128')}% z={tc.get('min_zlib_256')}% P={tc.get('peak_pressure')})"
     err = f" ERROR={ev['error']}" if ev.get("error") else ""
     disc = " DISCONNECTED" if ev.get("disconnected") else ""
-    return f"{ts} {'req_done':14s}{rid_tag}{sid_tag} [slot {ev.get('slot')}] eff={ev.get('eff')} in={ev.get('cached_tokens')}+{ev.get('new_in')} ({ev.get('cache_pct')}% {ev.get('cache_source')}) pp={ev.get('pp_tok_s')} tg={ev.get('tg_tok_s')}{mtp}{lg} out={ev.get('out_tokens')} tot={float(ev.get('total_ms',0))/1e3:.2f}s reason={ev.get('finish_reason')}{disc}{err}"
+    line = f"{ts} {'req_done':14s}{rid_tag}{sid_tag} [slot {ev.get('slot')}] eff={ev.get('eff')} in={ev.get('cached_tokens')}+{ev.get('new_in')} ({ev.get('cache_pct')}% {ev.get('cache_source')}) pp={ev.get('pp_tok_s')} tg={ev.get('tg_tok_s')}{mtp}{lg}{tc_str} out={ev.get('out_tokens')} tot={float(ev.get('total_ms',0))/1e3:.2f}s reason={ev.get('finish_reason')}{disc}{err}"
+    if isinstance(tc := ev.get("think_cal"), dict) and tc.get("peak_snippet"):
+      line += f"\n  think_peak_snippet={tc['peak_snippet']!r}"
+    return line
 
   return f"{ts} {name:14s}{rid_tag}{sid_tag} {json.dumps({k: v for k, v in ev.items() if k not in ('ts', 'event', 'req_id')}, ensure_ascii=False)}"
 

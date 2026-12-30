@@ -1913,14 +1913,41 @@ class TestSamplingPenalties(unittest.TestCase):
     self.assertIn(500, pen_t)     # inside looping phrase!
     self.assertIsNone(rep_t)      # repetition_penalty stays off at L1
 
-    # 5. TOML config supports loop_guard = true and presence_penalty = "auto"
+    # 5. TOML config supports loop_guard = true/"shadow" and presence_penalty = "auto"/"shadow"
     parser = build_arg_parser()
     valid_dests = {a.dest for a in parser._actions if a.dest != "help"}
     d1, _ = _coerce_config_defaults({"loop_guard": True}, valid_dests)
-    self.assertTrue(d1["loop_guard"])
+    self.assertEqual(d1["loop_guard"], "active")
     d2, _ = _coerce_config_defaults({"presence_penalty": "auto"}, valid_dests)
     self.assertEqual(d2["presence_penalty"], 0.0)
-    self.assertTrue(d2["loop_guard"])
+    self.assertEqual(d2["loop_guard"], "active")
+    d3, _ = _coerce_config_defaults({"presence_penalty": "shadow"}, valid_dests)
+    self.assertEqual(d3["presence_penalty"], 0.0)
+    self.assertEqual(d3["loop_guard"], "shadow")
+    d4, _ = _coerce_config_defaults({"loop_guard": "shadow"}, valid_dests)
+    self.assertEqual(d4["loop_guard"], "shadow")
+
+    # 5b. Shadow calibration mode applies ZERO penalty while cleanly separating healthy thinking vs drifting/verbatim loops
+    gs = _LoopGuard(shadow=True)
+    healthy_seq = list(range(1000, 1400))
+    self.assertEqual(gs.sync(healthy_seq), (0.0, 1.0))
+    self.assertEqual(gs.peak_pressure, 0.0)
+    self.assertGreater(gs.min_nov4_128, 95.0)
+    # Now inject a drifting loop (12-token phrase with 1 changing token each cycle)
+    drifting = list(healthy_seq)
+    for k in range(20):
+      drifting.extend([2000, 2001, 2002, 2003, 2004, 2005, 2006, 2007, 5000 + k, 2008, 2009, 2010])
+    self.assertEqual(gs.sync(drifting), (0.0, 1.0))  # shadow mode NEVER modifies penalties!
+    self.assertGreater(gs.peak_pressure, 0.85)
+    self.assertLess(gs.min_nov4_128, 50.0)
+    self.assertGreaterEqual(gs.shadow_hits, 1)
+    cal = gs.cal_summary()
+    self.assertEqual(cal["think_toks"], len(drifting))
+    sh_line = format_event({"event": "loop_shadow", "req_id": "abcd1234", "slot": 1, "zone": 1, "pressure": 0.55,
+                            "nov4_128": 44.0, "nov4_384": 62.0, "vel_128": 20.0, "zlib_256": 19.5,
+                            "would_pp": 0.16, "would_rp": 1.0, "think_toks": 400, "snippet": "Wait let me check"}, {})
+    self.assertIn("loop_shadow", sh_line)
+    self.assertIn("P=0.55 nov=44.0%/62.0%", sh_line)
 
     # 6. Think-only gating: resets immediately on </think> and ignores parallel tool calls / loops outside <think>
     THINK_START, THINK_END = 9001, 9002

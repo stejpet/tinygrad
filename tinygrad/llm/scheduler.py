@@ -17,13 +17,15 @@ class StepPlan:
 class Request:
   def __init__(self, ids:list[int], disconnected:Callable[[], bool]=lambda:False, max_tokens:int|None=None,
                temperature:float=0.0, top_k:int=0, top_p:float=1.0, min_p:float=0.0,
-               presence_penalty:float=0.0, repetition_penalty:float=1.0, loop_guard:bool=False, system_prefix_len:int=0):
+               presence_penalty:float=0.0, repetition_penalty:float=1.0, loop_guard:bool|str=False, system_prefix_len:int=0):
     if max_tokens is not None and max_tokens < 0: raise ValueError("max_tokens must be nonnegative")
     self.ids = list(ids)  # the scheduler owns this prompt; callers must not mutate it
     self.disconnected, self.max_tokens, self.temperature = disconnected, max_tokens, temperature
     self.top_k, self.top_p, self.min_p = top_k, top_p, min_p
     self.presence_penalty, self.repetition_penalty = presence_penalty, repetition_penalty
-    self.loop_guard: bool = bool(loop_guard)
+    lg_mode = (loop_guard.strip().lower() if isinstance(loop_guard, str) else ("active" if loop_guard else "off"))
+    self.loop_guard_mode: str = lg_mode if lg_mode in ("off", "shadow", "active") else "off"
+    self.loop_guard: bool = self.loop_guard_mode != "off"
     self.loop_guard_level: int = 0
     self.loop_guard_triggers: int = 0
     self.loop_guard_max_level: int = 0
@@ -31,6 +33,7 @@ class Request:
     self.loop_guard_rp: float = 1.0
     self.loop_guard_reason: str = ""
     self.loop_guard_hit_tokens: list[int] = []
+    self.loop_guard_shadow_zone: int = 0
     self.think_start_id: int|None = None
     self.think_end_id: int|None = None
     self.start_in_think: bool = True
