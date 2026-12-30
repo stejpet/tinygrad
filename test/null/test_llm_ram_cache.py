@@ -227,6 +227,20 @@ class TestRamPrefixCacheCore(unittest.TestCase):
     self.assertTrue(cache.contains([1, 2, 3]))
     # New pinned 200B CAN evict older pinned entry (allow_pinned=True)
     self.assertTrue(cache.put(_mk_entry([10, 11], 200, pinned=True)))
+
+    # Disk-persisted pinned entries (preloaded system prompts) CAN be evicted LRU-first for a large live conversation,
+    # keeping MRU active system prompts resident!
+    c2 = RamPrefixCache(max_bytes=300)
+    stale_sys = RamPrefixEntry((1, 2), (), 1, [[memoryview(bytearray(100))]], [], 100, pinned=True, persisted=True)
+    active_sys = RamPrefixEntry((3, 4), (), 1, [[memoryview(bytearray(100))]], [], 100, pinned=True, persisted=True)
+    self.assertTrue(c2.put(stale_sys))
+    self.assertTrue(c2.put(active_sys))
+    c2.touch((3, 4))  # active_sys is MRU; stale_sys is LRU
+    big_live_conv = _mk_entry([9, 9, 9], 200, pinned=False)
+    self.assertTrue(c2.put(big_live_conv))
+    self.assertFalse(c2.contains([1, 2]))  # stale disk-backed prompt evicted
+    self.assertTrue(c2.contains([3, 4]))   # active MRU prompt preserved!
+    self.assertTrue(c2.contains([9, 9, 9]))
     self.assertFalse(cache.contains([1, 2, 3]))
     self.assertTrue(cache.contains([10, 11]))
 
