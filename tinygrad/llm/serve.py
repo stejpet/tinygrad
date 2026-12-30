@@ -282,7 +282,7 @@ def _detect_system_prefix_len(rendered:str, ids:list[int], messages:list[dict], 
   return 0
 
 def _format_cache_hit(cached:int, total_in:int, source:str="miss") -> str:
-  src = source if cached > 0 and source in ("RAM", "VRAM") else ("VRAM" if cached > 0 else "miss")
+  src = source if cached > 0 and source in ("RAM", "VRAM", "COW") else ("VRAM" if cached > 0 else "miss")
   pct = min(100.0, max(0.0, 100.0 * cached / total_in)) if total_in > 0 else 0.0
   tag = f"{pct:3.0f}% {f'({src})':6s}"
   color = "BLACK" if cached <= 0 else ("green" if pct >= 80.0 else ("yellow" if pct >= 50.0 else "red"))
@@ -384,6 +384,19 @@ def _redact_headers(headers:typing.Any) -> dict[str, str]:
   for k, v in headers.items():
     out[k] = "***" if k.lower() in _REDACT_HEADERS else v
   return out
+
+_SESSION_HEADERS = frozenset({"x-opencode-session", "x-opencode-session-id", "x-session-id", "x-session-affinity"})
+
+def _extract_session_id(headers:typing.Any) -> str|None:
+  if headers is None: return None
+  for k, v in headers.items():
+    if k.lower() in _SESSION_HEADERS and v: return str(v)
+  return None
+
+def _msg_preview(m:dict, tail:bool=False) -> str:
+  c = m.get("content")
+  s = c if isinstance(c, str) else json.dumps(c, ensure_ascii=False)
+  return (s[-200:] if tail else s[:160]) if s else ""
 
 def _tok_sha(ids:typing.Sequence[int]) -> str:
   h = hashlib.sha256()
@@ -507,6 +520,7 @@ class Request(SchedulerRequest):
     self.req_id: str = uuid.uuid4().hex[:8]
     self._live_managed: bool = False
     self._media_mrope_spans: list[tuple[int, int, int]] = []
+    self.trace_meta: dict[str, typing.Any] = {}
 
   def format_log_prefix(self) -> str:
     if not self.log_path: return self.log_prefix
@@ -858,6 +872,7 @@ class Handler(VizHandler):
                                 param="prompt", code="context_length_exceeded")
       req = Request(ids, functools.partial(disconnected, self.connection), max_tokens=max_tokens, temperature=temperature,
                     top_k=top_k, top_p=top_p, min_p=min_p, stop=stop, log_prefix=log_prefix, log_path=path, prep_ms=prep_ms)
+      if (sid := _extract_session_id(self.headers)): req.trace_meta["session_id"] = sid
       self.server.trace.emit_lazy("req_received", lambda: {
         "req_id": req.req_id, "path": path, "client": f"{self.client_address[0]}:{self.client_address[1]}",
         "headers": _redact_headers(self.headers), "model": body.get("model") or self.server.model_name,
@@ -1016,11 +1031,14 @@ class Handler(VizHandler):
     req = Request(ids, functools.partial(disconnected, self.connection), max_tokens=max_tokens, temperature=temperature,
                   top_k=top_k, top_p=top_p, min_p=min_p, stop=stop, log_prefix=log_prefix, image_specs=image_specs,
                   system_prefix_len=sys_prefix_len, log_path=path, prep_ms=prep_ms, log_eff=eff_re)
+    req.trace_meta = {
+      "session_id": _extract_session_id(self.headers),
+      "tools_count": len(tools) if isinstance(tools, list) else 0,
+      "n_messages": len(messages),
+      "sys_prefix_len": sys_prefix_len,
+      "last_msg": _msg_preview(messages[-1], tail=True) if messages else "",
+    }
     if self.server.trace.has_subscribers:
-      def _msg_preview(m:dict, tail:bool=False) -> str:
-        c = m.get("content")
-        s = c if isinstance(c, str) else json.dumps(c, ensure_ascii=False)
-        return (s[-200:] if tail else s[:160]) if s else ""
       self.server.trace.emit_lazy("req_received", lambda: {
         "req_id": req.req_id, "path": path, "client": f"{self.client_address[0]}:{self.client_address[1]}",
         "headers": _redact_headers(self.headers), "model": body.get("model") or self.server.model_name,
@@ -1462,15 +1480,17 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
 
     def _trace_snapshot() -> dict[str, typing.Any]:
       now = time.perf_counter()
-      reqs_snap = []
-      for r, m in list(tracked.items()):
-        reqs_snap.append({"req_id": r.req_id, "slot": m.slot, "eff": r.log_eff, "in": len(r.ids),
-                          "cached": r.cached_tokens, "n": r.n, "out": len(r.generated),
-                          "elapsed_s": round(now - m.st, 2)})
+      def _req_snap(r:Request, slot:int|None, st:float, media:bool=False) -> dict[str, typing.Any]:
+        d: dict[str, typing.Any] = {"req_id": r.req_id, "slot": slot, "eff": r.log_eff, "in": len(r.ids),
+                                    "cached": r.cached_tokens, "cache_source": r.cache_source, "n": r.n,
+                                    "out": len(r.generated), "elapsed_s": round(now - st, 2)}
+        if media: d["media"] = True
+        for k in ("session_id", "tools_count", "n_messages", "sys_prefix_len", "last_msg"):
+          if (v := r.trace_meta.get(k)) not in (None, ""): d[k] = v
+        return d
+      reqs_snap = [_req_snap(r, m.slot, m.st) for r, m in list(tracked.items())]
       if active_media is not None:
-        r, m = active_media.req, active_media.meta
-        reqs_snap.append({"req_id": r.req_id, "slot": 0, "media": True, "eff": r.log_eff, "in": len(r.ids),
-                          "cached": r.cached_tokens, "out": len(r.generated), "elapsed_s": round(now - m.st, 2)})
+        reqs_snap.append(_req_snap(active_media.req, 0, active_media.meta.st, media=True))
       return {"active_requests": reqs_snap, "media_queued": len(media_queue), **_footer_stats()}
     self.trace.snapshot_fn = _trace_snapshot
 

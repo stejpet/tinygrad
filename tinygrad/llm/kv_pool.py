@@ -107,6 +107,19 @@ class PageManager:
     self.version += 1
     return tbl
 
+  def cow_tail_page(self, slot:int, logical_idx:int) -> tuple[int, int]|None:
+    """If `slot`'s `logical_idx` physical page is shared (refcount > 1), allocates a private copy
+    and returns `(old_pg, new_pg)` so the caller can copy page contents before writing."""
+    tbl = self.block_tables.get(slot)
+    if tbl is None or not (0 <= logical_idx < len(tbl)): return None
+    old_pg = tbl[logical_idx]
+    if self.refcount[old_pg] <= 1: return None
+    new_pg = self._alloc_page()
+    self.release_page(old_pg)
+    tbl[logical_idx] = new_pg
+    self.version += 1
+    return old_pg, new_pg
+
   def truncate_slot(self, slot:int, keep_tokens:int) -> int:
     """Releases tail pages beyond `keep_tokens` for `slot`, returning number of pages returned to free pool."""
     tbl = self.block_tables.get(slot)

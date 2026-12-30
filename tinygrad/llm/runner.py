@@ -398,6 +398,14 @@ def _write_kv_slices(kv_specs:Sequence[KVCacheSliceSpec], blobs:Sequence[Sequenc
   if own and by_dev: _run_batch_copy_host(by_dev, to_device=True)
   if sync: _sync_devices(tensors)
 
+def _copy_kv_page(kv_specs:Sequence[KVCacheSliceSpec], src_pg:int, dst_pg:int) -> None:
+  """Copies a single physical KV/indexer page `src_pg` -> `dst_pg` for copy-on-write tail isolation."""
+  if not kv_specs or src_pg == dst_pg: return
+  paged = [sp for sp in kv_specs if sp.elems_per_page > 0]
+  if not paged: return
+  blobs, _ = _read_kv_slices(paged, n_tokens=0, pages=[src_pg])
+  _write_kv_slices(paged, blobs, entry_tokens=0, entry_pages=1, restore_tokens=0, dst_pages=[dst_pg])
+
 def _zero_kv_pages(kv_specs:Sequence[KVCacheSliceSpec], pages:Sequence[int], *, seq_axes:tuple[int, ...]=(1,)) -> None:
   """Zeroes specific physical pages in selected KV/indexer tensors (e.g. skipped blk.40 indexer pages before MTP re-arm)."""
   if not kv_specs or not pages: return
@@ -1046,7 +1054,7 @@ class LLMRunner:
     self._cache_tensors = list(caches or [])
     self._caches = [t.uop for t in self._cache_tensors]
     self._recurrent_states = list(recurrent_states) if recurrent_states is not None else None
-    self._max_checkpoints = getenv("MAX_CHECKPOINTS", 4) if max_checkpoints is None else max_checkpoints
+    self._max_checkpoints = getenv("MAX_CHECKPOINTS", 6) if max_checkpoints is None else max_checkpoints
     self._checkpoints: list[tuple[list[int], tuple[MediaSpan, ...], list[list[memoryview]]]] = []
     self._tok1_buf: Tensor|None = None
     self._pipe_stage_fxns = list(pipe_stage_fxns) if pipe_stage_fxns is not None and len(pipe_stage_fxns) >= 2 else None
@@ -3091,6 +3099,7 @@ class RunnerAdapter:
     self._slot_mtp_pos: list[int] = [0] * runner.n_slots
     self.mtp_slot_swaps: int = 0
     self.preemptions: int = 0
+    self.cow_forks: int = 0
     self.mtp_rearms: int = 0
     mtp_adaptive = bool(MTP_ADAPTIVE.value) and not bool(getenv("MTP_FIXED", 0))
     self._batch2_mtp_ctrl: _JointAdaptiveMTP|None = (
@@ -3307,6 +3316,8 @@ class RunnerAdapter:
     pm = self.runner.page_manager
     dst_pages: list[int] = []
     if pm is not None:
+      cur_tbl = pm.get_block_table(slot)
+      if any(pm.refcount[pg] > 1 for pg in cur_tbl): pm.free_slot(slot)
       need_pages = pm.logical_pages_for_tokens(max(ram_n, 1))
       cur_pages = len(pm.get_block_table(slot))
       extra = max(0, need_pages - cur_pages)
@@ -3380,6 +3391,49 @@ class RunnerAdapter:
         if pm.has_capacity(needed_pages, watermark=watermark): return True
     return pm.has_capacity(needed_pages, watermark=watermark)
 
+  def _ensure_private_tail_page(self, slot:int, pos:int) -> None:
+    """Copy-on-write splits `slot`'s partial tail page at `pos` if shared (refcount > 1) before writing."""
+    pm = self.runner.page_manager
+    if pm is None or pos <= 0 or (pos % pm.page_size) == 0: return
+    res = pm.cow_tail_page(slot, pos // pm.page_size)
+    if res is None: return
+    old_pg, new_pg = res
+    sr = self.runner.slot_runners[slot]
+    _copy_kv_page(sr._kv_cache_specs, old_pg, new_pg)
+    if self._slot_mtp_valid[slot] and sr.mtp is not None and sr._mtp_kv_cache_specs:
+      _copy_kv_page(sr._mtp_kv_cache_specs, old_pg, new_pg)
+    if (inv := getattr(sr._sync_slot_bt_fn, "invalidate", None)) is not None: inv()
+
+  def _find_active_cow_match(self, req:SchedulerRequest, max_len:int) -> tuple[int, int, list[list[memoryview]]|None]:
+    """Finds the longest safe copy-on-write prefix checkpoint across currently active text slots."""
+    pm = self.runner.page_manager
+    if pm is None or not self.active or max_len <= 0 or req.generated: return -1, 0, None
+    if getattr(req, "media_spans", ()) or getattr(req, "image_specs", None): return -1, 0, None
+    history = req.history
+    best_slot, best_n, best_snap = -1, 0, None
+    for s, src_req in self.active.items():
+      if getattr(src_req, "_live_managed", False) or getattr(src_req, "image_specs", None): continue
+      sr = self.runner.slot_runners[s]
+      if sr._cached_media: continue
+      src_tbl = pm.get_block_table(s)
+      if not src_tbl: continue
+      safe_lim = min(max_len, src_req.n, len(src_tbl) * pm.page_size)
+      if safe_lim <= best_n: continue
+      if sr.recurrent:
+        hwm = max(sr._ring_hwm, src_req.n)
+        for cp_toks, cp_media, cp_snap in sr._checkpoints:
+          clen = len(cp_toks)
+          if best_n < clen <= safe_lim and cp_media == () and history[:clen] == cp_toks:
+            if not sr.ring or hwm <= sr.ring or hwm - clen <= sr.ring - sr.sw + 1:
+              best_slot, best_n, best_snap = s, clen, cp_snap
+      else:
+        src_hist = src_req.history
+        lim = min(safe_lim, len(src_hist))
+        lcp = 0
+        while lcp < lim and history[lcp] == src_hist[lcp]: lcp += 1
+        if lcp > best_n: best_slot, best_n, best_snap = s, lcp, None
+    return best_slot, best_n, best_snap
+
   def attach(self, req:SchedulerRequest) -> bool:
     if not self.free_slots: return False
     attach_t0 = time.perf_counter()
@@ -3391,7 +3445,68 @@ class RunnerAdapter:
     is_rec = self.runner.slot_runners[gpu_slot].recurrent
     ram_entry, ram_n = (self.ram_cache.find_longest_match(req.history, media_spans, max_len=limit, recurrent=is_rec)
                         if self.ram_cache.enabled else (None, 0))
+    cow_slot, cow_n, cow_snap = self._find_active_cow_match(req, limit)
     watermark = max(1, len(self.active)) if self.active else 0
+
+    if cow_slot >= 0 and cow_n > gpu_n and cow_n >= ram_n and pm is not None:
+      slot = self._pick_victim_free_slot()
+      sr = self.runner.slot_runners[slot]
+      full_pages = cow_n // pm.page_size
+      tail_toks = cow_n % pm.page_size
+      req_pages = pm.logical_pages_for_tokens(max(min(target, self.max_context), 1))
+      needed = max(0, req_pages - full_pages)
+      reserved = self._reserved_active_pages()
+      if pm.num_free_pages - reserved + self._reclaimable_free_slot_pages() < needed + watermark:
+        return False
+      if sr._cached_tokens: self._offload_slot_to_ram(slot)
+      if len(pm.get_block_table(slot)) > 0: pm.free_slot(slot)
+      sr._cached_tokens, sr._cached_media, sr._ring_hwm = [], (), 0
+      sr._checkpoints.clear()
+      if not self._evict_idle_pages(slot, needed + reserved, watermark): return False
+      src_tbl = list(pm.get_block_table(cow_slot))
+      if full_pages > 0: pm.share_prefix_pages(slot, src_tbl[:full_pages])
+      base_dst = self._slot_rec_states(sr)
+      mtp_dst = self._slot_mtp_rec_states(sr)
+      n_base = len(base_dst)
+      mtp_ok = (sr.mtp is not None and self._slot_mtp_valid[cow_slot] and self._slot_mtp_pos[cow_slot] >= cow_n
+                and (not sr.recurrent or (cow_snap is not None and len(cow_snap) >= n_base + len(mtp_dst))))
+      if tail_toks > 0:
+        pm.allocate_for_range(slot, 0, cow_n)
+        dst_pg = pm.get_block_table(slot)[full_pages]
+        src_pg = src_tbl[full_pages]
+        _copy_kv_page(sr._kv_cache_specs, src_pg, dst_pg)
+        if mtp_ok and sr._mtp_kv_cache_specs: _copy_kv_page(sr._mtp_kv_cache_specs, src_pg, dst_pg)
+      if sr.recurrent and cow_snap is not None:
+        _restore_states(base_dst, cow_snap[:n_base])
+        if mtp_ok and mtp_dst: _restore_states(mtp_dst, cow_snap[n_base:n_base + len(mtp_dst)])
+      if (inv := getattr(sr._sync_slot_bt_fn, "invalidate", None)) is not None: inv()
+      self.free_slots.remove(slot)
+      self.active[slot] = req
+      sr._cached_tokens = list(req.history[:cow_n])
+      sr._cached_media = ()
+      sr._ring_hwm = cow_n
+      if sr.recurrent and sr._max_checkpoints > 0 and cow_snap is not None:
+        sr._checkpoints = [(list(req.history[:cow_n]), (), cow_snap)]
+      self._slot_mtp_valid[slot] = mtp_ok
+      self._slot_mtp_pos[slot] = cow_n if mtp_ok else 0
+      mtp_ready = mtp_ok and (sr.mtp is not None)
+      mtp_adaptive = bool(MTP_ADAPTIVE.value) and not bool(getenv("MTP_FIXED", 0))
+      mtp_ctrl = (_AdaptiveMTP(sr.mtp.max_draft, enabled=mtp_adaptive, cost_ratio=float(MTP_COST_RATIO.value))
+                  if (mtp_ready and sr.mtp is not None) else None)
+      mtp_vocab_win = (_DraftVocabWindow(sr.mtp.draft_vocab)
+                       if (mtp_ready and sr.mtp is not None and sr.mtp.has_full_vocab_fallback) else None)
+      if mtp_vocab_win is not None and req.ids: mtp_vocab_win.observe(req.ids[-64:])
+      self.cow_forks += 1
+      req.n = cow_n
+      req.state = _SlotLease(slot=slot, cached_tokens=cow_n, cache_source="COW", base_checkpoints=len(sr._checkpoints),
+                             mtp_ready=mtp_ready, mtp_ctrl=mtp_ctrl, mtp_vocab_win=mtp_vocab_win)
+      attach_t1 = time.perf_counter()
+      if not req.generated:
+        if hasattr(req, "cached_tokens"): req.cached_tokens = cow_n
+        if hasattr(req, "cache_source"): req.cache_source = "COW"
+        if hasattr(req, "restore_ms"): req.restore_ms += (attach_t1 - attach_t0) * 1e3
+        if hasattr(req, "_attach_t"): req._attach_t = attach_t1
+      return True
 
     if ram_entry is not None and ram_n > gpu_n:
       slot = self._pick_victim_free_slot()
@@ -3459,7 +3574,9 @@ class RunnerAdapter:
         keep_pages = pm.logical_pages_for_tokens(best_n)
         kept = min(len(cur_tbl), keep_pages)
         trunc_reclaim = sum(1 for pg in cur_tbl[keep_pages:] if pm.refcount[pg] == 1) if len(cur_tbl) > keep_pages else 0
-        needed = max(0, req_pages - kept)
+        tail_idx = best_n // pm.page_size
+        cow_extra = 1 if (best_n % pm.page_size != 0 and tail_idx < len(cur_tbl) and pm.refcount[cur_tbl[tail_idx]] > 1) else 0
+        needed = max(0, req_pages - kept) + cow_extra
         if pm.num_free_pages - reserved + trunc_reclaim + self._reclaimable_free_slot_pages(exclude_slot=slot) < needed + watermark:
           return False
         if len(sr._cached_tokens) > best_n and best_n * 2 < len(sr._cached_tokens) and len(sr._cached_tokens) - best_n >= 1024:
@@ -3467,6 +3584,7 @@ class RunnerAdapter:
         if len(cur_tbl) > keep_pages: pm.truncate_slot(slot, best_n)
       if not self._evict_idle_pages(slot, needed + reserved, watermark):
         return False
+      if best_n > 0: self._ensure_private_tail_page(slot, best_n)
     else:
       if len(sr._cached_tokens) > best_n and (best_n == 0 or (best_n * 2 < len(sr._cached_tokens) and len(sr._cached_tokens) - best_n >= 1024)):
         self._offload_slot_to_ram(slot)
@@ -3944,8 +4062,11 @@ class RunnerAdapter:
       sr0._checkpoints.clear()
       self._slot_mtp_valid[0] = (sr0.mtp is not None)
     if pm is not None:
-      extra = max(0, req_pages - len(pm.get_block_table(0)))
+      cur0 = pm.get_block_table(0)
+      cow_extra = 1 if (vram_n > 0 and vram_n % pm.page_size != 0 and (vram_n // pm.page_size) < len(cur0) and pm.refcount[cur0[vram_n // pm.page_size]] > 1) else 0
+      extra = max(0, req_pages - len(cur0)) + cow_extra
       if extra > 0: self._evict_idle_pages(0, extra + res_active, watermark=watermark)
+      if vram_n > 0: self._ensure_private_tail_page(0, vram_n)
     if vram_n > 0 and self.ram_cache.enabled and len(req_ids) >= vram_n:
       self.ram_cache.mark_reused(req_ids[:vram_n], _media_in_prefix(media_spans, vram_n))
     return vram_n, ("VRAM" if vram_n > 0 else "miss")

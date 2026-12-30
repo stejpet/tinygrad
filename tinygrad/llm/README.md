@@ -44,6 +44,12 @@ Find cache busts (`cache < 80%`) and print exact token divergence (`prefix_diff`
 python3 -m tinygrad.llm.trace --cache-miss-only
 ```
 
+Wait silently for a specific event/pattern (e.g. a COW prefix fork) and exit once that request finishes
+
+```bash
+python3 -m tinygrad.llm.trace -m COW --no-progress --until-done
+```
+
 Filter by slot or client session header (`x-session-id` / `x-opencode-session`)
 
 ```bash

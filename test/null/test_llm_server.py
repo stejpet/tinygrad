@@ -1139,6 +1139,7 @@ class TestServeCacheHitLog(unittest.TestCase):
       s_full = _format_cache_hit(2136, 2137, "VRAM")
       s_fallback = _format_cache_hit(50, 100, "miss")
       s_edge80 = _format_cache_hit(80, 100, "VRAM")
+      s_cow = _format_cache_hit(98, 100, "COW")
 
     self.assertEqual(s_miss, "cache:  0% (miss)")
     self.assertEqual(s_low, "cache: 30% (RAM) ")
@@ -1147,8 +1148,9 @@ class TestServeCacheHitLog(unittest.TestCase):
     self.assertEqual(s_full, "cache:100% (VRAM)")
     self.assertEqual(s_fallback, "cache: 50% (VRAM)")
     self.assertEqual(s_edge80, "cache: 80% (VRAM)")
-    self.assertEqual({len(s) for s in (s_miss, s_low, s_ram, s_vram, s_full, s_fallback, s_edge80)}, {17})
-    self.assertEqual([c for _, c in colors_seen], ["BLACK", "red", "yellow", "green", "green", "yellow", "green"])
+    self.assertEqual(s_cow, "cache: 98% (COW) ")
+    self.assertEqual({len(s) for s in (s_miss, s_low, s_ram, s_vram, s_full, s_fallback, s_edge80, s_cow)}, {17})
+    self.assertEqual([c for _, c in colors_seen], ["BLACK", "red", "yellow", "green", "green", "yellow", "green", "green"])
 
     # Real ANSI output preserves fixed visible column width
     real_lens = {ansilen(_format_cache_hit(c, t, s)) for c, t, s in ((0, 555, "miss"), (1582, 2137, "RAM"), (1966, 2137, "VRAM"))}
@@ -1721,6 +1723,41 @@ class TestServeCacheHitLog(unittest.TestCase):
         snap = json.loads(cap.getvalue().strip())
         self.assertEqual(snap["event"], "hello")
         self.assertEqual(snap["model"], "trace-model")
+
+        # Verify hello active_requests snapshot formatting includes mid-flight session/cache/tools/last_msg metadata
+        from tinygrad.llm.trace import format_event
+        rs_map: dict[str, str] = {}
+        hello_fmt = format_event({
+          "event": "hello", "model": "trace-model", "n_slots": 4, "max_context": 4096,
+          "active_requests": [{"req_id": "abcd1234", "slot": 3, "eff": "high", "in": 500, "cached": 400, "cache_source": "COW",
+                               "n": 510, "out": 10, "elapsed_s": 1.2, "session_id": "ses_xyz987654321", "sys_prefix_len": 120,
+                               "n_messages": 8, "tools_count": 11, "last_msg": "hello from slot 3"}],
+        }, rs_map)
+        self.assertIn("ses=ses_xyz9876543", hello_fmt)
+        self.assertIn("(COW)", hello_fmt)
+        self.assertIn("sys=120 msgs=8 tools=11", hello_fmt)
+        self.assertIn("last_msg='hello from slot 3'", hello_fmt)
+        self.assertEqual(rs_map.get("abcd1234"), "ses_xyz987654321")
+
+        # Exercise --match + --until-done waiting in background for a matching request
+        cap2 = io.StringIO()
+        rc_box = [-1]
+        def _run_waiter():
+          with contextlib.redirect_stdout(cap2):
+            rc_box[0] = trace_main(["--sock", sock_path, "-m", "read_file", "--no-progress", "--until-done", "-t", "5"])
+        wt = threading.Thread(target=_run_waiter, daemon=True)
+        wt.start()
+        time.sleep(0.05)
+        r_w = req_lib.post(f"{base}/v1/chat/completions", headers=hdrs, json={
+          "messages": [{"role": "system", "content": sys_txt}, {"role": "user", "content": "C" * 80}],
+          "tools": [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}],
+          "max_tokens": 2,
+        }, timeout=10)
+        self.assertEqual(r_w.status_code, 200)
+        wt.join(5)
+        self.assertEqual(rc_box[0], 0)
+        self.assertIn("req_received", cap2.getvalue())
+        self.assertIn("req_done", cap2.getvalue())
 
         # Disconnect subscriber -> must clean up without affecting subsequent requests
         f.close(); cli.close()

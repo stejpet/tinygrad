@@ -936,5 +936,96 @@ class TestQwen4RamCacheNullGfx900(unittest.TestCase):
       self.assertEqual(req_b.generated, ref_b.generated)
       self.assertGreaterEqual(ad.preemptions, 1)
 
+
+  def test_cow_active_slot_prefix_fork_and_tail_isolation(self):
+    from tinygrad import Context
+    from tinygrad.llm.runner import RunnerAdapter
+    from tinygrad.llm.scheduler import Request as SchedulerRequest, Scheduler
+
+    with Context(DEV="CPU"):
+      # 1. Compute exact independent reference outputs for both main continuation and background compaction branch
+      base_prefix = [10 + (i % 40) for i in range(133)]  # 8 full pages (128) + 5 tail tokens (page_size=16)
+      main_suffix = [61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72]
+      bg_suffix = [81, 82, 83, 84, 85, 86, 87, 88, 89, 90]
+
+      def _ref_run(ids:list[int], max_toks:int) -> list[int]:
+        r_ref, _, _, _, _, _ = _make_paged_stateful_cpu_runner(
+          n_slots=1, num_pages=64, page_size=16, max_pages=32, max_context=512, chunk_sizes=(16,))
+        ad_ref = RunnerAdapter(r_ref, ram_cache_bytes=0)
+        sc_ref = Scheduler(ad_ref, prefill_chunk=16)
+        req_ref = SchedulerRequest(list(ids), max_tokens=max_toks)
+        sc_ref.submit(req_ref)
+        while not req_ref.done: sc_ref.step()
+        return list(req_ref.generated)
+
+      # Run Turn 1 on a fresh 3-slot paged runner to establish the 133-token conversation + checkpoint on slot 0
+      runner, _, _, _, _, _ = _make_paged_stateful_cpu_runner(
+        n_slots=3, num_pages=64, page_size=16, max_pages=32, max_context=512, chunk_sizes=(16,))
+      pm = runner.page_manager
+      assert pm is not None
+      ad = RunnerAdapter(runner, ram_cache_bytes=0)
+      sched = Scheduler(ad, prefill_chunk=16)
+
+      r_turn1 = SchedulerRequest(list(base_prefix), max_tokens=4)
+      sched.submit(r_turn1)
+      while not r_turn1.done: sched.step()
+      turn1_full = list(base_prefix) + list(r_turn1.generated)  # 137 tokens (8 full pages + 9 tail)
+      # Checkpoint at len(base_prefix)=133 (prefill end) AND len(turn1_full)=137 (decode end) both exist on slot 0!
+
+      ref_main = _ref_run(turn1_full + main_suffix, 12)
+      ref_bg = _ref_run(base_prefix + bg_suffix, 12)
+
+      # 2. Submit main Turn 2 on slot 0 and step until it is actively decoding on slot 0
+      r_main = SchedulerRequest(turn1_full + main_suffix, max_tokens=12)
+      sched.submit(r_main)
+      while r_main.state is None or not r_main.generated:
+        sched.step()
+      self.assertEqual(r_main.state.slot, 0)
+      self.assertIn(0, ad.active)
+
+      # 3. While slot 0 is ACTIVE, submit background compaction branch matching the 133-token checkpoint!
+      r_bg = SchedulerRequest(base_prefix + bg_suffix, max_tokens=12)
+      sched.submit(r_bg)
+      # Step once so r_bg attaches via COW fork from active slot 0!
+      sched.step()
+      self.assertIsNotNone(r_bg.state)
+      bg_slot = r_bg.state.slot
+      self.assertNotEqual(bg_slot, 0)
+      self.assertEqual(r_bg.state.cache_source, "COW")
+      self.assertEqual(r_bg.state.cached_tokens, 133)
+      self.assertEqual(ad.cow_forks, 1)
+
+      # Verify zero-copy sharing on full pages [0..7] and private tail copy on page 8!
+      tbl0 = pm.get_block_table(0)
+      tbl_bg = pm.get_block_table(bg_slot)
+      self.assertEqual(tbl0[:8], tbl_bg[:8])
+      for pg in tbl0[:8]: self.assertEqual(pm.refcount[pg], 2)
+      self.assertNotEqual(tbl0[8], tbl_bg[8])
+      self.assertEqual(pm.refcount[tbl0[8]], 1)
+      self.assertEqual(pm.refcount[tbl_bg[8]], 1)
+
+      # 4. Run BOTH active requests concurrently to completion -> must match independent references BIT-EXACT!
+      while not (r_main.done and r_bg.done):
+        if not sched.step(): break
+      self.assertEqual(r_main.generated, ref_main)
+      self.assertEqual(r_bg.generated, ref_bg)
+
+      # 5. Verify COW tail-page isolation when slot 0 later re-attaches & truncates into a shared page (pos=69, page 4, rc=2)!
+      #    Inject a 69-token checkpoint on slot 0 while bg_slot still holds pages [0..7] (rc=2).
+      sr0 = runner.slot_runners[0]
+      sr0._checkpoints.insert(0, (list(base_prefix[:69]), (), sr0._checkpoints[0][2]))
+      shared_pg4_before = pm.get_block_table(bg_slot)[4]
+      self.assertEqual(pm.refcount[shared_pg4_before], 2)
+      r_trunc = SchedulerRequest(list(base_prefix[:69]) + [91, 92, 93, 94], max_tokens=2)
+      self.assertTrue(ad.attach(r_trunc))
+      self.assertEqual(r_trunc.state.slot, 0)
+      # Slot 0's page 4 MUST now be a private copy (refcount=1), leaving bg_slot's page 4 untouched (refcount=1)!
+      self.assertNotEqual(pm.get_block_table(0)[4], shared_pg4_before)
+      self.assertEqual(pm.refcount[shared_pg4_before], 1)
+      self.assertEqual(pm.refcount[pm.get_block_table(0)[4]], 1)
+      ad.release(r_trunc, keep=False)
+      pm.free_slot(bg_slot)
+      self.assertEqual(pm.num_used_pages, 0)
+
 if __name__ == "__main__":
   unittest.main()
