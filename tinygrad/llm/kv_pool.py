@@ -779,12 +779,14 @@ class RamPrefixCache:
     return True
 
   def evict_for(self, needed_bytes:int, *, allow_pinned:bool=False) -> bool:
-    """Evicts LRU entries (unpinned first) so `total_bytes + needed_bytes <= max_bytes`. Returns True if room is available."""
+    """Evicts LRU entries (unpinned -> disk-persisted pinned -> other pinned) so `total_bytes + needed_bytes <= max_bytes`."""
     if not self.enabled or needed_bytes > self.max_bytes: return False
     if self._total_bytes + needed_bytes <= self.max_bytes: return True
     if not allow_pinned:
-      pinned_bytes = sum(e.nbytes for e in self._entries.values() if e.pinned)
-      if pinned_bytes + needed_bytes > self.max_bytes: return False
+      # Only non-persisted pinned entries are hard-protected; disk-backed pinned prompts can be spilled (LRU first)
+      # so a large idle live conversation isn't dropped on the floor when stale preloaded prompts fill RAM cache.
+      hard_pinned_bytes = sum(e.nbytes for e in self._entries.values() if e.pinned and not e.persisted)
+      if hard_pinned_bytes + needed_bytes > self.max_bytes: return False
     # Pass 1: evict unpinned entries in LRU order
     if self._total_bytes + needed_bytes > self.max_bytes:
       for k in list(self._entries.keys()):
@@ -793,7 +795,15 @@ class RamPrefixCache:
           ev = self._entries.pop(k)
           self._total_bytes -= ev.nbytes
           self.evictions += 1
-    # Pass 2: evict pinned entries in LRU order only when explicitly allowed (e.g. inserting a new pinned system prompt)
+    # Pass 2: evict disk-persisted pinned entries in LRU order (active MRU system prompts stay resident)
+    if self._total_bytes + needed_bytes > self.max_bytes:
+      for k in list(self._entries.keys()):
+        if self._total_bytes + needed_bytes <= self.max_bytes: break
+        if self._entries[k].pinned and self._entries[k].persisted:
+          ev = self._entries.pop(k)
+          self._total_bytes -= ev.nbytes
+          self.evictions += 1
+    # Pass 3: evict non-persisted pinned entries in LRU order only when explicitly allowed
     if allow_pinned and self._total_bytes + needed_bytes > self.max_bytes:
       while self._entries and self._total_bytes + needed_bytes > self.max_bytes:
         _, ev = self._entries.popitem(last=False)
