@@ -1286,7 +1286,11 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
         peer_snip = self.tok.decode(list(best_peer[lo:hi_p]))
       except Exception:
         req_snip, peer_snip = str(list(ids[lo:hi_r])), str(list(best_peer[lo:hi_p]))
+      peer_sr = adapter.runner.slot_runners[best_slot]
+      peer_n = adapter.active[best_slot].n if best_slot in adapter.active else len(getattr(peer_sr, "_cached_tokens", ()))
+      peer_cps = [len(cp[0]) for cp in getattr(peer_sr, "_checkpoints", ())]
       return {"peer_slot": best_slot, "common_prefix": best_lcp, "peer_len": len(best_peer),
+              "peer_n": peer_n, "peer_checkpoints": peer_cps,
               "req_at_div": req_snip[-160:], "peer_at_div": peer_snip[-160:]}
 
     def _footer_stats() -> dict[str, typing.Any]:

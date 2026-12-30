@@ -1739,6 +1739,16 @@ class TestServeCacheHitLog(unittest.TestCase):
         self.assertIn("last_msg='hello from slot 3'", hello_fmt)
         self.assertEqual(rs_map.get("abcd1234"), "ses_xyz987654321")
 
+        # Verify prefix_diff formatting includes peer_n and peer_cps
+        att_fmt = format_event({
+          "event": "req_attached", "req_id": "abcd1234", "slot": 0, "cached_tokens": 100, "new_in": 900,
+          "cache_pct": 10.0, "cache_source": "RAM", "restore_ms": 5.0, "mtp_ready": True, "active_slots": [0, 1],
+          "kv_used_pages": 10, "kv_total_pages": 100,
+          "prefix_diff": {"peer_slot": 1, "common_prefix": 950, "peer_len": 1000, "peer_n": 1000,
+                          "peer_checkpoints": [600, 900], "req_at_div": "user", "peer_at_div": "asst"},
+        }, rs_map)
+        self.assertIn("peer_n=1000 peer_cps=[600, 900]", att_fmt)
+
         # Exercise --match + --until-done waiting in background for a matching request
         cap2 = io.StringIO()
         rc_box = [-1]

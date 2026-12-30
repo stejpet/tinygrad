@@ -1227,7 +1227,22 @@ class LLMRunner:
     m_pref = _media_in_prefix(media_spans, len(tokens_snapshot))
     if self._checkpoints and self._checkpoints[-1][0] == tokens_snapshot and self._checkpoints[-1][1] == m_pref: return
     self._checkpoints.append((list(tokens_snapshot), m_pref, _snapshot_states(states)))
-    while len(self._checkpoints) > self._max_checkpoints: self._checkpoints.pop(0)
+    # Spaced retention: protect the newest 2 checkpoints and thin the most redundant older interior/earliest
+    # checkpoint (smallest log-distance span from the tip) so multi-turn slots keep COW/rewind anchors across
+    # history instead of bunching all checkpoints inside the last 3 turns.
+    while len(self._checkpoints) > self._max_checkpoints:
+      if self._max_checkpoints <= 2:
+        self._checkpoints.pop(0)
+        continue
+      tip = len(self._checkpoints[-1][0])
+      lens = [len(cp[0]) for cp in self._checkpoints]
+      best_i, best_cost = 0, float("inf")
+      for i in range(len(self._checkpoints) - 2):
+        hi_d = math.log2(max(tip - (lens[i - 1] if i > 0 else 0), 512))
+        lo_d = math.log2(max(tip - lens[i + 1], 512))
+        if (cost := hi_d - lo_d) < best_cost:
+          best_cost, best_i = cost, i
+      self._checkpoints.pop(best_i)
 
   def _find_recurrent_match(self, tokens:list[int], media_spans:tuple[MediaSpan, ...]=(), max_len:int|None=None) -> tuple[int, list[list[memoryview]]|None]:
     limit = len(tokens) - 1 if max_len is None else min(max_len, len(tokens))
@@ -3486,7 +3501,10 @@ class RunnerAdapter:
       sr._cached_media = ()
       sr._ring_hwm = cow_n
       if sr.recurrent and sr._max_checkpoints > 0 and cow_snap is not None:
-        sr._checkpoints = [(list(req.history[:cow_n]), (), cow_snap)]
+        inherited = [(list(t), m, snap) for t, m, snap in self.runner.slot_runners[cow_slot]._checkpoints
+                     if len(t) < cow_n and m == () and req.history[:len(t)] == t]
+        inherited.append((list(req.history[:cow_n]), (), cow_snap))
+        sr._checkpoints = inherited[-sr._max_checkpoints:]
       self._slot_mtp_valid[slot] = mtp_ok
       self._slot_mtp_pos[slot] = cow_n if mtp_ok else 0
       mtp_ready = mtp_ok and (sr.mtp is not None)
@@ -3648,6 +3666,9 @@ class RunnerAdapter:
     if actual_end == req.prefill_target and not replay:
       if sr.recurrent: sr._save_checkpoint(req.ids[:actual_end])
       return StepResult(tokens=[self._sample_out(out, req)], n=actual_end)
+    if not replay and sr.recurrent and actual_end > 0:
+      last_cp = len(sr._checkpoints[-1][0]) if sr._checkpoints else 0
+      if actual_end - last_cp >= 16384: sr._save_checkpoint(req.ids[:actual_end])
     return StepResult(tokens=[], n=actual_end)
 
   def _zero_skipped_mtp_pages(self, slot:int, end_pos:int) -> None:

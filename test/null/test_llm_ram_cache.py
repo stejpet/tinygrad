@@ -1027,5 +1027,27 @@ class TestQwen4RamCacheNullGfx900(unittest.TestCase):
       pm.free_slot(bg_slot)
       self.assertEqual(pm.num_used_pages, 0)
 
+  def test_spaced_checkpoint_retention_preserves_older_cow_anchors(self):
+    # Verify log-spaced checkpoint thinning retains older anchors across many turns (instead of FIFO eviction)
+    from tinygrad.llm.runner import LLMRunner
+    from tinygrad.tensor import Tensor
+    rec_state = Tensor.zeros(1, 2, 4).realize()
+    dummy_jit = lambda *a, **k: Tensor([0])
+    sr = LLMRunner({1: dummy_jit}, {}, max_context=200000, recurrent=True, recurrent_states=[rec_state], max_checkpoints=6)
+    pos = 6000
+    for _ in range(30):
+      for delta in (1800, 1000):
+        pos += delta
+        sr._save_checkpoint(list(range(pos)))
+    lens = [len(cp[0]) for cp in sr._checkpoints]
+    self.assertEqual(len(lens), 6)
+    self.assertEqual(lens[-1], pos)
+    # Unlike FIFO (which would drop everything < pos - 7000), spaced retention keeps anchors >20K back
+    # AND hits >90% for a fork 4,700 tokens behind the tip.
+    self.assertLess(lens[0], pos - 20000)
+    lcp = pos - 4700
+    best = max((c for c in lens if c <= lcp), default=0)
+    self.assertGreater(best / lcp, 0.90)
+
 if __name__ == "__main__":
   unittest.main()

@@ -65,7 +65,10 @@ def format_event(ev:dict[str, typing.Any], req_sessions:dict[str, str]) -> str:
   if name == "req_attached":
     lines = [f"{ts} {'req_attached':14s}{rid_tag}{sid_tag} [slot {ev.get('slot')}] in={ev.get('cached_tokens')}+{ev.get('new_in')} cache={ev.get('cache_pct')}% ({ev.get('cache_source')}) restore={ev.get('restore_ms')}ms mtp={ev.get('mtp_ready')} active={ev.get('active_slots')} kv={ev.get('kv_used_pages')}/{ev.get('kv_total_pages')}p"]
     if isinstance(pd := ev.get("prefix_diff"), dict):
-      lines.append(f"  prefix_diff vs slot {pd.get('peer_slot')}: lcp={pd.get('common_prefix')}/{pd.get('peer_len')}")
+      extra = ""
+      if pd.get("peer_n") is not None: extra += f" peer_n={pd['peer_n']}"
+      if isinstance(pd.get("peer_checkpoints"), list): extra += f" peer_cps={pd['peer_checkpoints']}"
+      lines.append(f"  prefix_diff vs slot {pd.get('peer_slot')}: lcp={pd.get('common_prefix')}/{pd.get('peer_len')}{extra}")
       lines.append(f"    req : {pd.get('req_at_div')!r}")
       lines.append(f"    peer: {pd.get('peer_at_div')!r}")
     return "\n".join(lines)
@@ -204,7 +207,8 @@ def main(argv:list[str]|None=None) -> int:
         if match_re is not None:
           fmt_preview = format_event(ev, req_sessions)
           if not (match_re.search(line) or match_re.search(fmt_preview)): continue
-          if isinstance(rid, str) and name != "req_received" and (prev := recent_recv.pop(rid, None)) is not None:
+        if (match_re is not None or args.cache_miss_only) and isinstance(rid, str) and name != "req_received":
+          if (prev := recent_recv.pop(rid, None)) is not None:
             print(json.dumps(prev, ensure_ascii=False) if args.as_json else format_event(prev, req_sessions), flush=True)
         if args.until_done and isinstance(rid, str) and name not in ("req_done", "req_cancelled", "req_error"):
           followed_rid = rid
