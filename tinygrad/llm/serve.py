@@ -1782,6 +1782,12 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
           gen_model._cached_tokens = list(req.ids[:pref_end])
           gen_model._cached_media = ()
           if gen_model.recurrent: gen_model._save_checkpoint(gen_model._cached_tokens, ())
+    _srs = getattr(gen_model, "_slot_runners", None)
+    stats_src = _srs[0] if (isinstance(_srs, list) and _srs) else gen_model
+    def _sync_mtp_stats():
+      ms = getattr(stats_src, "mtp_stats", None)
+      if isinstance(ms, dict) and ms.get("drafts", 0) > 0:
+        req.draft_n, req.draft_n_accepted = int(ms["drafts"]), int(ms.get("accepted", 0))
     gen_kwargs: dict[str, typing.Any] = {"temperature": req.temperature, "top_k": req.top_k, "top_p": req.top_p,
                                          "min_p": req.min_p, "cancelled": req.disconnected}
     if images is not None: gen_kwargs["images"] = images
@@ -1797,7 +1803,9 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
           break
         if self.tok.is_end(next_id): break
         if req.disconnected(): return
-        if req._live_managed: req.generated.append(next_id)
+        if req._live_managed:
+          req.generated.append(next_id)
+          _sync_mtp_stats()
         yield next_id
         n += 1
         req.predicted_n = n
@@ -1818,11 +1826,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       if req.prompt_ms == 0.0: req.prompt_ms = (et - st) * 1e3
       req.predicted_n = n
       req.predicted_ms = (et - pt) * 1e3 if n > 0 else 0.0
-      _srs = getattr(gen_model, "_slot_runners", None)
-      stats_src = _srs[0] if (isinstance(_srs, list) and _srs) else gen_model
-      mtp_stats = getattr(stats_src, "mtp_stats", None)
-      if isinstance(mtp_stats, dict) and mtp_stats.get("drafts", 0) > 0:
-        req.draft_n, req.draft_n_accepted = int(mtp_stats["drafts"]), int(mtp_stats.get("accepted", 0))
+      _sync_mtp_stats()
       total = f"tot:{et-st:6.2f}s"
       if not req._live_managed:
         stderr_log(f"tg:{n/(et-pt) if n > 1 else 0:4.0f} tok/s{_log_sep()}"
