@@ -1782,5 +1782,93 @@ class TestServeCacheHitLog(unittest.TestCase):
         srv.server_close()
       self.assertFalse(os.path.exists(sock_path), "trace socket must be unlinked on shutdown")
 
+class TestSamplingPenalties(unittest.TestCase):
+  def test_presence_and_repetition_penalty_full_and_cands(self):
+    import numpy as np
+    from tinygrad.llm.runner import sample_logits, _cands_dist
+    # Full logits: token 1 has highest logit (4.0), token 2 has 3.0, token 3 has -2.0
+    logits = np.array([0.0, 4.0, 3.0, -2.0], dtype=np.float32)
+    self.assertEqual(sample_logits(logits, temperature=0.0), 1)
+    # presence_penalty=1.5 drops token 1 from 4.0 -> 2.5 < 3.0 => picks token 2
+    self.assertEqual(sample_logits(logits, temperature=0.0, presence_penalty=1.5, pen_tokens={1}), 2)
+    # repetition_penalty=2.0 divides positive logit 4.0 -> 2.0 < 3.0 => picks token 2
+    self.assertEqual(sample_logits(logits, temperature=0.0, repetition_penalty=2.0, rep_tokens=[1]), 2)
+    # Negative logits get multiplied by repetition_penalty (more negative)
+    neg = np.array([-1.0, -1.2], dtype=np.float32)
+    self.assertEqual(sample_logits(neg, temperature=0.0), 0)
+    self.assertEqual(sample_logits(neg, temperature=0.0, repetition_penalty=1.5, rep_tokens=[0]), 1)
+
+    # Packed uint32 top-K candidate representation (TOPK_SAMPLE=1)
+    vals = np.array([4.0, 3.0, 1.0], dtype=np.float32)
+    idxs = np.array([10, 20, 30], dtype=np.int32)
+    cands = np.stack([vals.view(np.uint32), idxs.view(np.uint32)], axis=0)
+    self.assertEqual(sample_logits(cands, temperature=0.0), 10)
+    self.assertEqual(sample_logits(cands, temperature=0.0, presence_penalty=1.5, pen_tokens={10}), 20)
+    self.assertEqual(sample_logits(cands, temperature=0.0, repetition_penalty=2.0, rep_tokens=[10]), 20)
+    # Stochastic _cands_dist: token 20 probability must exceed token 10 after presence_penalty=1.5
+    d_idxs, d_probs = _cands_dist(cands, temperature=1.0, presence_penalty=1.5, pen_tokens={10})
+    pmap = {int(i): float(p) for i, p in zip(d_idxs, d_probs)}
+    self.assertGreater(pmap[20], pmap[10])
+
+  def test_cli_config_and_server_sampling_penalties(self):
+    import threading, requests as req_lib
+    from tinygrad.llm.serve import LLMServer
+    from tinygrad.llm.cli import build_arg_parser, _coerce_config_defaults
+    parser = build_arg_parser()
+    valid_dests = {a.dest for a in parser._actions if a.dest != "help"}
+    defs, _ = _coerce_config_defaults({"min_p": 0.01, "presence_penalty": 1.5, "repetition_penalty": 1.1}, valid_dests)
+    self.assertAlmostEqual(defs["min_p"], 0.01)
+    self.assertAlmostEqual(defs["presence_penalty"], 1.5)
+    self.assertAlmostEqual(defs["repetition_penalty"], 1.1)
+    # Alias repeat_penalty in TOML also works
+    defs2, _ = _coerce_config_defaults({"repeat_penalty": 1.15}, valid_dests)
+    self.assertAlmostEqual(defs2["repetition_penalty"], 1.15)
+
+    # End-to-end HTTP server defaults, /props advertisement, per-request overrides, and validation
+    seen_kwargs: list[dict] = []
+    class FakeModel:
+      max_context = 256
+      def get_start_pos(self, ids): return 0
+      def generate(self, ids, **kwargs):
+        seen_kwargs.append(dict(kwargs))
+        yield 1
+    class _Tok:
+      _special_tokens: dict[str, int] = {}
+      def encode(self, s:str) -> list[int]: return [ord(c) for c in s] or [65]
+      def decode(self, ids:list[int]) -> str: return "".join(chr(max(32, min(126, i))) for i in ids)
+      def is_end(self, i:int) -> bool: return i == 0
+      def stream_decoder(self): return lambda i=None: "" if i is None else chr(max(32, min(126, i)))
+    tok = _Tok()
+    class _Tmpl:
+      def render(self, messages, **kw): return "".join(str(m.get("content", "")) for m in messages)
+    srv = LLMServer(("127.0.0.1", 0), FakeModel(), "pen-model", tok, _Tmpl(),
+                    default_temp=0.6, default_min_p=0.01, default_presence_penalty=1.5, default_repetition_penalty=1.1)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+      base = f"http://127.0.0.1:{srv.server_address[1]}"
+      props = req_lib.get(f"{base}/props", timeout=5).json()
+      params = props["default_generation_settings"]["params"]
+      self.assertAlmostEqual(params["min_p"], 0.01)
+      self.assertAlmostEqual(params["presence_penalty"], 1.5)
+      self.assertAlmostEqual(params["repetition_penalty"], 1.1)
+      # Default values flow to generate()
+      r1 = req_lib.post(f"{base}/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1}, timeout=5)
+      self.assertEqual(r1.status_code, 200)
+      self.assertAlmostEqual(seen_kwargs[-1]["presence_penalty"], 1.5)
+      self.assertAlmostEqual(seen_kwargs[-1]["repetition_penalty"], 1.1)
+      # Per-request overrides (including repeat_penalty alias)
+      r2 = req_lib.post(f"{base}/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}],
+                                                             "presence_penalty": 0.5, "repeat_penalty": 1.2, "max_tokens": 1}, timeout=5)
+      self.assertEqual(r2.status_code, 200)
+      self.assertAlmostEqual(seen_kwargs[-1]["presence_penalty"], 0.5)
+      self.assertAlmostEqual(seen_kwargs[-1]["repetition_penalty"], 1.2)
+      # Invalid repetition_penalty <= 0 returns 400
+      r3 = req_lib.post(f"{base}/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}],
+                                                             "repetition_penalty": 0.0, "max_tokens": 1}, timeout=5)
+      self.assertEqual(r3.status_code, 400)
+    finally:
+      srv.shutdown(); th.join(5); srv.server_close()
+
 if __name__ == '__main__':
   unittest.main()
