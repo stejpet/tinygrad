@@ -1579,8 +1579,10 @@ class TestServeCacheHitLog(unittest.TestCase):
       mrope_state = [False]
       def _spy_mrope(spans, n=0):
         mrope_state[0] = bool(spans)
+      patch_ranges: list[tuple[int, int]] = []
       def _spy_patch(lo, hi, spans):
         mrope_state[0] = True
+        patch_ranges.append((lo, hi))
         return (lo, hi)
       _spy_mrope.patch_slice = _spy_patch
       runner.slot_runners[0]._set_mrope_fn = _spy_mrope
@@ -1625,6 +1627,9 @@ class TestServeCacheHitLog(unittest.TestCase):
         while (tk := img_req.out.get(timeout=10.0)) is not None: m_toks.append(tk)
         self.assertEqual(len(t_toks), 20)
         self.assertEqual(m_toks, list(range(100, 132)))
+        self.assertEqual(len(img_req.ids), 4, "media generation must never mutate req.ids")
+        for lo, hi in patch_ranges:
+          self.assertLessEqual(lo, 4 + 32, f"patch_slice lo={lo} drifted past prompt+gen")
         self.assertFalse(text_saw_dirty_mrope[0], "text decode must ALWAYS see 1D RoPE, never slot-0 mRoPE")
         self.assertFalse(mrope_state[0], "mRoPE must be restored to 1D after media finishes")
         transitions = sum(1 for a, b in zip(events, events[1:]) if a != b)

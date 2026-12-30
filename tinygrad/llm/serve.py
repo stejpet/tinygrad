@@ -1249,7 +1249,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
 
     def _prefix_diff_info(req:Request, cur_slot:int|None) -> dict[str, typing.Any]|None:
       ids = req.ids
-      if not ids or len(ids) - req.cached_tokens <= 64 or not hasattr(adapter, "runner"): return None
+      if not ids or len(ids) - req.cached_tokens <= 64 or (req.cached_tokens / len(ids)) >= 0.80 or not hasattr(adapter, "runner"): return None
       best_lcp, best_slot, best_peer = -1, None, None
       for s, sr in enumerate(adapter.runner.slot_runners):
         if s == cur_slot: continue
@@ -1786,7 +1786,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
                                          "min_p": req.min_p, "cancelled": req.disconnected}
     if images is not None: gen_kwargs["images"] = images
     try:
-      for next_id in gen_model.generate(req.ids, **gen_kwargs):
+      for next_id in gen_model.generate(list(req.ids), **gen_kwargs):
         if n == 0:
           pt = time.perf_counter()
           req.prompt_ms = (pt - st) * 1e3
