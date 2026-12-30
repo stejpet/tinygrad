@@ -1062,6 +1062,8 @@ class TestBatchedMTPB2(unittest.TestCase):
       )
       self.assertIsNotNone(res2)
       self.assertEqual(len(res2), 2)
+      # Regression: B=3 MTP decode must NOT wipe historical GDN checkpoints on active slots!
+      for s in (0, 1, 2): runner.slot_runners[s]._checkpoints = [([1, 2, 3], (), [])]
       res3 = runner.decode_mtp_batch3_step(
         (0, 1, 2), [15, 16, 17], [5, 3, 3], [[1, 2, 3, 4, 5, 15], [1, 2, 3, 16], [1, 2, 3, 17]],
         [2, 0, 1], [[4, 5], [], [3]], [0.0, 0.0, 0.0], [0, 0, 0], [1.0, 1.0, 1.0], [0.0, 0.0, 0.0],
@@ -1069,6 +1071,8 @@ class TestBatchedMTPB2(unittest.TestCase):
       self.assertIsNotNone(res3)
       self.assertEqual(len(res3), 3)
       self.assertEqual(len(st.get("b3_verify_calls", [])), 1)
+      for s in (0, 1, 2): self.assertEqual(len(runner.slot_runners[s]._checkpoints), 1)
+
 
 if __name__ == "__main__":
   unittest.main()
