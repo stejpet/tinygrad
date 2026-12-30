@@ -82,7 +82,17 @@ def format_event(ev:dict[str, typing.Any], req_sessions:dict[str, str]) -> str:
   return f"{ts} {name:14s}{rid_tag}{sid_tag} {json.dumps({k: v for k, v in ev.items() if k not in ('ts', 'event', 'req_id')}, ensure_ascii=False)}"
 
 def build_arg_parser() -> argparse.ArgumentParser:
-  p = argparse.ArgumentParser(prog="python3 -m tinygrad.llm.trace", description="Subscribe to tinygrad.llm's Unix domain trace socket.")
+  p = argparse.ArgumentParser(
+    prog="python3 -m tinygrad.llm.trace",
+    description="Subscribe to tinygrad.llm's Unix domain trace socket (zero overhead when idle).",
+    epilog="examples:\n"
+           "  python3 -m tinygrad.llm.trace --snapshot\n"
+           "  python3 -m tinygrad.llm.trace -t 15 --summary\n"
+           "  python3 -m tinygrad.llm.trace -r 3 --no-progress\n"
+           "  python3 -m tinygrad.llm.trace --cache-miss-only\n"
+           "  python3 -m tinygrad.llm.trace --json -t 10",
+    formatter_class=argparse.RawDescriptionHelpFormatter,
+  )
   p.add_argument("--sock", "-s", default=None, help="Unix socket path (auto-discovers /tmp/tinygrad-llm-*.sock if omitted)")
   p.add_argument("--port", "-p", type=int, default=None, help="Server HTTP port (connects to /tmp/tinygrad-llm-<port>.sock)")
   p.add_argument("--snapshot", action="store_true", help="Print the immediate live 'hello' snapshot and exit")
