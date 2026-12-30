@@ -1331,7 +1331,7 @@ class TestServeCacheHitLog(unittest.TestCase):
   def test_window_tg_sliding_3s_and_prep_includes_restore(self):
     import collections
     from tinygrad.helpers import ansistrip
-    from tinygrad.llm.serve import Request, _window_tg
+    from tinygrad.llm.serve import Request, _window_rate, _window_tg
 
     # Sliding 3s window: fast burst (100 tok/s) for 3s, then slows to 20 tok/s for 3s
     h: collections.deque[tuple[float, int]] = collections.deque([(0.0, 1)])
@@ -1354,6 +1354,17 @@ class TestServeCacheHitLog(unittest.TestCase):
     self.assertIn("prep:   12 ms", ansistrip(r.format_log_prefix()))
     r.restore_ms += 188.0
     self.assertIn("prep:  200 ms", ansistrip(r.format_log_prefix()))
+
+    # Sliding 3s window for live prefill progress (pp)
+    ph: collections.deque[tuple[float, int]] = collections.deque([(0.0, 0)])
+    ph.append((1.0, 2000))
+    self.assertAlmostEqual(_window_rate(ph, 1.0, 2000), 2000.0, places=3)
+    ph.append((2.0, 4000))
+    ph.append((3.0, 6000))
+    ph.append((4.0, 6800))
+    ph.append((5.0, 7600))
+    ph.append((6.0, 8400))
+    self.assertAlmostEqual(_window_rate(ph, 6.0, 8400), 800.0, places=3)
 
   def test_media_queue_no_hol_blocking_and_immediate_slot0(self):
     from tinygrad import Context, Tensor

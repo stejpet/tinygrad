@@ -292,12 +292,15 @@ def _log_sep() -> str: return f" {colored('|', 'BLACK')} "
 
 _TG_WINDOW_S = 3.0
 
-def _window_tg(hist:collections.deque[tuple[float, int]], now:float, n:int, window_s:float=_TG_WINDOW_S) -> float:
+def _window_rate(hist:collections.deque[tuple[float, int]], now:float, count:int, window_s:float=_TG_WINDOW_S, min_count:int=1) -> float:
   while len(hist) > 1 and now - hist[1][0] >= window_s: hist.popleft()
-  if not hist or n <= 1: return 0.0
+  if not hist or count < min_count: return 0.0
   t0, n0 = hist[0]
   dt = now - t0
-  return (n - n0) / dt if dt > 1e-9 and n > n0 else 0.0
+  return (count - n0) / dt if dt > 1e-9 and count > n0 else 0.0
+
+def _window_tg(hist:collections.deque[tuple[float, int]], now:float, n:int, window_s:float=_TG_WINDOW_S) -> float:
+  return _window_rate(hist, now, n, window_s=window_s, min_count=2)
 
 def _format_mtp_acc(draft_n:int, draft_n_accepted:int) -> str:
   if draft_n <= 0: return ""
@@ -936,6 +939,7 @@ class _ParallelReqMeta:
   stop_checked: int = 0
   last_live_t: float = 0.0
   tg_hist: collections.deque[tuple[float, int]] = field(default_factory=collections.deque)
+  pp_hist: collections.deque[tuple[float, int]] = field(default_factory=collections.deque)
 
 class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
   daemon_threads = True
@@ -1105,8 +1109,10 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
         return head + colored(f"paused (waiting for KV, out:{len(req.generated)})...", "yellow")
       if meta.pt is None and not done:
         pf_done = max(0, req.n - cached)
+        pp_live = _window_rate(meta.pp_hist, now, pf_done) if pf_done > 0 else 0.0
+        pp_part = f"pp:{pp_live:4.0f} tok/s{_log_sep()}" if pp_live > 0 else ""
         prog = f"prefilling {pf_done}/{new_in}..." if pf_done > 0 and new_in > 0 else "prefilling..."
-        return head + colored(prog, "yellow")
+        return head + pp_part + colored(prog, "yellow")
       pt = meta.pt if meta.pt is not None else now
       pf_st = meta.attach_t if meta.attach_t is not None and meta.attach_t < pt else meta.st
       pf_tok_s = new_in / max(pt - pf_st, 1e-9) if new_in > 0 else 0.0
@@ -1120,16 +1126,28 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
               f"{_format_mtp_acc(req.draft_n, req.draft_n_accepted)}"
               f"out:{n:5d}{_log_sep()}{total_s}")
 
+    def _record_pp(req:Request, meta:_ParallelReqMeta, now:float, pos:int) -> None:
+      pf_done = max(0, pos - req.cached_tokens)
+      if not meta.pp_hist:
+        pf_st = meta.attach_t if meta.attach_t is not None and meta.attach_t <= now else now
+        meta.pp_hist.append((pf_st, 0))
+      if pf_done > meta.pp_hist[-1][1]: meta.pp_hist.append((now, pf_done))
+
     def _on_prefill_start(req:Request) -> None:
       if (meta := tracked.get(req)) is not None:
         now = time.perf_counter()
+        _sync_slot(req, meta, now)
+        _record_pp(req, meta, now, req.n)
         meta.last_live_t = now
-        live.update(req, _format_req_line(req, meta, now, done=False))
+        line = _format_req_line(req, meta, now, done=False)
+        if meta.slot is not None and 0 <= meta.slot < self.n_slots: self._slot_busy[meta.slot] = True
+        live.update(req, line)
 
     def _on_prefill_progress(req:Request, pos:int) -> None:
       if not live.tty: return
       if (meta := tracked.get(req)) is not None:
         now = time.perf_counter()
+        _record_pp(req, meta, now, pos)
         if now - meta.last_live_t >= 0.25:
           req.n = pos
           meta.last_live_t = now
@@ -1204,6 +1222,8 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       for req, meta in list(tracked.items()):
         _sync_slot(req, meta, now)
         just_prefilled = False
+        if meta.pt is None and not req.done and meta.attach_t is not None:
+          _record_pp(req, meta, now, req.n)
         if meta.pt is None and (req.generated or req.done):
           meta.pt = now
           pf_st = meta.attach_t if meta.attach_t is not None and meta.attach_t < now else meta.st

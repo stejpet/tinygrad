@@ -80,12 +80,12 @@ class Scheduler:
     if not self.adaptive_pacing or n_dec <= 0 or self.decode_prefill_chunk <= 0:
       return base_chunk, self.decode_burst
     if self.prefill_chunk >= 1024:
-      if n_dec >= 3: return min(self.prefill_chunk, 512), 4
-      if n_dec == 2: return min(self.prefill_chunk, 1024 if best_rem > 8192 else 512), 6
-      return min(self.prefill_chunk, 2048 if best_rem > 16384 else 1024), (4 if best_rem > 16384 else 6)
-    if n_dec >= 3: return min(self.prefill_chunk, 256), 4
-    if n_dec == 2: return min(self.prefill_chunk, 512 if best_rem > 4096 else 256), 6
-    return min(self.prefill_chunk, 512), (4 if best_rem > 8192 else 6)
+      if n_dec >= 3: return min(self.prefill_chunk, 512), 12
+      if n_dec == 2: return min(self.prefill_chunk, 768 if best_rem > 16384 else 512), 12
+      return min(self.prefill_chunk, 768 if best_rem > 16384 else 512), (12 if best_rem > 16384 else 10)
+    if n_dec >= 3: return min(self.prefill_chunk, 256), 10
+    if n_dec == 2: return min(self.prefill_chunk, 512 if best_rem > 8192 else 256), 10
+    return min(self.prefill_chunk, 512), 10
 
   @property
   def idle(self) -> bool:
