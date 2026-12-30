@@ -220,6 +220,33 @@ def _make_mock_batched_mtp_runner(
       return _ret_toks(outs, multi=True)
     return _fn
 
+  def _make_b3d(K_m:int):
+    def _fn(toks:Tensor, hidx:Tensor, pos:Tensor, bt:Tensor, temps:Tensor, max_pos:int|UOp) -> Tensor:
+      t_list = [int(x) for x in toks.numpy().reshape(-1)]
+      p_list = [int(x) for x in pos.numpy().reshape(-1)]
+      h_list = [int(x) for x in hidx.numpy().reshape(-1)]
+      state.setdefault("b3_draft_calls", []).append((K_m, list(t_list), list(p_list), list(h_list)))
+      ds = [draft_pred(bi, t_list[(bi + 1) * K_m - 1], p_list[(bi + 1) * K_m - 1], 0) for bi in range(3)]
+      return _ret_toks(ds, multi=True)
+    return _fn
+
+  def _b3v(toks:Tensor, sids:Tensor, pos:Tensor, bt:Tensor, temps:Tensor, max_pos:int|UOp) -> Tensor:
+    t_list = [int(x) for x in toks.numpy().reshape(-1)]
+    sl = [int(x) for x in sids.numpy().reshape(-1)]
+    p_list = [int(x) for x in pos.numpy().reshape(-1)]
+    state.setdefault("b3_verify_calls", []).append((2, list(sl), list(t_list), list(p_list)))
+    outs = []
+    for bi in range(3):
+      sid = sl[bi]
+      base = bi * 2
+      for j in range(2):
+        tk, pj = t_list[base + j], p_list[base + j]
+        outs.append(oracle(sid, tk, pj))
+        if j < 1: state["slot_snaps"][sid][j] = (pj, tk)
+      state["slot_pos"][sid] = p_list[base + 1]
+      state["slot_tok"][sid] = t_list[base + 1]
+    return _ret_toks(outs, multi=True)
+
   bmtp = BatchMTPBundle(
     max_draft=max_draft, mtp_slots=mtp_slots,
     draft_jits={k: _make_bd(k) for k in range(1, max_draft + 2)},
@@ -227,6 +254,8 @@ def _make_mock_batched_mtp_runner(
     verify_jits={tv: _make_bv(tv) for tv in range(2, max_draft + 2)},
     tok_dev="CPU",
     draft2_jits={k: _make_bd2(k) for k in range(1, max_draft + 2)} if max_draft >= 2 else None,
+    b3_draft_jits=({1: _make_b3d(1), 2: _make_b3d(2)} if mtp_slots >= 3 else None),
+    b3_verify_jit=(_b3v if mtp_slots >= 3 else None),
   )
   runner = LLMRunner(
     slot_runners[0].jits, {}, max_context=max_context, recurrent=True,
@@ -978,6 +1007,68 @@ class TestBatchedMTPB2(unittest.TestCase):
       self.assertTrue(any(sl == [1, 2] for _, sl, _, _ in st["verify_calls"]))
       self.assertEqual(r1.generated, ref1.generated)
       self.assertEqual(r2.generated, ref2.generated)
+
+
+  def test_batch_mtp_b3_and_b4_paired_exact_parity(self):
+    # Verify B=3 native Batched MTP (d=1, T=6) and B=4 paired 2x B=2 Batched MTP (d<=2) match solo reference bit-for-bit,
+    # never fall back to non-MTP batch decode, and preserve MTP across 1->3->4->2->1 transitions (including mixed finishing)!
+    with Context(DEV="CPU", MTP_BATCH2=1, MTP_ADAPTIVE=1):
+      prompts = [[3, 7, 11, 15], [4, 8, 12, 16], [5, 9, 13, 17], [6, 10, 14, 18]]
+      lens = [10, 12, 8, 11]
+      refs = []
+      for pr, ml in zip(prompts, lens):
+        rr, _, _ = _make_mock_batched_mtp_runner(n_slots=4, max_draft=2, use_cands=False, mtp_slots=4)
+        ra = RunnerAdapter(rr)
+        rs = Scheduler(ra, prefill_chunk=8)
+        rq = SchedulerRequest(list(pr), max_tokens=ml, temperature=0.0)
+        rs.submit(rq)
+        while not rq.done: rs.step()
+        refs.append(rq.generated)
+
+      # 1) B=3 concurrent on slots (1, 2, 3) with reserve_slot0_for_media=True
+      r3, st3, _ = _make_mock_batched_mtp_runner(n_slots=4, max_draft=2, use_cands=False, mtp_slots=4)
+      ad3 = RunnerAdapter(r3, reserve_slot0_for_media=True)
+      sc3 = Scheduler(ad3, prefill_chunk=8)
+      reqs3 = [SchedulerRequest(list(prompts[i]), max_tokens=lens[i], temperature=0.0) for i in range(3)]
+      for rq in reqs3: sc3.submit(rq)
+      while not all(rq.done for rq in reqs3): sc3.step()
+      self.assertGreater(len(st3.get("b3_verify_calls", [])), 0)
+      self.assertTrue(any(sl == [1, 2, 3] for _, sl, _, _ in st3["b3_verify_calls"]))
+      for i in range(3): self.assertEqual(reqs3[i].generated, refs[i])
+
+      # 2) B=4 concurrent (staggered lengths -> B=4 paired 2x B=2 -> B=3 -> B=2 -> B=1!)
+      r4, st4, _ = _make_mock_batched_mtp_runner(n_slots=4, max_draft=2, use_cands=False, mtp_slots=4)
+      ad4 = RunnerAdapter(r4)
+      sc4 = Scheduler(ad4, prefill_chunk=8)
+      reqs4 = [SchedulerRequest(list(prompts[i]), max_tokens=lens[i], temperature=0.0) for i in range(4)]
+      for rq in reqs4: sc4.submit(rq)
+      while not all(rq.done for rq in reqs4): sc4.step()
+      self.assertGreater(ad4.batch_mtp_decode_calls, 0)
+      self.assertEqual(ad4.batch_decode_calls, 0)
+      self.assertTrue(any(sl == [0, 1] for _, sl, _, _ in st4["verify_calls"]))
+      self.assertTrue(any(sl == [2, 3] for _, sl, _, _ in st4["verify_calls"]))
+      for i in range(4): self.assertEqual(reqs4[i].generated, refs[i])
+
+  def test_solo_d3_to_b2_and_b3_catchup_transition(self):
+    # Transitioning from solo d=3 (prev_acc=3 -> K_max=4) into B=2 (draft_jits={1,2,3}) or B=3 (b3_draft_jits={1,2})
+    # must seamlessly catch up via solo draft JITs instead of disabling MTP!
+    with Context(DEV="CPU", MTP_BATCH2=1, MTP_ADAPTIVE=0):
+      runner, st, _ = _make_mock_batched_mtp_runner(n_slots=4, max_draft=2, use_cands=False, mtp_slots=4)
+      runner.slot_runners[0].mtp.draft_jits[4] = runner.slot_runners[0].mtp.draft_jits[3]
+      ctrl = _JointAdaptiveMTP(2, enabled=False)
+      res2 = runner.decode_mtp_batch2_step(
+        (0, 1), [15, 16], [5, 3], [[1, 2, 3, 4, 5, 15], [1, 2, 3, 16]], ctrl,
+        [3, 0], [[3, 4, 5], []], [0.0, 0.0], [0, 0], [1.0, 1.0], [0.0, 0.0],
+      )
+      self.assertIsNotNone(res2)
+      self.assertEqual(len(res2), 2)
+      res3 = runner.decode_mtp_batch3_step(
+        (0, 1, 2), [15, 16, 17], [5, 3, 3], [[1, 2, 3, 4, 5, 15], [1, 2, 3, 16], [1, 2, 3, 17]],
+        [2, 0, 1], [[4, 5], [], [3]], [0.0, 0.0, 0.0], [0, 0, 0], [1.0, 1.0, 1.0], [0.0, 0.0, 0.0],
+      )
+      self.assertIsNotNone(res3)
+      self.assertEqual(len(res3), 3)
+      self.assertEqual(len(st.get("b3_verify_calls", [])), 1)
 
 if __name__ == "__main__":
   unittest.main()

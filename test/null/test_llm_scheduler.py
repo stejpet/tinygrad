@@ -680,5 +680,22 @@ class SchedulerRandomizedOwnershipTest(unittest.TestCase):
     self.assertEqual(len(adapter.active), 0)
     self.assertEqual(sorted(adapter.free_slots), [0, 1, 2])
 
+
+  def test_adaptive_pacing_load_and_prompt_size(self):
+    adapter = FakeFixedSlotAdapter(4, max_context=65536)
+    sched = Scheduler(adapter, prefill_chunk=4096, decode_prefill_chunk=2048, decode_burst=6, adaptive_pacing=True)
+    # 1 active decode + medium prompt (<=16K) -> 1024 slice, burst 6; huge prompt (>16K) -> 2048 slice, burst 4
+    self.assertEqual(sched._dynamic_pacing(1, 8192), (1024, 6))
+    self.assertEqual(sched._dynamic_pacing(1, 32768), (2048, 4))
+    # 2 active decodes -> 512 slice (<=8K) / 1024 slice (>8K), burst 6
+    self.assertEqual(sched._dynamic_pacing(2, 4096), (512, 6))
+    self.assertEqual(sched._dynamic_pacing(2, 16384), (1024, 6))
+    # 3-4 active decodes -> tight 512 slice, burst 4 to avoid streaming hitches
+    self.assertEqual(sched._dynamic_pacing(3, 32768), (512, 4))
+    self.assertEqual(sched._dynamic_pacing(4, 32768), (512, 4))
+    # Disabled adaptive_pacing preserves static decode_prefill_chunk / decode_burst
+    sched_static = Scheduler(adapter, prefill_chunk=4096, decode_prefill_chunk=2048, decode_burst=6, adaptive_pacing=False)
+    self.assertEqual(sched_static._dynamic_pacing(3, 32768), (2048, 6))
+
 if __name__ == "__main__":
   unittest.main()

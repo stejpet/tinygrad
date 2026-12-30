@@ -53,7 +53,8 @@ class Scheduler:
                prefill_zero:bool=False, decode_burst:int|None=None, decode_prefill_chunk:int|None=None,
                external_waiting:Callable[[], bool]|None=None,
                on_prefill_start:Callable[[Request], None]|None=None,
-               on_prefill_progress:Callable[[Request, int], None]|None=None):
+               on_prefill_progress:Callable[[Request, int], None]|None=None,
+               adaptive_pacing:bool=False):
     if prefill_chunk <= 0: raise ValueError("prefill_chunk must be positive")
     if decode_burst is None: decode_burst = int(os.environ.get("SCHED_DECODE_BURST", "6"))
     if decode_burst < 0: raise ValueError("decode_burst must be nonnegative")
@@ -62,6 +63,7 @@ class Scheduler:
     self.adapter, self.prefill_chunk, self.is_end, self.prefill_zero = adapter, prefill_chunk, is_end or (lambda _: False), prefill_zero
     self.decode_burst = decode_burst
     self.decode_prefill_chunk = min(decode_prefill_chunk, prefill_chunk) if decode_prefill_chunk > 0 else 0
+    self.adaptive_pacing = bool(adaptive_pacing)
     self._decode_burst_count = decode_burst
     self.last_plan = StepPlan()
     self.waiting: queue.Queue[Request] = queue.Queue()
@@ -71,6 +73,19 @@ class Scheduler:
     self.pending: list[Request] = []
     self.filling: list[Request] = []
     self.decoding: list[Request] = []
+
+  def _dynamic_pacing(self, n_dec:int, best_rem:int) -> tuple[int, int]:
+    """Load-aware (prefill_slice, decode_burst) when active users are streaming alongside a prefill."""
+    base_chunk = min(self.prefill_chunk, self.decode_prefill_chunk) if self.decode_prefill_chunk > 0 else self.prefill_chunk
+    if not self.adaptive_pacing or n_dec <= 0 or self.decode_prefill_chunk <= 0:
+      return base_chunk, self.decode_burst
+    if self.prefill_chunk >= 1024:
+      if n_dec >= 3: return min(self.prefill_chunk, 512), 4
+      if n_dec == 2: return min(self.prefill_chunk, 1024 if best_rem > 8192 else 512), 6
+      return min(self.prefill_chunk, 2048 if best_rem > 16384 else 1024), (4 if best_rem > 16384 else 6)
+    if n_dec >= 3: return min(self.prefill_chunk, 256), 4
+    if n_dec == 2: return min(self.prefill_chunk, 512 if best_rem > 4096 else 256), 6
+    return min(self.prefill_chunk, 512), (4 if best_rem > 8192 else 6)
 
   @property
   def idle(self) -> bool:
@@ -168,13 +183,14 @@ class Scheduler:
     do_prefill = False
     do_decode = bool(decode_rows)
     eff_chunk = min(self.prefill_chunk, self.decode_prefill_chunk) if (decode_rows and self.decode_prefill_chunk > 0) else self.prefill_chunk
+    eff_burst = self.decode_burst
     fill_idx = 0
     pb_fn = getattr(self.adapter, "prefill_boundary", None)
     if self.filling:
       # Priority 0: in-progress uncached system-prompt leader (so siblings promote from RAM).
       # Priority 1: short prompts (<= fair_chunk) shortest-remaining-first (so 64K never starves a quick query).
       # Priority 2: concurrent large prompts (> fair_chunk) round-robin in queue order so peers finish near-together
-      #             and enter batched decode (e.g. B=2 Batched MTP) simultaneously instead of staying 180 deg out of phase!
+      #             and enter batched decode (e.g. B=2/B=3 Batched MTP) simultaneously instead of staying 180 deg out of phase!
       fair_chunk = self.decode_prefill_chunk if self.decode_prefill_chunk > 0 else self.prefill_chunk
       def _fill_key(i:int) -> tuple[int, int]:
         r = self.filling[i]
@@ -184,20 +200,22 @@ class Scheduler:
         if rem <= fair_chunk: return (1, rem)
         return (2, i)
       fill_idx = min(range(len(self.filling)), key=_fill_key)
-      if not decode_rows and len(self.filling) > 1 and (self.filling[fill_idx].prefill_target - self.filling[fill_idx].n) > fair_chunk:
-        eff_chunk = min(eff_chunk, fair_chunk)
       best_rem = self.filling[fill_idx].prefill_target - self.filling[fill_idx].n
+      if decode_rows:
+        eff_chunk, eff_burst = self._dynamic_pacing(len(decode_rows), best_rem)
+      elif len(self.filling) > 1 and best_rem > fair_chunk:
+        eff_chunk = min(eff_chunk, fair_chunk)
       if not decode_rows:
         do_prefill = True
       elif best_rem <= eff_chunk:
         # Promptly finish single-chunk / final-chunk prefills alongside active decode.
         do_prefill = True
-      elif self.decode_burst == 0:
+      elif eff_burst == 0:
         do_prefill = True
-      elif self._decode_burst_count < self.decode_burst:
+      elif self._decode_burst_count < eff_burst:
         do_prefill = False
       else:
-        # ITL pacing: run one paced prefill chunk, then earn decode_burst decode-only steps before the next.
+        # ITL pacing: run one paced prefill chunk, then earn eff_burst decode-only steps before the next.
         do_prefill = True
         self._decode_burst_count = 0
 

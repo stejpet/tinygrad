@@ -1741,10 +1741,10 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
   def _mtp_block_paged_batch(t_in:Tensor, h_in:Tensor, pos_t:Tensor, bt_t:Tensor, max_pos:int|UOp, K_max:int,
                              temps_t:Tensor, save_draft_h:bool=True,
                              kv_state:tuple[Tensor, Tensor|None, Tensor|None, Tensor|None]|None=None,
-                             draft_vocab:int=0,
+                             draft_vocab:int=0, B:int=2,
                              ) -> tuple[Tensor, Tensor, tuple[Tensor, Tensor|None, Tensor|None, Tensor|None]]:
     p_m = f"blk.{mtp_blk}."
-    T_d = 2 * K_max
+    T_d = B * K_max
     h_dt = dtypes.float32
     e_raw = _embed_toks(t_in, T_d, T_d)
     if e_raw.device != out_dev: e_raw = _pipe_to(e_raw, out_dev)
@@ -1783,16 +1783,16 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     mr_in = (x, x_down, *(() if ep_red else (probs,)), *(() if shexp is None else (shexp, h, w_sg)), di_f, w_hn, T_d)
     x_out, xn_out = ops.run_uop(k_mr, (_alloc((1, T_d, C_hc, D), d=out_dev), _alloc((1, T_d, C_hc * D), dtypes.float32, d=out_dev)), *mr_in)
     if K_max == 1:
-      h_last_2, xn_last_2 = x_out, xn_out
+      h_last_b, xn_last_b = x_out, xn_out
     else:
-      h_last_2 = Tensor.cat(x_out[:, K_max - 1:K_max], x_out[:, T_d - 1:T_d], dim=1).contiguous()
-      xn_last_2 = Tensor.cat(xn_out[:, K_max - 1:K_max], xn_out[:, T_d - 1:T_d], dim=1).contiguous()
+      h_last_b = Tensor.cat(*[x_out[:, (bi + 1) * K_max - 1:(bi + 1) * K_max] for bi in range(B)], dim=1).contiguous()
+      xn_last_b = Tensor.cat(*[xn_out[:, (bi + 1) * K_max - 1:(bi + 1) * K_max] for bi in range(B)], dim=1).contiguous()
     assert bmtp_draft_h is not None
-    dh_st = bmtp_draft_h.uop.after(_effect_dep(x_out)).store(h_last_2.reshape(2, 1, C_hc, D).contiguous().uop) if save_draft_h else None
-    h_head, _ = _hc_mix(xn_last_2, p_m+"nextn.hc_head_down.weight", p_m+"nextn.hc_head_up.weight", 2, 2, dtypes.float32)
+    dh_st = bmtp_draft_h.uop.after(_effect_dep(x_out)).store(h_last_b.reshape(B, 1, C_hc, D).contiguous().uop) if save_draft_h else None
+    h_head, _ = _hc_mix(xn_last_b, p_m+"nextn.hc_head_down.weight", p_m+"nextn.hc_head_up.weight", B, B, dtypes.float32)
     if dh_st is not None: h_head = Tensor(h_head.uop.after(dh_st))
-    out_d = _sample_head_batch(h_head, temps_t, 2, draft_vocab=draft_vocab)
-    return out_d, h_last_2, kv_out
+    out_d = _sample_head_batch(h_head, temps_t, B, draft_vocab=draft_vocab)
+    return out_d, h_last_b, kv_out
 
   def _mtp_post(x_all:Tensor, xn:Tensor, e_raw:Tensor, start_pos:int|UOp, T:int|UOp, T_pad:int, bank:_SlotBank=bank0) -> tuple[Tensor, list[UOp]]:
     assert bank.mtp_pending_h is not None and bank.mtp_verify_h is not None
@@ -2220,11 +2220,63 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     bdc_full_jit = _make_b2_draft_chain(0) if (eff_draft_vocab > 0 and b_max_draft >= 2) else None
     bd2_full_jits = {K_m: _make_b2_draft2(K_m, 0) for K_m in range(1, b_max_draft + 2)} if (eff_draft_vocab > 0 and b_max_draft >= 2) else None
     bv_jits = {T_v: _make_b2_verify(T_v) for T_v in range(2, b_max_draft + 2)}
+    b3_draft_jits: dict[int, TinyJit]|None = None
+    b3_draft_full_jits: dict[int, TinyJit]|None = None
+    b3_verify_jit: TinyJit|None = None
+    if mtp_slots >= 3:
+      def _make_b3_draft(K_max:int, d_vocab:int=0) -> TinyJit:
+        T_d = 3 * K_max
+        tag = f"b3draft_{K_max}" if d_vocab == 0 else f"b3draft_{K_max}_v{d_vocab}"
+        def _b3d_fn(tokens:Tensor, h_idx_t:Tensor, pos_t:Tensor, bt_t:Tensor, temps:Tensor, max_pos:int|UOp) -> Tensor:
+          t_in = tokens.to(dev)
+          h_idx_o = _place_meta(h_idx_t, out_dev)
+          h_in = mtp_verify_h_all.reshape(mtp_slots * (max_draft + 1), C_hc * D)[h_idx_o].reshape(1, T_d, C_hc, D).contiguous()
+          out_d, _, _ = _mtp_block_paged_batch(t_in, h_in, pos_t, bt_t, max_pos, K_max, temps, save_draft_h=False,
+                                               draft_vocab=d_vocab, B=3)
+          if out_d.dtype == dtypes.int32 and isinstance(out_d.device, str) and out_d.device.startswith("AMD"): return out_d
+          return _to_host_out(tag, out_d)
+        return TinyJit(_b3d_fn)
+
+      def _make_b3_verify() -> TinyJit:
+        T_ver, T_tot = 2, 6
+        def _b3v_fn(tokens:Tensor, slot_ids_t:Tensor, pos_t:Tensor, bt_t:Tensor, temps:Tensor, max_pos:int|UOp) -> Tensor:
+          t_in = tokens.to(dev)
+          x0 = _embed_toks(t_in, T_tot, T_tot)
+          k_init = QK.hc_res_norm(C_hc, D, T_tot, mode=2, eps=c.norm_eps, x_dt=x0.dtype, w_dt=w_a0_dev.dtype, xn_dt=dtypes.float32)
+          x, xn = ops.run_uop(k_init, (_alloc((1, T_tot, C_hc, D), d=dev), _alloc((1, T_tot, C_hc * D), dtypes.float32, d=dev)), x0, w_a0_dev, T_tot)
+          x_all, xn_all = _run_blocks_static_batch(x, xn, range(c.n_blk), 3, slot_ids_t, pos_t, bt_t, max_pos, T_ver=T_ver)
+          if x_all.device != out_dev: x_all = _pipe_to(x_all, out_dev)
+          if xn_all.device != out_dev: xn_all = _pipe_to(xn_all, out_dev)
+          x_vs = [x_all[:, bi * T_ver:(bi + 1) * T_ver] for bi in range(3)]
+          if T_ver < max_draft + 1:
+            pad_z = Tensor.zeros(1, max_draft + 1 - T_ver, C_hc, D, device=out_dev)
+            x_vs = [xv.cat(pad_z, dim=1) for xv in x_vs]
+          sids_o = _place_meta(slot_ids_t, out_dev)
+          idx_s = Tensor(list(range(mtp_slots)), dtype=dtypes.int32, device=out_dev).reshape(mtp_slots, 1, 1, 1)
+          vh_upd = mtp_verify_h_all
+          for bi in range(3): vh_upd = (idx_s == sids_o[bi]).where(x_vs[bi], vh_upd)
+          vh_upd = vh_upd.contiguous()
+          vh_st = mtp_verify_h_all.uop.after(vh_upd.uop).store(vh_upd.uop)
+          h_out, _ = _hc_mix(xn_all, "output_hc_down.weight", "output_hc_up.weight", T_tot, T_tot, dtypes.float32)
+          h_out = Tensor(h_out.uop.after(vh_st))
+          lg_all = _lin("output.weight", h_out, T_tot).float()
+          out_ver = sample_batch(lg_all, _pipe_to(temps, out_dev0), c.vocab_size)
+          if out_ver.dtype == dtypes.int32 and getenv("GFX900_BATCH_SAMPLE", 1) and isinstance(out_dev0, str) and out_dev0.startswith("AMD"):
+            return out_ver
+          return _to_host_out("b3ver_2", out_ver)
+        return TinyJit(_b3v_fn)
+
+      b3_draft_jits = {K_m: _make_b3_draft(K_m, eff_draft_vocab) for K_m in (1, 2)}
+      b3_draft_full_jits = {K_m: _make_b3_draft(K_m, 0) for K_m in (1, 2)} if eff_draft_vocab > 0 else None
+      b3_verify_jit = _make_b3_verify()
+
     batch_mtp_bundle = BatchMTPBundle(b_max_draft, mtp_slots, bd_jits, bdc_jit, bv_jits, tok_dev_b,
                                       draft2_jits=bd2_jits, draft_vocab=eff_draft_vocab,
                                       draft_full_jits=bd_full_jits, draft_chain_full_jit=bdc_full_jit,
                                       draft2_full_jits=bd2_full_jits, draft2_stochastic=True,
-                                      h_stride=max_draft + 1)
+                                      h_stride=max_draft + 1,
+                                      b3_draft_jits=b3_draft_jits, b3_draft_full_jits=b3_draft_full_jits,
+                                      b3_verify_jit=b3_verify_jit)
 
   def _write_ple(pt:GGUFPackedTable, li:int, tokens:list[int], sp:int, n_toks:int, chunk_size:int):
     pt.write(sp, ple_hash_ids(tokens, sp, n_toks, c, li), c.max_context + chunk_size)

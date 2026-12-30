@@ -1110,10 +1110,13 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
           meta.last_live_t = now
           live.update(req, _format_req_line(req, meta, now, done=False))
 
+    auto_pace = (self.decode_burst is None and "SCHED_DECODE_BURST" not in os.environ
+                 and "SCHED_DECODE_PREFILL_CHUNK" not in os.environ)
     sched = Scheduler(adapter, prefill_chunk=pf_chunk, is_end=self.tok.is_end, prefill_zero=True,
                       decode_burst=dec_burst, decode_prefill_chunk=dec_pf_chunk,
                       external_waiting=lambda: not self.waiting.empty(),
-                      on_prefill_start=_on_prefill_start, on_prefill_progress=_on_prefill_progress)
+                      on_prefill_start=_on_prefill_start, on_prefill_progress=_on_prefill_progress,
+                      adaptive_pacing=auto_pace)
 
     def _enqueue(req:Request) -> None:
       if req.disconnected():

@@ -167,6 +167,14 @@ def export_llm_jit(model:LLMRunner, fn:str, refs:dict[str, Any], *, arch:str="",
         if d2j.captured is not None: jits[f"bmtp:draft2_full:{k}"] = d2j
     for T_v, vj in bmtp.verify_jits.items():
       if vj.captured is not None: jits[f"bmtp:verify:{T_v}"] = vj
+    if bmtp.b3_draft_jits is not None:
+      for k, dj in bmtp.b3_draft_jits.items():
+        if dj.captured is not None: jits[f"bmtp:b3_draft:{k}"] = dj
+    if bmtp.b3_draft_full_jits is not None:
+      for k, dj in bmtp.b3_draft_full_jits.items():
+        if dj.captured is not None: jits[f"bmtp:b3_draft_full:{k}"] = dj
+    if bmtp.b3_verify_jit is not None and bmtp.b3_verify_jit.captured is not None:
+      jits["bmtp:b3_verify"] = bmtp.b3_verify_jit
     batch_mtp_meta = {"max_draft": bmtp.max_draft, "h_stride": bmtp.h_stride, "mtp_slots": bmtp.mtp_slots, "tok_dev": bmtp.tok_dev,
                       "draft_vocab": bmtp.draft_vocab, "draft2_stochastic": bmtp.draft2_stochastic}
 
@@ -361,6 +369,9 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
     bdc_full_jit = jits.pop("bmtp:draft_chain_full", None)
     bd2_full_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("bmtp:draft2_full:")]}
     bv_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("bmtp:verify:")]}
+    b3d_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("bmtp:b3_draft:")]}
+    b3df_jits = {int(k.split(":")[-1]): jits.pop(k) for k in [k for k in jits if k.startswith("bmtp:b3_draft_full:")]}
+    b3v_jit = jits.pop("bmtp:b3_verify", None)
     batch_mtp_bundle = BatchMTPBundle(bmtp_meta["max_draft"], bmtp_meta["mtp_slots"], bd_jits, bdc_jit, bv_jits,
                                       bmtp_meta["tok_dev"], draft2_jits=bd2_jits or None,
                                       draft_vocab=int(bmtp_meta.get("draft_vocab", 0)),
@@ -368,7 +379,9 @@ def load_llm_jit(fn:pathlib.Path|str, kv:dict, entries:dict[str, tuple[Tensor, t
                                       draft_chain_full_jit=bdc_full_jit,
                                       draft2_full_jits=bd2_full_jits or None,
                                       draft2_stochastic=bool(bmtp_meta.get("draft2_stochastic", False)),
-                                      h_stride=int(bmtp_meta.get("h_stride", bmtp_meta["max_draft"] + 1)))
+                                      h_stride=int(bmtp_meta.get("h_stride", bmtp_meta["max_draft"] + 1)),
+                                      b3_draft_jits=b3d_jits or None, b3_draft_full_jits=b3df_jits or None,
+                                      b3_verify_jit=b3v_jit)
 
   s1_jits = {int(k[3:]): jits.pop(k) for k in [k for k in jits if k.startswith("s1:")]}
   s1_pipe_stage_jits: dict[int, list[list[Any]]] = {}
