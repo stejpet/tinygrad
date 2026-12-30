@@ -1278,9 +1278,9 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
         "active_slots": sorted(adapter.active.keys()) if hasattr(adapter, "active") else [],
         "kv_used_toks": (pm.num_used_pages * pm.page_size) if pm is not None else None,
         "kv_total_toks": (pm.num_pages * pm.page_size) if pm is not None else None,
-        "ram_used_mb": round(rc.used_bytes / (1024 * 1024), 1) if (rc is not None and rc.enabled) else None,
+        "ram_used_mb": round(rc.total_bytes / (1024 * 1024), 1) if (rc is not None and rc.enabled) else None,
         "ram_max_mb": round(rc.max_bytes / (1024 * 1024), 1) if (rc is not None and rc.enabled) else None,
-        "ram_entries": len(rc._entries) if (rc is not None and rc.enabled) else None,
+        "ram_entries": rc.num_entries if (rc is not None and rc.enabled) else None,
         "preemptions": getattr(adapter, "preemptions", 0),
       }
 
