@@ -1707,6 +1707,16 @@ class TestServeCacheHitLog(unittest.TestCase):
         self.assertEqual(recv["headers"].get("User-Agent"), "opencode-test/1.0")
         self.assertEqual(recv["tool_names"], ["read_file"])
 
+        # Also exercise tinygrad.llm.trace CLI (--snapshot and --json)
+        import io, contextlib
+        from tinygrad.llm.trace import main as trace_main
+        cap = io.StringIO()
+        with contextlib.redirect_stdout(cap):
+          self.assertEqual(trace_main(["--sock", sock_path, "--snapshot", "--json"]), 0)
+        snap = json.loads(cap.getvalue().strip())
+        self.assertEqual(snap["event"], "hello")
+        self.assertEqual(snap["model"], "trace-model")
+
         # Disconnect subscriber -> must clean up without affecting subsequent requests
         f.close(); cli.close()
         r2 = req_lib.post(f"{base}/v1/chat/completions", headers=hdrs, json={
