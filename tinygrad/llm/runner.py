@@ -3998,6 +3998,8 @@ class RunnerAdapter:
         self._slot_mtp_pos[lease.slot] = r.n + len(step_toks)
         if hasattr(r, "draft_n"): r.draft_n = lease.mtp_drafts
         if hasattr(r, "draft_n_accepted"): r.draft_n_accepted = lease.mtp_accepted
+        if hasattr(r, "draft_steps"): r.draft_steps = lease.mtp_steps
+        if hasattr(r, "mtp_depth"): r.mtp_depth = depth
         self.mtp_decode_calls += 1
         return [StepResult(tokens=step_toks, n=r.n + len(step_toks))]
 
@@ -4026,6 +4028,8 @@ class RunnerAdapter:
           self._slot_mtp_pos[lb.slot] = r.n + len(step_toks)
           if hasattr(r, "draft_n"): r.draft_n = lb.mtp_drafts
           if hasattr(r, "draft_n_accepted"): r.draft_n_accepted = lb.mtp_accepted
+          if hasattr(r, "draft_steps"): r.draft_steps = lb.mtp_steps
+          if hasattr(r, "mtp_depth"): r.mtp_depth = depth
           out_sr[orig_idx] = StepResult(tokens=step_toks, n=r.n + len(step_toks))
         self.mtp_decode_calls += 1
         self.batch_mtp_decode_calls += 1

@@ -78,7 +78,8 @@ def format_event(ev:dict[str, typing.Any], req_sessions:dict[str, str]) -> str:
     kv = f" kv={ev['kv_used_toks']/1e3:.1f}K/{ev['kv_total_toks']/1e3:.1f}K" if ev.get("kv_used_toks") is not None and ev.get("kv_total_toks") else ""
     ram = f" ram={ev['ram_used_mb']:.0f}/{ev['ram_max_mb']:.0f}MB" if ev.get("ram_used_mb") is not None and ev.get("ram_max_mb") is not None else ""
     if phase == "decoding":
-      mtp = f" mtp={ev['mtp_pct']}%" if ev.get("mtp_pct") is not None else ""
+      d_tag = f"(d{ev['mtp_depth']})" if ev.get("mtp_depth") else ""
+      mtp = f" mtp={ev['mtp_pct']}%{d_tag}" if ev.get("mtp_pct") is not None else ""
       return f"{ts} {'req_progress':14s}{rid_tag}{sid_tag} [slot {ev.get('slot')}] decode out={ev.get('out_tokens')} tg={ev.get('tg_tok_s')}t/s{mtp} t={ev.get('elapsed_s')}s{kv}{ram}"
     return f"{ts} {'req_progress':14s}{rid_tag}{sid_tag} [slot {ev.get('slot')}] {phase} {ev.get('pf_done', 0)}/{ev.get('new_in', 0)} pp={ev.get('pp_tok_s')}t/s t={ev.get('elapsed_s')}s{kv}{ram}"
 
@@ -86,7 +87,8 @@ def format_event(ev:dict[str, typing.Any], req_sessions:dict[str, str]) -> str:
     return f"{ts} {'prefill_done':14s}{rid_tag}{sid_tag} [slot {ev.get('slot')}] cached={ev.get('cached_tokens')} new={ev.get('new_in')} prompt={ev.get('prompt_ms')}ms pp={ev.get('pp_tok_s')}t/s{' (media)' if ev.get('media') else ''}"
 
   if name == "req_done":
-    mtp = f" mtp={ev['mtp_pct']}%" if ev.get("mtp_pct") is not None else ""
+    d_tag = f"(d{float(ev['mtp_avg_depth']):.1f})" if ev.get("mtp_avg_depth") else ""
+    mtp = f" mtp={ev['mtp_pct']}%{d_tag}" if ev.get("mtp_pct") is not None else ""
     err = f" ERROR={ev['error']}" if ev.get("error") else ""
     disc = " DISCONNECTED" if ev.get("disconnected") else ""
     return f"{ts} {'req_done':14s}{rid_tag}{sid_tag} [slot {ev.get('slot')}] eff={ev.get('eff')} in={ev.get('cached_tokens')}+{ev.get('new_in')} ({ev.get('cache_pct')}% {ev.get('cache_source')}) pp={ev.get('pp_tok_s')} tg={ev.get('tg_tok_s')}{mtp} out={ev.get('out_tokens')} tot={float(ev.get('total_ms',0))/1e3:.2f}s reason={ev.get('finish_reason')}{disc}{err}"
