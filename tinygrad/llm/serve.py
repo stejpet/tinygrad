@@ -1045,6 +1045,11 @@ class Handler(VizHandler):
                   top_k=top_k, top_p=top_p, min_p=min_p, presence_penalty=presence_penalty, repetition_penalty=repetition_penalty,
                   loop_guard=loop_guard, stop=stop, log_prefix=log_prefix, image_specs=image_specs,
                   system_prefix_len=sys_prefix_len, log_path=path, prep_ms=prep_ms, log_eff=eff_re)
+    _sp_toks = getattr(self.server.tok, "_special_tokens", {}) or {}
+    _fmt_tags = next((f[:2] for f in StreamRouter.FORMATS if f[-1] in _sp_toks), StreamRouter.FORMATS[0][:2])
+    req.think_start_id = _sp_toks.get(_fmt_tags[0])
+    req.think_end_id = _sp_toks.get(_fmt_tags[1])
+    req.start_in_think = rendered.rstrip().endswith(tuple(f[0] for f in StreamRouter.FORMATS))
     req.trace_meta = {
       "session_id": _extract_session_id(self.headers),
       "tools_count": len(tools) if isinstance(tools, list) else 0,
@@ -1680,11 +1685,17 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
               meta.tg_hist.append((now, req.predicted_n))
         if req.loop_guard_level != meta.last_lg_level:
           meta.last_lg_level = req.loop_guard_level
-          self.trace.emit_lazy("loop_guard", lambda r=req, m=meta: {
-            "req_id": r.req_id, "slot": m.slot, "level": r.loop_guard_level,
-            "pp": r.loop_guard_pp, "rp": r.loop_guard_rp, "reason": r.loop_guard_reason,
-            "out_tokens": len(r.generated), "triggers": r.loop_guard_triggers,
-          })
+          def _lg_ev(r=req, m=meta):
+            snip = ""
+            if r.loop_guard_hit_tokens:
+              try: snip = self.tok.decode(list(r.loop_guard_hit_tokens))[-120:]
+              except Exception: snip = ""
+            d = {"req_id": r.req_id, "slot": m.slot, "level": r.loop_guard_level,
+                 "pp": r.loop_guard_pp, "rp": r.loop_guard_rp, "reason": r.loop_guard_reason,
+                 "out_tokens": len(r.generated), "triggers": r.loop_guard_triggers}
+            if snip: d["snippet"] = snip
+            return d
+          self.trace.emit_lazy("loop_guard", _lg_ev)
         if not req.done and meta.slot is not None: busy.add(meta.slot)
         if not req.done and meta.stop_dec is not None and len(req.generated) > meta.stop_checked:
           for tid in req.generated[meta.stop_checked:]:
@@ -1842,6 +1853,8 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
                                          "min_p": req.min_p, "presence_penalty": req.presence_penalty,
                                          "repetition_penalty": req.repetition_penalty, "loop_guard": req.loop_guard,
                                          "cancelled": req.disconnected}
+    if req.loop_guard:
+      gen_kwargs.update({"think_start_id": req.think_start_id, "think_end_id": req.think_end_id, "start_in_think": req.start_in_think})
     if images is not None: gen_kwargs["images"] = images
     try:
       for next_id in gen_model.generate(list(req.ids), **gen_kwargs):

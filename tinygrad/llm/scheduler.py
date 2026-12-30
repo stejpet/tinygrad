@@ -30,6 +30,10 @@ class Request:
     self.loop_guard_pp: float = 0.0
     self.loop_guard_rp: float = 1.0
     self.loop_guard_reason: str = ""
+    self.loop_guard_hit_tokens: list[int] = []
+    self.think_start_id: int|None = None
+    self.think_end_id: int|None = None
+    self.start_in_think: bool = True
     self._loop_guard_state: Any = None
     self.system_prefix_len = max(0, int(system_prefix_len))
     self.generated: list[int] = []

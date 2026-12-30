@@ -25,11 +25,14 @@ _PENALTY_LAST_N = 64
 _LOOP_LEVELS: tuple[tuple[float, float], ...] = ((0.0, 1.0), (0.75, 1.0), (1.5, 1.0), (2.0, 1.12))
 
 class _LoopGuard:
-  """Lightweight per-request repetition detector that dynamically escalates presence/repetition penalties only when a loop occurs."""
-  def __init__(self, ngram_n:int=12, window:int=512, min_distinct:int=4, repeat_thresh:int=3,
-               cycle_min:int=8, cycle_max:int=128, escalate_cooldown:int=16, decay_tokens:int=48):
+  """Lightweight per-request thinking-segment repetition detector that dynamically escalates penalties only on <think> loops."""
+  def __init__(self, ngram_n:int=20, window:int=640, min_distinct:int=5, repeat_thresh:int=3,
+               cycle_min:int=12, cycle_max:int=160, escalate_cooldown:int=16, decay_tokens:int=48,
+               think_start_id:int|None=None, think_end_id:int|None=None, start_in_think:bool=True):
     self.ngram_n, self.window, self.min_distinct, self.repeat_thresh = ngram_n, window, min_distinct, repeat_thresh
     self.cycle_min, self.cycle_max, self.escalate_cooldown, self.decay_tokens = cycle_min, cycle_max, escalate_cooldown, decay_tokens
+    self.think_start_id, self.think_end_id = think_start_id, think_end_id
+    self.in_think: bool = bool(start_in_think)
     self.buf: list[int] = []
     self.ngrams: dict[tuple[int, ...], int] = {}
     self.seen_len: int = 0
@@ -39,10 +42,30 @@ class _LoopGuard:
     self.clean_streak: int = 0
     self.since_escalate: int = escalate_cooldown
     self.last_reason: str = ""
+    self.last_hit_tokens: list[int] = []
 
   def recent_tokens(self, n:int=256) -> list[int]: return self.buf[-n:]
 
+  def _reset_window(self, reason:str="") -> None:
+    self.buf.clear()
+    self.ngrams.clear()
+    self.clean_streak = 0
+    self.since_escalate = self.escalate_cooldown
+    if self.level > 0:
+      self.level = 0
+      if reason: self.last_reason = reason
+      self.last_hit_tokens = []
+
   def _observe_one(self, tok:int) -> None:
+    if self.think_start_id is not None and tok == self.think_start_id:
+      self.in_think = True
+      self._reset_window()
+      return
+    if self.think_end_id is not None and tok == self.think_end_id:
+      self.in_think = False
+      self._reset_window("end_think")
+      return
+    if not self.in_think: return
     buf = self.buf
     buf.append(tok)
     if len(buf) > self.window:
@@ -51,13 +74,13 @@ class _LoopGuard:
         if (cnt := self.ngrams.get(old_ng, 0)) <= 1: self.ngrams.pop(old_ng, None)
         else: self.ngrams[old_ng] = cnt - 1
       del buf[0]
-    hit_reason = ""
+    hit_reason, hit_toks = "", []
     if len(buf) >= self.ngram_n:
       ng = tuple(buf[-self.ngram_n:])
       if len(set(ng)) >= self.min_distinct:
         cnt = self.ngrams.get(ng, 0) + 1
         self.ngrams[ng] = cnt
-        if cnt >= self.repeat_thresh: hit_reason = "ngram_repeat"
+        if cnt >= self.repeat_thresh: hit_reason, hit_toks = "ngram_repeat", list(ng)
     if not hit_reason and len(buf) >= 2 * self.cycle_min:
       max_p = min(self.cycle_max, len(buf) // 2)
       tail_tok = buf[-1]
@@ -65,7 +88,7 @@ class _LoopGuard:
       for period in range(self.cycle_min, max_p + 1):
         if buf[n_buf - 1 - period] == tail_tok and buf[n_buf - period:] == buf[n_buf - 2 * period:n_buf - period]:
           if len(set(buf[n_buf - period:])) >= self.min_distinct:
-            hit_reason = f"cycle_{period}"
+            hit_reason, hit_toks = f"cycle_{period}", list(buf[n_buf - period:])
             break
     self.since_escalate += 1
     if hit_reason:
@@ -74,6 +97,7 @@ class _LoopGuard:
         self.since_escalate = 0
         self.triggers += 1
         self.last_reason = hit_reason
+        self.last_hit_tokens = hit_toks[-48:]
         if self.level < len(_LOOP_LEVELS) - 1:
           self.level += 1
           if self.level > self.max_level: self.max_level = self.level
@@ -83,13 +107,14 @@ class _LoopGuard:
         self.level -= 1
         self.clean_streak = 0
         self.last_reason = "decay"
+        self.last_hit_tokens = []
 
   def sync(self, generated:Sequence[int]) -> tuple[float, float]:
     n = len(generated)
     if n > self.seen_len:
       for i in range(self.seen_len, n): self._observe_one(int(generated[i]))
       self.seen_len = n
-    return _LOOP_LEVELS[self.level]
+    return _LOOP_LEVELS[self.level] if self.in_think else (0.0, 1.0)
 
 def _effective_penalties(req:SchedulerRequest) -> tuple[float, float, set[int]|None, list[int]|None]:
   base_pp = getattr(req, "presence_penalty", 0.0)
@@ -97,7 +122,9 @@ def _effective_penalties(req:SchedulerRequest) -> tuple[float, float, set[int]|N
   if getattr(req, "loop_guard", False):
     guard: _LoopGuard|None = getattr(req, "_loop_guard_state", None)
     if guard is None:
-      guard = _LoopGuard()
+      guard = _LoopGuard(think_start_id=getattr(req, "think_start_id", None),
+                         think_end_id=getattr(req, "think_end_id", None),
+                         start_in_think=getattr(req, "start_in_think", True))
       req._loop_guard_state = guard
     dyn_pp, dyn_rp = guard.sync(req.generated)
     eff_pp = max(base_pp, dyn_pp)
@@ -108,6 +135,7 @@ def _effective_penalties(req:SchedulerRequest) -> tuple[float, float, set[int]|N
     req.loop_guard_pp = eff_pp
     req.loop_guard_rp = eff_rp
     req.loop_guard_reason = guard.last_reason
+    req.loop_guard_hit_tokens = guard.last_hit_tokens
     if base_pp != 0.0: pen_tokens = set(req.generated) if req.generated else None
     elif eff_pp != 0.0: pen_tokens = set(guard.recent_tokens(256))
     else: pen_tokens = None
@@ -2870,11 +2898,13 @@ class LLMRunner:
 
   def generate(self, tokens:list[int], chunk_size:int|None=None, temperature:float=0.0, top_k:int=0, top_p:float=1.0, min_p:float=0.0,
                presence_penalty:float=0.0, repetition_penalty:float=1.0, loop_guard:bool=False,
+               think_start_id:int|None=None, think_end_id:int|None=None, start_in_think:bool=True,
                cancelled:Callable[[], bool]|None=None, checkpoint:bool=True,
                images:list[tuple[int, Tensor, int, int, str]]|None=None):
     if self._slot_runners is not None:
       yield from self._slot_runners[0].generate(tokens, chunk_size=chunk_size, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
                                                 presence_penalty=presence_penalty, repetition_penalty=repetition_penalty, loop_guard=loop_guard,
+                                                think_start_id=think_start_id, think_end_id=think_end_id, start_in_think=start_in_think,
                                                 cancelled=cancelled, checkpoint=checkpoint, images=images)
       return
     max_cs = self._buckets[-1] if self._buckets else 1
@@ -2908,7 +2938,7 @@ class LLMRunner:
       self._cached_media = _media_in_prefix(media_spans, start_pos)
     if start_pos == 0: self._ring_hwm = 0
     out, prompt_len, saved_prefill_cp, ple_written_to, pipe_in_flight = None, len(tokens), False, start_pos, False
-    gen_lg = _LoopGuard() if loop_guard else None
+    gen_lg = _LoopGuard(think_start_id=think_start_id, think_end_id=think_end_id, start_in_think=start_in_think) if loop_guard else None
     temp_pf = Tensor([temperature], device=self._pipe_out_dev).realize() if (
       self._pipe_out_dev is not None and (prompt_len - start_pos > 1 or not self._caches)) else temp
     default_dev = Device.canonicalize(Device.DEFAULT)

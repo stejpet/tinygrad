@@ -1922,11 +1922,31 @@ class TestSamplingPenalties(unittest.TestCase):
     self.assertEqual(d2["presence_penalty"], 0.0)
     self.assertTrue(d2["loop_guard"])
 
-    # 6. Trace CLI formats loop_guard and req_done loop summary
+    # 6. Think-only gating: resets immediately on </think> and ignores parallel tool calls / loops outside <think>
+    THINK_START, THINK_END = 9001, 9002
+    gt = _LoopGuard(think_start_id=THINK_START, think_end_id=THINK_END, start_in_think=True)
+    seq = list(phrase) + list(phrase)  # triggers L1 inside <think>
+    self.assertEqual(gt.sync(seq), (0.75, 1.0))
+    self.assertEqual(gt.level, 1)
+    seq.append(THINK_END)              # </think> resets immediately to L0!
+    self.assertEqual(gt.sync(seq), (0.0, 1.0))
+    self.assertEqual(gt.level, 0)
+    self.assertEqual(gt.last_reason, "end_think")
+    # Repeating phrases (e.g. parallel tool calls) outside <think> must NOT trigger
+    seq.extend(phrase * 5)
+    self.assertEqual(gt.sync(seq), (0.0, 1.0))
+    self.assertEqual(gt.level, 0)
+    # Non-thinking mode (start_in_think=False) stays dormant unless <think> appears
+    g_off = _LoopGuard(think_start_id=THINK_START, think_end_id=THINK_END, start_in_think=False)
+    self.assertEqual(g_off.sync(phrase * 4), (0.0, 1.0))
+    self.assertEqual(g_off.level, 0)
+
+    # 7. Trace CLI formats loop_guard (with snippet) and req_done loop summary
     lg_line = format_event({"event": "loop_guard", "req_id": "deadbeef", "slot": 1, "level": 2, "pp": 1.5, "rp": 1.0,
-                            "reason": "cycle_16", "out_tokens": 900, "triggers": 2}, {})
+                            "reason": "cycle_16", "out_tokens": 900, "triggers": 2, "snippet": "Wait, let me re-check"}, {})
     self.assertIn("loop_guard", lg_line)
     self.assertIn("level=2 pp=1.5 rp=1.0 reason=cycle_16", lg_line)
+    self.assertIn("snippet='Wait, let me re-check'", lg_line)
 
 if __name__ == '__main__':
   unittest.main()
