@@ -78,7 +78,8 @@ def format_event(ev:dict[str, typing.Any], req_sessions:dict[str, str]) -> str:
     kv = f" kv={ev['kv_used_toks']/1e3:.1f}K/{ev['kv_total_toks']/1e3:.1f}K" if ev.get("kv_used_toks") is not None and ev.get("kv_total_toks") else ""
     ram = f" ram={ev['ram_used_mb']:.0f}/{ev['ram_max_mb']:.0f}MB" if ev.get("ram_used_mb") is not None and ev.get("ram_max_mb") is not None else ""
     if phase == "decoding":
-      mtp = f" mtp={ev['mtp_pct']}%" if ev.get("mtp_pct") is not None else ""
+      d_tag = f"(d{ev['mtp_depth']})" if ev.get("mtp_depth") else ""
+      mtp = f" mtp={ev['mtp_pct']}%{d_tag}" if ev.get("mtp_pct") is not None else ""
       return f"{ts} {'req_progress':14s}{rid_tag}{sid_tag} [slot {ev.get('slot')}] decode out={ev.get('out_tokens')} tg={ev.get('tg_tok_s')}t/s{mtp} t={ev.get('elapsed_s')}s{kv}{ram}"
     return f"{ts} {'req_progress':14s}{rid_tag}{sid_tag} [slot {ev.get('slot')}] {phase} {ev.get('pf_done', 0)}/{ev.get('new_in', 0)} pp={ev.get('pp_tok_s')}t/s t={ev.get('elapsed_s')}s{kv}{ram}"
 
@@ -94,7 +95,8 @@ def format_event(ev:dict[str, typing.Any], req_sessions:dict[str, str]) -> str:
     return f"{ts} {'loop_shadow':14s}{rid_tag}{sid_tag} [slot {ev.get('slot')}] z={ev.get('zone')} P={ev.get('pressure')} nov={ev.get('nov4_128')}%/{ev.get('nov4_384')}% vel={ev.get('vel_128')}% zlib={ev.get('zlib_256')}% would=({ev.get('would_pp')},{ev.get('would_rp')}) think={ev.get('think_toks')}t{snip}"
 
   if name == "req_done":
-    mtp = f" mtp={ev['mtp_pct']}%" if ev.get("mtp_pct") is not None else ""
+    d_tag = f"(d{float(ev['mtp_avg_depth']):.1f})" if ev.get("mtp_avg_depth") else ""
+    mtp = f" mtp={ev['mtp_pct']}%{d_tag}" if ev.get("mtp_pct") is not None else ""
     lg = f" loop=L{ev.get('loop_max_level')}({ev.get('loop_triggers')}x)" if ev.get("loop_triggers") else ""
     tc_str = ""
     if isinstance(tc := ev.get("think_cal"), dict):

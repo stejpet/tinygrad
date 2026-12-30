@@ -1748,6 +1748,14 @@ class TestServeCacheHitLog(unittest.TestCase):
                           "peer_checkpoints": [600, 900], "req_at_div": "user", "peer_at_div": "asst"},
         }, rs_map)
         self.assertIn("peer_n=1000 peer_cps=[600, 900]", att_fmt)
+        prog_fmt = format_event({"event": "req_progress", "req_id": "abcd1234", "slot": 1, "phase": "decoding",
+                                 "out_tokens": 50, "tg_tok_s": 70.0, "mtp_pct": 84.5, "mtp_depth": 3, "elapsed_s": 1.0}, rs_map)
+        self.assertIn("mtp=84.5%(d3)", prog_fmt)
+        done_fmt = format_event({"event": "req_done", "req_id": "abcd1234", "slot": 1, "eff": "high",
+                                 "cached_tokens": 100, "new_in": 10, "cache_pct": 90.9, "cache_source": "VRAM",
+                                 "pp_tok_s": 500.0, "tg_tok_s": 70.0, "mtp_pct": 84.5, "mtp_avg_depth": 2.75,
+                                 "out_tokens": 100, "total_ms": 1500.0, "finish_reason": "stop"}, rs_map)
+        self.assertIn("mtp=84.5%(d2.8)", done_fmt)
 
         # Exercise --match + --until-done waiting in background for a matching request
         cap2 = io.StringIO()

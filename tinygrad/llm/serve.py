@@ -516,6 +516,8 @@ class Request(SchedulerRequest):
     self.predicted_n = 0
     self.draft_n = 0
     self.draft_n_accepted = 0
+    self.draft_steps = 0
+    self.mtp_depth = 0
     self._submit_t = time.perf_counter()
     self._attach_t: float|None = None
     self.req_id: str = uuid.uuid4().hex[:8]
@@ -1353,6 +1355,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
         mtp_pct = round(100.0 * req.draft_n_accepted / req.draft_n, 1) if req.draft_n > 0 else None
         return {"req_id": req.req_id, "slot": meta.slot, "eff": req.log_eff, "phase": "decoding",
                 "out_tokens": n_out, "tg_tok_s": tg_live, "mtp_pct": mtp_pct,
+                "mtp_depth": req.mtp_depth if req.mtp_depth > 0 else None,
                 "elapsed_s": round(now - meta.st, 2), **_footer_stats()}
       self.trace.emit_lazy("req_progress", _build)
 
@@ -1382,6 +1385,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
           "prep_ms": round(req.prep_ms, 1), "restore_ms": round(req.restore_ms, 1),
           "prompt_ms": round(req.prompt_ms, 1), "pp_tok_s": pp_s, "tg_tok_s": tg_s,
           "out_tokens": n_out, "draft_n": req.draft_n, "draft_n_accepted": req.draft_n_accepted, "mtp_pct": mtp_pct,
+          "mtp_avg_depth": round(req.draft_n / req.draft_steps, 2) if req.draft_steps > 0 else None,
           "total_ms": round((now - meta.st) * 1e3, 1), "finish_reason": req.finish_reason,
           "disconnected": bool(req.disconnected()), "error": str(req.error) if req.error else None,
           **({"loop_triggers": req.loop_guard_triggers, "loop_max_level": req.loop_guard_max_level} if req.loop_guard_triggers > 0 else {}),
@@ -1883,7 +1887,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     def _sync_mtp_stats():
       ms = getattr(stats_src, "mtp_stats", None)
       if isinstance(ms, dict) and ms.get("drafts", 0) > 0:
-        req.draft_n, req.draft_n_accepted = int(ms["drafts"]), int(ms.get("accepted", 0))
+        req.draft_n, req.draft_n_accepted, req.draft_steps = int(ms["drafts"]), int(ms.get("accepted", 0)), int(ms.get("steps", 0))
     gen_kwargs: dict[str, typing.Any] = {"temperature": req.temperature, "top_k": req.top_k, "top_p": req.top_p,
                                          "min_p": req.min_p, "presence_penalty": req.presence_penalty,
                                          "repetition_penalty": req.repetition_penalty, "loop_guard": req.loop_guard_mode,
