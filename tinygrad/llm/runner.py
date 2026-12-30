@@ -2282,9 +2282,7 @@ class LLMRunner:
       cand_seqs.append(list(histories[bi][:start_poses[bi] + 1]) + draft_toks[bi])
       sr._ring_hwm = max(sr._ring_hwm, start_poses[bi] + T_ver)
       prev_cached.append(sr._cached_tokens)
-      sr._cached_tokens = []
-      sr._cached_media = ()
-      sr._checkpoints.clear()
+      if sr.recurrent: sr._cached_tokens = []
 
     if self.batch_ple_writes:
       for write in self.batch_ple_writes:
