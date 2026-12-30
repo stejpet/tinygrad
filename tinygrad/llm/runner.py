@@ -22,6 +22,100 @@ MTP_COST_RATIO = ContextVar("MTP_COST_RATIO", 0.0)
 MTP_BATCH2 = ContextVar("MTP_BATCH2", 1)
 
 _PENALTY_LAST_N = 64
+_LOOP_LEVELS: tuple[tuple[float, float], ...] = ((0.0, 1.0), (0.75, 1.0), (1.5, 1.0), (2.0, 1.12))
+
+class _LoopGuard:
+  """Lightweight per-request repetition detector that dynamically escalates presence/repetition penalties only when a loop occurs."""
+  def __init__(self, ngram_n:int=12, window:int=512, min_distinct:int=4, repeat_thresh:int=3,
+               cycle_min:int=8, cycle_max:int=128, escalate_cooldown:int=16, decay_tokens:int=48):
+    self.ngram_n, self.window, self.min_distinct, self.repeat_thresh = ngram_n, window, min_distinct, repeat_thresh
+    self.cycle_min, self.cycle_max, self.escalate_cooldown, self.decay_tokens = cycle_min, cycle_max, escalate_cooldown, decay_tokens
+    self.buf: list[int] = []
+    self.ngrams: dict[tuple[int, ...], int] = {}
+    self.seen_len: int = 0
+    self.level: int = 0
+    self.max_level: int = 0
+    self.triggers: int = 0
+    self.clean_streak: int = 0
+    self.since_escalate: int = escalate_cooldown
+    self.last_reason: str = ""
+
+  def recent_tokens(self, n:int=256) -> list[int]: return self.buf[-n:]
+
+  def _observe_one(self, tok:int) -> None:
+    buf = self.buf
+    buf.append(tok)
+    if len(buf) > self.window:
+      if len(buf) > self.ngram_n:
+        old_ng = tuple(buf[:self.ngram_n])
+        if (cnt := self.ngrams.get(old_ng, 0)) <= 1: self.ngrams.pop(old_ng, None)
+        else: self.ngrams[old_ng] = cnt - 1
+      del buf[0]
+    hit_reason = ""
+    if len(buf) >= self.ngram_n:
+      ng = tuple(buf[-self.ngram_n:])
+      if len(set(ng)) >= self.min_distinct:
+        cnt = self.ngrams.get(ng, 0) + 1
+        self.ngrams[ng] = cnt
+        if cnt >= self.repeat_thresh: hit_reason = "ngram_repeat"
+    if not hit_reason and len(buf) >= 2 * self.cycle_min:
+      max_p = min(self.cycle_max, len(buf) // 2)
+      tail_tok = buf[-1]
+      n_buf = len(buf)
+      for period in range(self.cycle_min, max_p + 1):
+        if buf[n_buf - 1 - period] == tail_tok and buf[n_buf - period:] == buf[n_buf - 2 * period:n_buf - period]:
+          if len(set(buf[n_buf - period:])) >= self.min_distinct:
+            hit_reason = f"cycle_{period}"
+            break
+    self.since_escalate += 1
+    if hit_reason:
+      self.clean_streak = 0
+      if self.since_escalate >= self.escalate_cooldown:
+        self.since_escalate = 0
+        self.triggers += 1
+        self.last_reason = hit_reason
+        if self.level < len(_LOOP_LEVELS) - 1:
+          self.level += 1
+          if self.level > self.max_level: self.max_level = self.level
+    else:
+      self.clean_streak += 1
+      if self.level > 0 and self.clean_streak >= self.decay_tokens:
+        self.level -= 1
+        self.clean_streak = 0
+        self.last_reason = "decay"
+
+  def sync(self, generated:Sequence[int]) -> tuple[float, float]:
+    n = len(generated)
+    if n > self.seen_len:
+      for i in range(self.seen_len, n): self._observe_one(int(generated[i]))
+      self.seen_len = n
+    return _LOOP_LEVELS[self.level]
+
+def _effective_penalties(req:SchedulerRequest) -> tuple[float, float, set[int]|None, list[int]|None]:
+  base_pp = getattr(req, "presence_penalty", 0.0)
+  base_rp = getattr(req, "repetition_penalty", 1.0)
+  if getattr(req, "loop_guard", False):
+    guard: _LoopGuard|None = getattr(req, "_loop_guard_state", None)
+    if guard is None:
+      guard = _LoopGuard()
+      req._loop_guard_state = guard
+    dyn_pp, dyn_rp = guard.sync(req.generated)
+    eff_pp = max(base_pp, dyn_pp)
+    eff_rp = max(base_rp, dyn_rp)
+    req.loop_guard_level = guard.level
+    req.loop_guard_triggers = guard.triggers
+    req.loop_guard_max_level = guard.max_level
+    req.loop_guard_pp = eff_pp
+    req.loop_guard_rp = eff_rp
+    req.loop_guard_reason = guard.last_reason
+    if base_pp != 0.0: pen_tokens = set(req.generated) if req.generated else None
+    elif eff_pp != 0.0: pen_tokens = set(guard.recent_tokens(256))
+    else: pen_tokens = None
+    rep_tokens = _rep_window(req.ids, req.generated) if eff_rp != 1.0 else None
+    return eff_pp, eff_rp, pen_tokens, rep_tokens
+  pen_tokens = set(req.generated) if base_pp != 0.0 and req.generated else None
+  rep_tokens = _rep_window(req.ids, req.generated) if base_rp != 1.0 else None
+  return base_pp, base_rp, pen_tokens, rep_tokens
 
 def _rep_window(ids:Sequence[int], generated:Sequence[int], last_n:int=_PENALTY_LAST_N) -> list[int]:
   if len(generated) >= last_n: return list(generated[-last_n:])
@@ -2775,12 +2869,12 @@ class LLMRunner:
     return prefix_len if not self.ring or hwm <= self.ring or hwm - prefix_len <= self.ring - self.sw + 1 else 0
 
   def generate(self, tokens:list[int], chunk_size:int|None=None, temperature:float=0.0, top_k:int=0, top_p:float=1.0, min_p:float=0.0,
-               presence_penalty:float=0.0, repetition_penalty:float=1.0,
+               presence_penalty:float=0.0, repetition_penalty:float=1.0, loop_guard:bool=False,
                cancelled:Callable[[], bool]|None=None, checkpoint:bool=True,
                images:list[tuple[int, Tensor, int, int, str]]|None=None):
     if self._slot_runners is not None:
       yield from self._slot_runners[0].generate(tokens, chunk_size=chunk_size, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
-                                                presence_penalty=presence_penalty, repetition_penalty=repetition_penalty,
+                                                presence_penalty=presence_penalty, repetition_penalty=repetition_penalty, loop_guard=loop_guard,
                                                 cancelled=cancelled, checkpoint=checkpoint, images=images)
       return
     max_cs = self._buckets[-1] if self._buckets else 1
@@ -2814,6 +2908,7 @@ class LLMRunner:
       self._cached_media = _media_in_prefix(media_spans, start_pos)
     if start_pos == 0: self._ring_hwm = 0
     out, prompt_len, saved_prefill_cp, ple_written_to, pipe_in_flight = None, len(tokens), False, start_pos, False
+    gen_lg = _LoopGuard() if loop_guard else None
     temp_pf = Tensor([temperature], device=self._pipe_out_dev).realize() if (
       self._pipe_out_dev is not None and (prompt_len - start_pos > 1 or not self._caches)) else temp
     default_dev = Device.canonicalize(Device.DEFAULT)
@@ -2869,14 +2964,16 @@ class LLMRunner:
             d_use_cands = d1_out.dtype != dtypes.int32
             if d_use_cands:
               d1_np = _fast_host_numpy(d1_out)
-              g_pen = set(tokens[prompt_len:]) if presence_penalty != 0.0 else None
-              g_rep = tokens[-_PENALTY_LAST_N:] if repetition_penalty != 1.0 else None
+              dyn_pp, dyn_rp = gen_lg.sync(tokens[prompt_len:]) if gen_lg is not None else (0.0, 1.0)
+              eff_pp, eff_rp = max(presence_penalty, dyn_pp), max(repetition_penalty, dyn_rp)
+              g_pen = (set(tokens[prompt_len:]) if presence_penalty != 0.0 else (set(gen_lg.recent_tokens(256)) if gen_lg is not None and eff_pp != 0.0 else None))
+              g_rep = tokens[-_PENALTY_LAST_N:] if eff_rp != 1.0 else None
               if is_greedy:
-                d1_tok = _cands_argmax_pen(d1_np, presence_penalty, repetition_penalty, g_pen, g_rep)
+                d1_tok = _cands_argmax_pen(d1_np, eff_pp, eff_rp, g_pen, g_rep)
                 draft_toks.append(d1_tok)
               else:
                 d1_idxs, d1_probs = _cands_dist(d1_np, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
-                                                presence_penalty=presence_penalty, repetition_penalty=repetition_penalty,
+                                                presence_penalty=eff_pp, repetition_penalty=eff_rp,
                                                 pen_tokens=g_pen, rep_tokens=g_rep)
                 d1_tok = _sample_from_dist(d1_idxs, d1_probs)
                 draft_toks.append(d1_tok)
@@ -2889,13 +2986,13 @@ class LLMRunner:
               d2_out = _realize_ret(dchain_jit(self._mtp_tok_tensor([d1_tok]), temp_mtp, v_start_pos.bind(start_pos + 1)))
               if d_use_cands:
                 d2_np = _fast_host_numpy(d2_out)
-                g_pen2 = (set(tokens[prompt_len:]) | {d1_tok}) if presence_penalty != 0.0 else None
-                g_rep2 = ([*tokens[-(_PENALTY_LAST_N - 1):], d1_tok]) if repetition_penalty != 1.0 else None
+                g_pen2 = (g_pen | {d1_tok}) if (eff_pp != 0.0 and g_pen is not None) else ({d1_tok} if eff_pp != 0.0 else None)
+                g_rep2 = ([*tokens[-(_PENALTY_LAST_N - 1):], d1_tok]) if eff_rp != 1.0 else None
                 if is_greedy:
-                  draft_toks.append(_cands_argmax_pen(d2_np, presence_penalty, repetition_penalty, g_pen2, g_rep2))
+                  draft_toks.append(_cands_argmax_pen(d2_np, eff_pp, eff_rp, g_pen2, g_rep2))
                 else:
                   d2_idxs, d2_probs = _cands_dist(d2_np, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
-                                                  presence_penalty=presence_penalty, repetition_penalty=repetition_penalty,
+                                                  presence_penalty=eff_pp, repetition_penalty=eff_rp,
                                                   pen_tokens=g_pen2, rep_tokens=g_rep2)
                   d2_tok = _sample_from_dist(d2_idxs, d2_probs)
                   draft_toks.append(d2_tok)
@@ -2922,11 +3019,13 @@ class LLMRunner:
           n_acc = 0
           if ver_use_cands:
             ver_np = [_fast_host_numpy(o) for o in ver_out] if isinstance(ver_out, (tuple, list)) else _fast_host_numpy(ver_out)
-            cur_pen = set(tokens[prompt_len:]) if presence_penalty != 0.0 else None
-            cur_rep = list(tokens[-_PENALTY_LAST_N:]) if repetition_penalty != 1.0 else None
+            dyn_pp_v, dyn_rp_v = gen_lg.sync(tokens[prompt_len:]) if gen_lg is not None else (0.0, 1.0)
+            eff_pp_v, eff_rp_v = max(presence_penalty, dyn_pp_v), max(repetition_penalty, dyn_rp_v)
+            cur_pen = (set(tokens[prompt_len:]) if presence_penalty != 0.0 else (set(gen_lg.recent_tokens(256)) if gen_lg is not None and eff_pp_v != 0.0 else None))
+            cur_rep = list(tokens[-_PENALTY_LAST_N:]) if eff_rp_v != 1.0 else None
             if is_greedy:
               for j in range(depth):
-                tj = _cands_argmax_pen(ver_np[j], presence_penalty, repetition_penalty, cur_pen, cur_rep)
+                tj = _cands_argmax_pen(ver_np[j], eff_pp_v, eff_rp_v, cur_pen, cur_rep)
                 if draft_toks[j] == tj:
                   step.append(tj); n_acc += 1
                   if cur_pen is not None: cur_pen.add(tj)
@@ -2934,11 +3033,11 @@ class LLMRunner:
                 else:
                   step.append(tj); break
               if n_acc == depth:
-                step.append(_cands_argmax_pen(ver_np[depth], presence_penalty, repetition_penalty, cur_pen, cur_rep))
+                step.append(_cands_argmax_pen(ver_np[depth], eff_pp_v, eff_rp_v, cur_pen, cur_rep))
             else:
               for j in range(depth):
                 p_idxs, p_probs = _cands_dist(ver_np[j], temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
-                                              presence_penalty=presence_penalty, repetition_penalty=repetition_penalty,
+                                              presence_penalty=eff_pp_v, repetition_penalty=eff_rp_v,
                                               pen_tokens=cur_pen, rep_tokens=cur_rep)
                 dj = draft_toks[j]
                 q_idxs, q_probs = draft_dists[j]
@@ -2959,7 +3058,7 @@ class LLMRunner:
                   break
               if n_acc == depth:
                 pb_idxs, pb_probs = _cands_dist(ver_np[depth], temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
-                                                presence_penalty=presence_penalty, repetition_penalty=repetition_penalty,
+                                                presence_penalty=eff_pp_v, repetition_penalty=eff_rp_v,
                                                 pen_tokens=cur_pen, rep_tokens=cur_rep)
                 step.append(_sample_from_dist(pb_idxs, pb_probs))
           else:
@@ -3109,10 +3208,13 @@ class LLMRunner:
           if out.dtype == dtypes.int32 and out.numel() == 1:
             step = [_fast_host_int(out)]
           else:
+            dyn_pp_p, dyn_rp_p = gen_lg.sync(tokens[prompt_len:]) if gen_lg is not None else (0.0, 1.0)
+            eff_pp_p, eff_rp_p = max(presence_penalty, dyn_pp_p), max(repetition_penalty, dyn_rp_p)
+            p_toks = (set(tokens[prompt_len:]) if presence_penalty != 0.0 else (set(gen_lg.recent_tokens(256)) if gen_lg is not None and eff_pp_p != 0.0 else None))
             step = [sample_logits(_fast_host_numpy(out), temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
-                                  presence_penalty=presence_penalty, repetition_penalty=repetition_penalty,
-                                  pen_tokens=(set(tokens[prompt_len:]) if presence_penalty != 0.0 else None),
-                                  rep_tokens=(tokens[-_PENALTY_LAST_N:] if repetition_penalty != 1.0 else None))]
+                                  presence_penalty=eff_pp_p, repetition_penalty=eff_rp_p,
+                                  pen_tokens=p_toks,
+                                  rep_tokens=(tokens[-_PENALTY_LAST_N:] if eff_rp_p != 1.0 else None))]
           pipe_in_flight = False
         for tok in step:
           tokens.append(tok)
@@ -3786,11 +3888,9 @@ class RunnerAdapter:
   def _sample_out(out:Any, req:SchedulerRequest) -> int:
     if isinstance(out, int): return int(out)
     if out.dtype == dtypes.int32 and out.numel() == 1: return _fast_host_int(out)
-    pp, rp = getattr(req, "presence_penalty", 0.0), getattr(req, "repetition_penalty", 1.0)
+    pp, rp, pen_t, rep_t = _effective_penalties(req)
     return sample_logits(_fast_host_numpy(out), temperature=req.temperature, top_k=req.top_k, top_p=req.top_p, min_p=req.min_p,
-                         presence_penalty=pp, repetition_penalty=rp,
-                         pen_tokens=(set(req.generated) if pp != 0.0 and req.generated else None),
-                         rep_tokens=(_rep_window(req.ids, req.generated) if rp != 1.0 else None))
+                         presence_penalty=pp, repetition_penalty=rp, pen_tokens=pen_t, rep_tokens=rep_t)
 
   def prefill(self, req:SchedulerRequest, end:int, *, replay:bool=False, should_yield:Callable[[], bool]|None=None,
               on_progress:Callable[[int], None]|None=None) -> StepResult:
@@ -3983,13 +4083,11 @@ class RunnerAdapter:
         return [StepResult(tokens=[tok], n=r.n + 1)]
       if (mtp is not None and lease.mtp_ready and lease.mtp_ctrl is not None
           and 0 < r.n < sr.max_context - mtp.max_draft - 1 and (is_greedy or lease.mtp_cands_ok)):
-        pp, rp = getattr(r, "presence_penalty", 0.0), getattr(r, "repetition_penalty", 1.0)
+        pp, rp, pen_t, rep_t = _effective_penalties(r)
         step_toks, n_acc, acc_drafts, depth = sr.decode_mtp_step(
           _req_tok_at(r, r.n), r.n, _ReqSeq(r.ids, r.generated), lease.mtp_ctrl, lease.mtp_prev_acc, lease.mtp_prev_toks,
           temperature=r.temperature, top_k=r.top_k, top_p=r.top_p, min_p=r.min_p, vocab_win=lease.mtp_vocab_win,
-          presence_penalty=pp, repetition_penalty=rp,
-          pen_tokens=(set(r.generated) if pp != 0.0 and r.generated else None),
-          rep_tokens=(_rep_window(r.ids, r.generated) if rp != 1.0 else None))
+          presence_penalty=pp, repetition_penalty=rp, pen_tokens=pen_t, rep_tokens=rep_t)
         lease.mtp_last_pos = r.n
         lease.mtp_last_depth = depth
         lease.mtp_prev_acc = n_acc
@@ -4039,17 +4137,15 @@ class RunnerAdapter:
         if getattr(self, pair_attr) != pair_key:
           ctrl.reset_pair()
           setattr(self, pair_attr, pair_key)
-        pps = [getattr(r0, "presence_penalty", 0.0), getattr(r1, "presence_penalty", 0.0)]
-        rps = [getattr(r0, "repetition_penalty", 1.0), getattr(r1, "repetition_penalty", 1.0)]
+        ep0, ep1 = _effective_penalties(r0), _effective_penalties(r1)
         return self.runner.decode_mtp_batch2_step(
           (s0, s1), [_req_tok_at(r0, r0.n), _req_tok_at(r1, r1.n)], [r0.n, r1.n],
           [_ReqSeq(r0.ids, r0.generated), _ReqSeq(r1.ids, r1.generated)], ctrl,
           [l0.mtp_prev_acc, l1.mtp_prev_acc], [l0.mtp_prev_toks, l1.mtp_prev_toks],
           [r0.temperature, r1.temperature], [r0.top_k, r1.top_k], [r0.top_p, r1.top_p], [r0.min_p, r1.min_p],
           vocab_wins=[l0.mtp_vocab_win, l1.mtp_vocab_win],
-          presence_penalties=pps, repetition_penalties=rps,
-          pen_tokens_list=[(set(rx.generated) if px != 0.0 and rx.generated else None) for rx, px in ((r0, pps[0]), (r1, pps[1]))],
-          rep_tokens_list=[(_rep_window(rx.ids, rx.generated) if rxp != 1.0 else None) for rx, rxp in ((r0, rps[0]), (r1, rps[1]))],
+          presence_penalties=(ep0[0], ep1[0]), repetition_penalties=(ep0[1], ep1[1]),
+          pen_tokens_list=(ep0[2], ep1[2]), rep_tokens_list=(ep0[3], ep1[3]),
         )
 
       mtp_ord = [(s, idx, r) for s, idx, r in ordered_all if _slot_bmtp_ok(s, r)]
@@ -4062,14 +4158,13 @@ class RunnerAdapter:
           l0: _SlotLease = r0.state
           if l0.mtp_ctrl is not None:
             sr0 = self.runner.slot_runners[s0]
-            pp0, rp0 = getattr(r0, "presence_penalty", 0.0), getattr(r0, "repetition_penalty", 1.0)
+            pp0, rp0, pen0, rep0 = _effective_penalties(r0)
             step_toks, n_acc, acc_drafts, depth = sr0.decode_mtp_step(
               _req_tok_at(r0, r0.n), r0.n, _ReqSeq(r0.ids, r0.generated), l0.mtp_ctrl,
               l0.mtp_prev_acc, l0.mtp_prev_toks,
               temperature=r0.temperature, top_k=r0.top_k, top_p=r0.top_p, min_p=r0.min_p,
               vocab_win=l0.mtp_vocab_win, presence_penalty=pp0, repetition_penalty=rp0,
-              pen_tokens=(set(r0.generated) if pp0 != 0.0 and r0.generated else None),
-              rep_tokens=(_rep_window(r0.ids, r0.generated) if rp0 != 1.0 else None),
+              pen_tokens=pen0, rep_tokens=rep0,
             )
             _record_bmtp([(step_toks, n_acc, acc_drafts, depth)], mtp_ord, out_sr)
             self.batch_mtp_decode_calls -= 1
@@ -4083,8 +4178,7 @@ class RunnerAdapter:
           if bmtp.b3_verify_jit is not None and bmtp.b3_draft_jits is not None:
             (s0, _, r0), (s1, _, r1), (s2, _, r2) = mtp_ord
             l0, l1, l2 = r0.state, r1.state, r2.state
-            pps3 = [getattr(rx, "presence_penalty", 0.0) for rx in (r0, r1, r2)]
-            rps3 = [getattr(rx, "repetition_penalty", 1.0) for rx in (r0, r1, r2)]
+            eps3 = [_effective_penalties(rx) for rx in (r0, r1, r2)]
             b3_res = self.runner.decode_mtp_batch3_step(
               (s0, s1, s2),
               [_req_tok_at(r0, r0.n), _req_tok_at(r1, r1.n), _req_tok_at(r2, r2.n)],
@@ -4095,9 +4189,8 @@ class RunnerAdapter:
               [r0.temperature, r1.temperature, r2.temperature],
               [r0.top_k, r1.top_k, r2.top_k], [r0.top_p, r1.top_p, r2.top_p], [r0.min_p, r1.min_p, r2.min_p],
               vocab_wins=[l0.mtp_vocab_win, l1.mtp_vocab_win, l2.mtp_vocab_win],
-              presence_penalties=pps3, repetition_penalties=rps3,
-              pen_tokens_list=[(set(rx.generated) if px != 0.0 and rx.generated else None) for rx, px in zip((r0, r1, r2), pps3)],
-              rep_tokens_list=[(_rep_window(rx.ids, rx.generated) if rxp != 1.0 else None) for rx, rxp in zip((r0, r1, r2), rps3)],
+              presence_penalties=[e[0] for e in eps3], repetition_penalties=[e[1] for e in eps3],
+              pen_tokens_list=[e[2] for e in eps3], rep_tokens_list=[e[3] for e in eps3],
             )
             if b3_res is not None:
               _record_bmtp(b3_res, mtp_ord, out_sr)
@@ -4110,14 +4203,13 @@ class RunnerAdapter:
               s2, idx2, r2 = mtp_ord[2]
               l2 = r2.state
               if l2.mtp_ctrl is not None:
-                pp2, rp2 = getattr(r2, "presence_penalty", 0.0), getattr(r2, "repetition_penalty", 1.0)
+                pp2, rp2, pen2, rep2 = _effective_penalties(r2)
                 step_toks, n_acc, acc_drafts, depth = self.runner.slot_runners[s2].decode_mtp_step(
                   _req_tok_at(r2, r2.n), r2.n, _ReqSeq(r2.ids, r2.generated), l2.mtp_ctrl,
                   l2.mtp_prev_acc, l2.mtp_prev_toks,
                   temperature=r2.temperature, top_k=r2.top_k, top_p=r2.top_p, min_p=r2.min_p,
                   vocab_win=l2.mtp_vocab_win, presence_penalty=pp2, repetition_penalty=rp2,
-                  pen_tokens=(set(r2.generated) if pp2 != 0.0 and r2.generated else None),
-                  rep_tokens=(_rep_window(r2.ids, r2.generated) if rp2 != 1.0 else None),
+                  pen_tokens=pen2, rep_tokens=rep2,
                 )
                 _record_bmtp([(step_toks, n_acc, acc_drafts, depth)], [mtp_ord[2]], out_sr)
                 self.batch_mtp_decode_calls -= 1

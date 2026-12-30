@@ -1870,5 +1870,63 @@ class TestSamplingPenalties(unittest.TestCase):
     finally:
       srv.shutdown(); th.join(5); srv.server_close()
 
+  def test_dynamic_loop_guard_escalation_decay_and_false_positive_immunity(self):
+    from tinygrad.llm.runner import _LoopGuard, _effective_penalties
+    from tinygrad.llm.scheduler import Request as SchedReq
+    from tinygrad.llm.cli import build_arg_parser, _coerce_config_defaults
+    from tinygrad.llm.trace import format_event
+
+    # 1. Normal unique tokens + repetitive whitespace/table dividers (<4 distinct) must stay at level 0
+    g = _LoopGuard()
+    gen = list(range(100, 260)) + [1, 2, 1, 2] * 30  # 2 distinct tokens repeated 30x (e.g. "|---")
+    pp, rp = g.sync(gen)
+    self.assertEqual((g.level, pp, rp, g.triggers), (0, 0.0, 1.0, 0))
+
+    # 2. Contiguous 16-token verbatim cycle triggers L1 (0.75, 1.0), then L2 (1.5, 1.0), then L3 (2.0, 1.12)
+    phrase = list(range(500, 516))
+    gen.extend(phrase)
+    gen.extend(phrase)  # 2nd back-to-back copy -> L1
+    pp1, rp1 = g.sync(gen)
+    self.assertEqual((g.level, pp1, rp1), (1, 0.75, 1.0))
+    self.assertEqual(g.last_reason, "cycle_16")
+    gen.extend(phrase)  # 3rd copy -> L2
+    pp2, rp2 = g.sync(gen)
+    self.assertEqual((g.level, pp2, rp2), (2, 1.5, 1.0))
+    gen.extend(phrase)  # 4th copy -> L3 (adds multiplicative repetition_penalty=1.12)
+    pp3, rp3 = g.sync(gen)
+    self.assertEqual((g.level, pp3, rp3), (3, 2.0, 1.12))
+
+    # 3. Fresh non-repeating tokens smoothly decay L3 -> L2 -> L1 -> L0
+    for step_idx in range(3):
+      gen.extend(range(1000 + step_idx * 100, 1000 + step_idx * 100 + 48))
+      g.sync(gen)
+    self.assertEqual(g.level, 0)
+    self.assertEqual(g.max_level, 3)
+
+    # 4. _effective_penalties uses 256-token dynamic window (does NOT penalize early symbol 100)
+    req = SchedReq([10, 20], loop_guard=True)
+    req.generated = [100] + list(range(200, 460)) + phrase + phrase
+    epp, erp, pen_t, rep_t = _effective_penalties(req)
+    self.assertEqual((epp, erp, req.loop_guard_level), (0.75, 1.0, 1))
+    self.assertIsNotNone(pen_t)
+    self.assertNotIn(100, pen_t)  # outside last 256 generated tokens!
+    self.assertIn(500, pen_t)     # inside looping phrase!
+    self.assertIsNone(rep_t)      # repetition_penalty stays off at L1
+
+    # 5. TOML config supports loop_guard = true and presence_penalty = "auto"
+    parser = build_arg_parser()
+    valid_dests = {a.dest for a in parser._actions if a.dest != "help"}
+    d1, _ = _coerce_config_defaults({"loop_guard": True}, valid_dests)
+    self.assertTrue(d1["loop_guard"])
+    d2, _ = _coerce_config_defaults({"presence_penalty": "auto"}, valid_dests)
+    self.assertEqual(d2["presence_penalty"], 0.0)
+    self.assertTrue(d2["loop_guard"])
+
+    # 6. Trace CLI formats loop_guard and req_done loop summary
+    lg_line = format_event({"event": "loop_guard", "req_id": "deadbeef", "slot": 1, "level": 2, "pp": 1.5, "rp": 1.0,
+                            "reason": "cycle_16", "out_tokens": 900, "triggers": 2}, {})
+    self.assertIn("loop_guard", lg_line)
+    self.assertIn("level=2 pp=1.5 rp=1.0 reason=cycle_16", lg_line)
+
 if __name__ == '__main__':
   unittest.main()

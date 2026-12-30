@@ -85,11 +85,15 @@ def format_event(ev:dict[str, typing.Any], req_sessions:dict[str, str]) -> str:
   if name == "prefill_done":
     return f"{ts} {'prefill_done':14s}{rid_tag}{sid_tag} [slot {ev.get('slot')}] cached={ev.get('cached_tokens')} new={ev.get('new_in')} prompt={ev.get('prompt_ms')}ms pp={ev.get('pp_tok_s')}t/s{' (media)' if ev.get('media') else ''}"
 
+  if name == "loop_guard":
+    return f"{ts} {'loop_guard':14s}{rid_tag}{sid_tag} [slot {ev.get('slot')}] level={ev.get('level')} pp={ev.get('pp')} rp={ev.get('rp')} reason={ev.get('reason')} out={ev.get('out_tokens')} triggers={ev.get('triggers')}"
+
   if name == "req_done":
     mtp = f" mtp={ev['mtp_pct']}%" if ev.get("mtp_pct") is not None else ""
+    lg = f" loop=L{ev.get('loop_max_level')}({ev.get('loop_triggers')}x)" if ev.get("loop_triggers") else ""
     err = f" ERROR={ev['error']}" if ev.get("error") else ""
     disc = " DISCONNECTED" if ev.get("disconnected") else ""
-    return f"{ts} {'req_done':14s}{rid_tag}{sid_tag} [slot {ev.get('slot')}] eff={ev.get('eff')} in={ev.get('cached_tokens')}+{ev.get('new_in')} ({ev.get('cache_pct')}% {ev.get('cache_source')}) pp={ev.get('pp_tok_s')} tg={ev.get('tg_tok_s')}{mtp} out={ev.get('out_tokens')} tot={float(ev.get('total_ms',0))/1e3:.2f}s reason={ev.get('finish_reason')}{disc}{err}"
+    return f"{ts} {'req_done':14s}{rid_tag}{sid_tag} [slot {ev.get('slot')}] eff={ev.get('eff')} in={ev.get('cached_tokens')}+{ev.get('new_in')} ({ev.get('cache_pct')}% {ev.get('cache_source')}) pp={ev.get('pp_tok_s')} tg={ev.get('tg_tok_s')}{mtp}{lg} out={ev.get('out_tokens')} tot={float(ev.get('total_ms',0))/1e3:.2f}s reason={ev.get('finish_reason')}{disc}{err}"
 
   return f"{ts} {name:14s}{rid_tag}{sid_tag} {json.dumps({k: v for k, v in ev.items() if k not in ('ts', 'event', 'req_id')}, ensure_ascii=False)}"
 

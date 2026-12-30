@@ -500,11 +500,11 @@ class _TraceBus:
 class Request(SchedulerRequest):
   def __init__(self, ids:list[int], disconnected:typing.Callable[[], bool], max_tokens:int|None=None, temperature:float=0.0,
                top_k:int=0, top_p:float=1.0, min_p:float=0.0, presence_penalty:float=0.0, repetition_penalty:float=1.0,
-               stop:list[str]|None=None, log_prefix:str="",
+               loop_guard:bool=False, stop:list[str]|None=None, log_prefix:str="",
                image_specs:list[tuple[int, typing.Any, int, int, str]]|None=None, system_prefix_len:int=0,
                log_path:str="", prep_ms:float=0.0, log_eff:str|None=None):
     super().__init__(ids, disconnected=disconnected, max_tokens=max_tokens, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
-                     presence_penalty=presence_penalty, repetition_penalty=repetition_penalty, system_prefix_len=system_prefix_len)
+                     presence_penalty=presence_penalty, repetition_penalty=repetition_penalty, loop_guard=loop_guard, system_prefix_len=system_prefix_len)
     self.stop, self.log_prefix = stop or [], log_prefix
     self.log_path, self.prep_ms, self.log_eff = log_path, prep_ms, log_eff
     self.restore_ms = 0.0
@@ -660,6 +660,7 @@ class Handler(VizHandler):
           "temperature": self.server.default_temp, "top_p": self.server.default_top_p,
           "top_k": self.server.default_top_k, "min_p": self.server.default_min_p,
           "presence_penalty": self.server.default_presence_penalty, "repetition_penalty": self.server.default_repetition_penalty,
+          "loop_guard": self.server.default_loop_guard,
           "n_predict": self.server.default_max_tokens if self.server.default_max_tokens is not None else -1,
         }},
         "total_slots": self.server.n_slots, "model_alias": self.server.model_name,
@@ -691,7 +692,12 @@ class Handler(VizHandler):
       top_p = self.server.default_top_p if body.get("top_p") is None else float(body["top_p"])
       top_k = self.server.default_top_k if body.get("top_k") is None else int(body["top_k"])
       min_p = self.server.default_min_p if body.get("min_p") is None else float(body["min_p"])
-      presence_penalty = self.server.default_presence_penalty if body.get("presence_penalty") is None else float(body["presence_penalty"])
+      pp_raw = body.get("presence_penalty")
+      if isinstance(pp_raw, str) and pp_raw.strip().lower() == "auto":
+        presence_penalty, loop_guard = 0.0, True
+      else:
+        presence_penalty = self.server.default_presence_penalty if pp_raw is None else float(pp_raw)
+        loop_guard = self.server.default_loop_guard if body.get("loop_guard") is None else bool(body["loop_guard"])
       rp_raw = body.get("repetition_penalty") if body.get("repetition_penalty") is not None else body.get("repeat_penalty")
       repetition_penalty = self.server.default_repetition_penalty if rp_raw is None else float(rp_raw)
       if repetition_penalty <= 0.0: raise ValueError("repetition_penalty must be positive")
@@ -705,7 +711,7 @@ class Handler(VizHandler):
     else:
       self._send_error(400, "'stop' must be a string or list of strings", param="stop")
       return None
-    return max_tokens, temperature, top_p, top_k, min_p, presence_penalty, repetition_penalty, stop
+    return max_tokens, temperature, top_p, top_k, min_p, presence_penalty, repetition_penalty, loop_guard, stop
   def run_model(self, req:Request, model_name:str, include_usage:bool=False, reasoning:bool=False, continuous_usage:bool=False,
                 tool_schemas:dict[str, dict]|None=None, enable_tools:bool=True, ping_interval:float|None=None,
                 parse_reasoning:bool=True, timings_per_token:bool=False):
@@ -868,7 +874,7 @@ class Handler(VizHandler):
       else: return self._send_error(400, "'prompt' must be a string, single-element string list, or token id list", param="prompt")
       if not ids: return self._send_error(400, "'prompt' must not be empty", param="prompt")
       if (params := self._parse_sampling(body)) is None: return
-      max_tokens, temperature, top_p, top_k, min_p, presence_penalty, repetition_penalty, stop = params
+      max_tokens, temperature, top_p, top_k, min_p, presence_penalty, repetition_penalty, loop_guard, stop = params
       prep_ms = (time.perf_counter() - request_st) * 1e3
       log_prefix += f"prep:{prep_ms:5.0f} ms{_log_sep()}"
       if len(ids) >= self.server.model.max_context:
@@ -878,7 +884,7 @@ class Handler(VizHandler):
                                 param="prompt", code="context_length_exceeded")
       req = Request(ids, functools.partial(disconnected, self.connection), max_tokens=max_tokens, temperature=temperature,
                     top_k=top_k, top_p=top_p, min_p=min_p, presence_penalty=presence_penalty, repetition_penalty=repetition_penalty,
-                    stop=stop, log_prefix=log_prefix, log_path=path, prep_ms=prep_ms)
+                    loop_guard=loop_guard, stop=stop, log_prefix=log_prefix, log_path=path, prep_ms=prep_ms)
       if (sid := _extract_session_id(self.headers)): req.trace_meta["session_id"] = sid
       self.server.trace.emit_lazy("req_received", lambda: {
         "req_id": req.req_id, "path": path, "client": f"{self.client_address[0]}:{self.client_address[1]}",
@@ -971,7 +977,7 @@ class Handler(VizHandler):
     if tool_choice not in (None, "none") and _accepts_kwarg(self.server.template.render, "tool_choice"):
       tmpl_kwargs["tool_choice"] = tool_choice
     if (params := self._parse_sampling(body)) is None: return
-    max_tokens, temperature, top_p, top_k, min_p, presence_penalty, repetition_penalty, stop = params
+    max_tokens, temperature, top_p, top_k, min_p, presence_penalty, repetition_penalty, loop_guard, stop = params
     # render and tokenize (decode/preprocess any images on HTTP thread; GPU encode runs strictly on main inference thread)
     image_specs: list[tuple[int, typing.Any, int, int, str]]|None = None
     tmpl_src = getattr(self.server.template, "_source", None) or (ct if isinstance(ct := getattr(self.server.tok, "chat_template", None), str) else None)
@@ -1037,7 +1043,7 @@ class Handler(VizHandler):
     # reply
     req = Request(ids, functools.partial(disconnected, self.connection), max_tokens=max_tokens, temperature=temperature,
                   top_k=top_k, top_p=top_p, min_p=min_p, presence_penalty=presence_penalty, repetition_penalty=repetition_penalty,
-                  stop=stop, log_prefix=log_prefix, image_specs=image_specs,
+                  loop_guard=loop_guard, stop=stop, log_prefix=log_prefix, image_specs=image_specs,
                   system_prefix_len=sys_prefix_len, log_path=path, prep_ms=prep_ms, log_eff=eff_re)
     req.trace_meta = {
       "session_id": _extract_session_id(self.headers),
@@ -1108,6 +1114,7 @@ class _ParallelReqMeta:
   pp_hist: collections.deque[tuple[float, int]] = field(default_factory=collections.deque)
   trace_attached: bool = False
   last_trace_t: float = 0.0
+  last_lg_level: int = 0
 
 @dataclass
 class _ActiveMedia:
@@ -1124,7 +1131,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
   daemon_threads = True
   def __init__(self, server_address:tuple, model:Transformer|LLMRunner, model_name:str, tok:SimpleTokenizer, template:typing.Any,
                default_temp:float=0.0, default_top_p:float=1.0, default_top_k:int=0, default_min_p:float=0.0,
-               default_presence_penalty:float=0.0, default_repetition_penalty:float=1.0,
+               default_presence_penalty:float=0.0, default_repetition_penalty:float=1.0, default_loop_guard:bool=False,
                default_max_tokens:int|None=None, api_key:str|None=None, chat_template_kwargs:dict[str, typing.Any]|None=None,
                n_slots:int|None=None, prefill_chunk:int|None=None, decode_burst:int|None=None,
                mmproj:Qwen3VLVisionEncoder|None=None, image_pad_id:int|None=None, cache_ram_mb:int|None=None,
@@ -1134,6 +1141,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     self.model, self.model_name, self.tok, self.template = model, model_name, tok, template
     self.default_temp, self.default_top_p, self.default_top_k, self.default_min_p = default_temp, default_top_p, default_top_k, default_min_p
     self.default_presence_penalty, self.default_repetition_penalty = default_presence_penalty, default_repetition_penalty
+    self.default_loop_guard = bool(default_loop_guard)
     self.default_max_tokens = default_max_tokens
     self.api_key = api_key
     self.chat_template_kwargs = dict(chat_template_kwargs or {})
@@ -1357,6 +1365,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
           "out_tokens": n_out, "draft_n": req.draft_n, "draft_n_accepted": req.draft_n_accepted, "mtp_pct": mtp_pct,
           "total_ms": round((now - meta.st) * 1e3, 1), "finish_reason": req.finish_reason,
           "disconnected": bool(req.disconnected()), "error": str(req.error) if req.error else None,
+          **({"loop_triggers": req.loop_guard_triggers, "loop_max_level": req.loop_guard_max_level} if req.loop_guard_triggers > 0 else {}),
           **_footer_stats(),
         }
       self.trace.emit_lazy("req_done", _build)
@@ -1669,6 +1678,13 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
             req.predicted_ms = (now - meta.pt) * 1e3
             if not meta.tg_hist or req.predicted_n > meta.tg_hist[-1][1]:
               meta.tg_hist.append((now, req.predicted_n))
+        if req.loop_guard_level != meta.last_lg_level:
+          meta.last_lg_level = req.loop_guard_level
+          self.trace.emit_lazy("loop_guard", lambda r=req, m=meta: {
+            "req_id": r.req_id, "slot": m.slot, "level": r.loop_guard_level,
+            "pp": r.loop_guard_pp, "rp": r.loop_guard_rp, "reason": r.loop_guard_reason,
+            "out_tokens": len(r.generated), "triggers": r.loop_guard_triggers,
+          })
         if not req.done and meta.slot is not None: busy.add(meta.slot)
         if not req.done and meta.stop_dec is not None and len(req.generated) > meta.stop_checked:
           for tid in req.generated[meta.stop_checked:]:
@@ -1824,7 +1840,8 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
         req.draft_n, req.draft_n_accepted = int(ms["drafts"]), int(ms.get("accepted", 0))
     gen_kwargs: dict[str, typing.Any] = {"temperature": req.temperature, "top_k": req.top_k, "top_p": req.top_p,
                                          "min_p": req.min_p, "presence_penalty": req.presence_penalty,
-                                         "repetition_penalty": req.repetition_penalty, "cancelled": req.disconnected}
+                                         "repetition_penalty": req.repetition_penalty, "loop_guard": req.loop_guard,
+                                         "cancelled": req.disconnected}
     if images is not None: gen_kwargs["images"] = images
     try:
       for next_id in gen_model.generate(list(req.ids), **gen_kwargs):
