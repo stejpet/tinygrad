@@ -1756,6 +1756,9 @@ class TestServeCacheHitLog(unittest.TestCase):
                                  "pp_tok_s": 500.0, "tg_tok_s": 70.0, "mtp_pct": 84.5, "mtp_avg_depth": 2.75,
                                  "out_tokens": 100, "total_ms": 1500.0, "finish_reason": "stop"}, rs_map)
         self.assertIn("mtp=84.5%(d2.8)", done_fmt)
+        from tinygrad.llm.serve import _format_mtp_acc, _ANSI_RE
+        self.assertIn("mtp: 85%(d3)", _ANSI_RE.sub("", _format_mtp_acc(20, 17, 3)))
+        self.assertIn("mtp: 85%(d2.8)", _ANSI_RE.sub("", _format_mtp_acc(20, 17, 2.75)))
 
         # Exercise --match + --until-done waiting in background for a matching request
         cap2 = io.StringIO()

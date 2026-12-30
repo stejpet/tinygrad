@@ -302,11 +302,12 @@ def _window_rate(hist:collections.deque[tuple[float, int]], now:float, count:int
 def _window_tg(hist:collections.deque[tuple[float, int]], now:float, n:int, window_s:float=_TG_WINDOW_S) -> float:
   return _window_rate(hist, now, n, window_s=window_s, min_count=2)
 
-def _format_mtp_acc(draft_n:int, draft_n_accepted:int) -> str:
+def _format_mtp_acc(draft_n:int, draft_n_accepted:int, depth:int|float|None=None) -> str:
   if draft_n <= 0: return ""
   pct = min(100.0, max(0.0, 100.0 * draft_n_accepted / draft_n))
   color = "green" if pct >= 70.0 else ("yellow" if pct >= 45.0 else "red")
-  return f"mtp:{colored(f'{pct:3.0f}%', color)}{_log_sep()}"
+  d_tag = (f"(d{depth})" if isinstance(depth, int) else f"(d{depth:.1f})") if depth else ""
+  return f"mtp:{colored(f'{pct:3.0f}%', color)}{d_tag}{_log_sep()}"
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -1422,7 +1423,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       total_s = colored(total, "red") if (done and not finished) else (total if done else colored(total, "cyan"))
       return (head + f"pp:{pf_tok_s:4.0f} tok/s{_log_sep()}"
               f"tg:{gen_tok_s:4.0f} tok/s{_log_sep()}"
-              f"{_format_mtp_acc(req.draft_n, req.draft_n_accepted)}"
+              f"{_format_mtp_acc(req.draft_n, req.draft_n_accepted, (req.draft_n / req.draft_steps if (done and req.draft_steps > 0) else (req.mtp_depth if req.mtp_depth > 0 else None)))}"
               f"out:{n:5d}{_log_sep()}{total_s}")
 
     def _record_pp(req:Request, meta:_ParallelReqMeta, now:float, pos:int) -> None:
@@ -1869,5 +1870,5 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       total = f"tot:{et-st:6.2f}s"
       if not req._live_managed:
         stderr_log(f"tg:{n/(et-pt) if n > 1 else 0:4.0f} tok/s{_log_sep()}"
-                   f"{_format_mtp_acc(req.draft_n, req.draft_n_accepted)}"
+                   f"{_format_mtp_acc(req.draft_n, req.draft_n_accepted, (req.draft_n / req.draft_steps if req.draft_steps > 0 else (req.mtp_depth if req.mtp_depth > 0 else None)))}"
                    f"out:{n:5d}{_log_sep()}{colored(total, 'red') if not finished else total}\n")
