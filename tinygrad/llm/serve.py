@@ -1710,13 +1710,17 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
             if r.loop_guard_hit_tokens:
               try: snip = self.tok.decode(list(r.loop_guard_hit_tokens))[-120:]
               except Exception: snip = ""
+            g = getattr(r, "_loop_guard_state", None)
             d = {"req_id": r.req_id, "slot": m.slot, "level": r.loop_guard_level,
                  "pp": r.loop_guard_pp, "rp": r.loop_guard_rp, "reason": r.loop_guard_reason,
+                 "pressure": round(g.pressure, 3) if g is not None else 0.0,
+                 "vel_128": round(g.vel_128, 1) if g is not None else 100.0,
+                 "think_toks": g.think_tokens if g is not None else 0,
                  "out_tokens": len(r.generated), "triggers": r.loop_guard_triggers}
             if snip: d["snippet"] = snip
             return d
           self.trace.emit_lazy("loop_guard", _lg_ev)
-        if req.loop_guard_shadow_zone != meta.last_lg_shadow_zone:
+        if req.loop_guard_mode == "shadow" and req.loop_guard_shadow_zone != meta.last_lg_shadow_zone:
           meta.last_lg_shadow_zone = req.loop_guard_shadow_zone
           def _lgs_ev(r=req, m=meta):
             g = getattr(r, "_loop_guard_state", None)

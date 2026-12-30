@@ -22,28 +22,22 @@ MTP_COST_RATIO = ContextVar("MTP_COST_RATIO", 0.0)
 MTP_BATCH2 = ContextVar("MTP_BATCH2", 1)
 
 _PENALTY_LAST_N = 64
-_LOOP_LEVELS: tuple[tuple[float, float], ...] = ((0.0, 1.0), (0.75, 1.0), (1.5, 1.0), (2.0, 1.12))
+_LOOP_VEL_THRESH = 25.0  # Calibrated on live Qwen4 <think>: healthy >=56%, hex-dump 38%, real 18K loop 0.0%
 
 class _LoopGuard:
-  """Per-request <think> repetition detector & shadow calibration monitor (4-gram novelty, velocity, zlib ratio, leaky-bucket pressure)."""
-  def __init__(self, ngram_n:int=20, window:int=640, min_distinct:int=5, repeat_thresh:int=3,
-               cycle_min:int=12, cycle_max:int=160, escalate_cooldown:int=16, decay_tokens:int=48,
+  """Calibrated per-request <think> loop guard driven by new-thought velocity (vel_128 vs 1024-tok horizon) + leaky-bucket pressure."""
+  def __init__(self, vel_thresh:float=_LOOP_VEL_THRESH, min_think_tokens:int=128,
                think_start_id:int|None=None, think_end_id:int|None=None, start_in_think:bool=True, shadow:bool=False):
-    self.ngram_n, self.window, self.min_distinct, self.repeat_thresh = ngram_n, window, min_distinct, repeat_thresh
-    self.cycle_min, self.cycle_max, self.escalate_cooldown, self.decay_tokens = cycle_min, cycle_max, escalate_cooldown, decay_tokens
+    self.vel_thresh, self.min_think_tokens = float(vel_thresh), int(min_think_tokens)
     self.think_start_id, self.think_end_id, self.shadow = think_start_id, think_end_id, bool(shadow)
     self.in_think: bool = bool(start_in_think)
     self.buf: list[int] = []
-    self.ngrams: dict[tuple[int, ...], int] = {}
     self.seen_len: int = 0
     self.level: int = 0
     self.max_level: int = 0
     self.triggers: int = 0
-    self.clean_streak: int = 0
-    self.since_escalate: int = escalate_cooldown
     self.last_reason: str = ""
     self.last_hit_tokens: list[int] = []
-    # Continuous shadow calibration signals (inside <think> only)
     self.think_tokens: int = 0
     self._w128: collections.deque[tuple[int, int, int, int]] = collections.deque()
     self._c128: dict[tuple[int, int, int, int], int] = {}
@@ -69,11 +63,24 @@ class _LoopGuard:
 
   def recent_tokens(self, n:int=256) -> list[int]: return self.buf[-n:]
 
+  def repeated_tokens(self) -> set[int]:
+    """Surgical target set: only tokens participating in repeated 4-grams within the active <think> horizon."""
+    out: set[int] = set()
+    for ng, cnt in self._cseen1k.items():
+      if cnt >= 2 and len(set(ng)) >= 2: out.update(ng)
+    return out if out else set(self.buf[-256:])
+
+  def pressure_penalties(self) -> tuple[float, float]:
+    if self.level <= 0: return 0.0, 1.0
+    if self.level >= 2: return 2.0, 1.12
+    p_frac = min(1.0, max(0.0, (self.pressure - 0.50) / 0.35))
+    return round(0.80 + p_frac * 0.80, 2), 1.0
+
   def shadow_would_penalties(self) -> tuple[float, float]:
-    if self.pressure < 0.50: return 0.0, 1.0
-    pp = round(min(2.0, ((self.pressure - 0.50) / 0.50) * 1.6), 2)
-    rp = 1.12 if self.pressure >= 0.90 else 1.0
-    return pp, rp
+    if self.shadow_zone <= 0: return 0.0, 1.0
+    if self.shadow_zone >= 2: return 2.0, 1.12
+    p_frac = min(1.0, max(0.0, (self.pressure - 0.50) / 0.35))
+    return round(0.80 + p_frac * 0.80, 2), 1.0
 
   def cal_summary(self) -> dict[str, Any]:
     return {
@@ -88,57 +95,16 @@ class _LoopGuard:
 
   def _reset_window(self, reason:str="") -> None:
     self.buf.clear()
-    self.ngrams.clear()
     self._w128.clear(); self._c128.clear()
     self._w384.clear(); self._c384.clear()
     self._seen1k.clear(); self._cseen1k.clear()
     self._vel128.clear(); self._vel_sum = 0
     self.pressure = 0.0
     self.shadow_zone = 0
-    self.clean_streak = 0
-    self.since_escalate = self.escalate_cooldown
     if self.level > 0:
       self.level = 0
       if reason: self.last_reason = reason
       self.last_hit_tokens = []
-
-  def _observe_cal(self) -> None:
-    buf = self.buf
-    n_buf = len(buf)
-    if n_buf >= 4:
-      ng4 = (buf[-4], buf[-3], buf[-2], buf[-1])
-      is_rep = (len(set(ng4)) >= 2) and (self._cseen1k.get(ng4, 0) > 0)
-      vbit = 0 if is_rep else 1
-      self._vel128.append(vbit); self._vel_sum += vbit
-      if len(self._vel128) > 128: self._vel_sum -= self._vel128.popleft()
-      for dq, mp, lim in ((self._w128, self._c128, 128), (self._w384, self._c384, 384), (self._seen1k, self._cseen1k, 1024)):
-        dq.append(ng4)
-        mp[ng4] = mp.get(ng4, 0) + 1
-        if len(dq) > lim:
-          old = dq.popleft()
-          if (c := mp.get(old, 0)) <= 1: mp.pop(old, None)
-          else: mp[old] = c - 1
-      if n_buf >= 96:
-        self.nov4_128 = 100.0 * len(self._c128) / len(self._w128)
-        self.nov4_384 = 100.0 * len(self._c384) / len(self._w384)
-        self.vel_128 = 100.0 * self._vel_sum / len(self._vel128)
-        if self.nov4_128 < self.min_nov4_128: self.min_nov4_128 = self.nov4_128
-        if self.nov4_384 < self.min_nov4_384: self.min_nov4_384 = self.nov4_384
-        if self.vel_128 < self.min_vel_128: self.min_vel_128 = self.vel_128
-        eff_nov = min(self.nov4_128, self.nov4_384)
-        if eff_nov < 68.0: self.pressure = min(1.0, self.pressure + (68.0 - eff_nov) / 2500.0)
-        else: self.pressure = max(0.0, self.pressure - 0.01)
-        if self.pressure > self.peak_pressure:
-          self.peak_pressure = self.pressure
-          self.peak_tokens = list(buf[-48:])
-        new_zone = 2 if self.pressure >= 0.85 else (1 if self.pressure >= 0.50 else (0 if self.pressure < 0.35 else self.shadow_zone))
-        if new_zone > self.shadow_zone and self.shadow_zone == 0: self.shadow_hits += 1
-        self.shadow_zone = new_zone
-    if n_buf >= 128 and (self.think_tokens % 16 == 0):
-      tail = buf[-256:]
-      raw = b"".join((int(x) & 0xFFFFFF).to_bytes(3, "little") for x in tail)
-      self.zlib_256 = 100.0 * len(zlib.compress(raw, 1)) / len(raw)
-      if self.zlib_256 < self.min_zlib_256: self.min_zlib_256 = self.zlib_256
 
   def _observe_one(self, tok:int) -> None:
     if self.think_start_id is not None and tok == self.think_start_id:
@@ -153,48 +119,54 @@ class _LoopGuard:
     self.think_tokens += 1
     buf = self.buf
     buf.append(tok)
-    if len(buf) > self.window:
-      if len(buf) > self.ngram_n:
-        old_ng = tuple(buf[:self.ngram_n])
-        if (cnt := self.ngrams.get(old_ng, 0)) <= 1: self.ngrams.pop(old_ng, None)
-        else: self.ngrams[old_ng] = cnt - 1
-      del buf[0]
-    self._observe_cal()
-    if self.shadow: return
-    hit_reason, hit_toks = "", []
-    if len(buf) >= self.ngram_n:
-      ng = tuple(buf[-self.ngram_n:])
-      if len(set(ng)) >= self.min_distinct:
-        cnt = self.ngrams.get(ng, 0) + 1
-        self.ngrams[ng] = cnt
-        if cnt >= self.repeat_thresh: hit_reason, hit_toks = "ngram_repeat", list(ng)
-    if not hit_reason and len(buf) >= 2 * self.cycle_min:
-      max_p = min(self.cycle_max, len(buf) // 2)
-      tail_tok = buf[-1]
-      n_buf = len(buf)
-      for period in range(self.cycle_min, max_p + 1):
-        if buf[n_buf - 1 - period] == tail_tok and buf[n_buf - period:] == buf[n_buf - 2 * period:n_buf - period]:
-          if len(set(buf[n_buf - period:])) >= self.min_distinct:
-            hit_reason, hit_toks = f"cycle_{period}", list(buf[n_buf - period:])
-            break
-    self.since_escalate += 1
-    if hit_reason:
-      self.clean_streak = 0
-      if self.since_escalate >= self.escalate_cooldown:
-        self.since_escalate = 0
-        self.triggers += 1
-        self.last_reason = hit_reason
-        self.last_hit_tokens = hit_toks[-48:]
-        if self.level < len(_LOOP_LEVELS) - 1:
-          self.level += 1
-          if self.level > self.max_level: self.max_level = self.level
-    else:
-      self.clean_streak += 1
-      if self.level > 0 and self.clean_streak >= self.decay_tokens:
-        self.level -= 1
-        self.clean_streak = 0
-        self.last_reason = "decay"
-        self.last_hit_tokens = []
+    if len(buf) > 1024: del buf[0]
+    n_buf = len(buf)
+    if n_buf >= 4:
+      ng4 = (buf[-4], buf[-3], buf[-2], buf[-1])
+      is_rep = (len(set(ng4)) >= 2) and (self._cseen1k.get(ng4, 0) > 0)
+      vbit = 0 if is_rep else 1
+      self._vel128.append(vbit); self._vel_sum += vbit
+      if len(self._vel128) > 128: self._vel_sum -= self._vel128.popleft()
+      for dq, mp, lim in ((self._w128, self._c128, 128), (self._w384, self._c384, 384), (self._seen1k, self._cseen1k, 1024)):
+        dq.append(ng4)
+        mp[ng4] = mp.get(ng4, 0) + 1
+        if len(dq) > lim:
+          old = dq.popleft()
+          if (c := mp.get(old, 0)) <= 1: mp.pop(old, None)
+          else: mp[old] = c - 1
+      if n_buf >= self.min_think_tokens:
+        self.nov4_128 = 100.0 * len(self._c128) / len(self._w128)
+        self.nov4_384 = 100.0 * len(self._c384) / len(self._w384)
+        self.vel_128 = 100.0 * self._vel_sum / len(self._vel128)
+        if self.nov4_128 < self.min_nov4_128: self.min_nov4_128 = self.nov4_128
+        if self.nov4_384 < self.min_nov4_384: self.min_nov4_384 = self.nov4_384
+        if self.vel_128 < self.min_vel_128: self.min_vel_128 = self.vel_128
+        if self.vel_128 < self.vel_thresh:
+          self.pressure = min(1.0, self.pressure + (self.vel_thresh - self.vel_128) / 1000.0)
+        else:
+          self.pressure = max(0.0, self.pressure - 0.015)
+        if self.pressure > self.peak_pressure:
+          self.peak_pressure = self.pressure
+          self.peak_tokens = list(buf[-48:])
+        new_zone = 2 if self.pressure >= 0.85 else (1 if self.pressure >= 0.50 else (0 if self.pressure < 0.35 else self.shadow_zone))
+        if new_zone > self.shadow_zone and self.shadow_zone == 0: self.shadow_hits += 1
+        self.shadow_zone = new_zone
+        if not self.shadow and new_zone != self.level:
+          prev_lvl = self.level
+          self.level = new_zone
+          if new_zone > prev_lvl:
+            self.triggers += 1
+            if new_zone > self.max_level: self.max_level = new_zone
+            self.last_reason = f"vel_{self.vel_128:.0f}pct"
+            self.last_hit_tokens = list(buf[-48:])
+          else:
+            self.last_reason = "decay"
+            if new_zone == 0: self.last_hit_tokens = []
+    if n_buf >= 128 and (self.think_tokens % 16 == 0):
+      tail = buf[-256:]
+      raw = b"".join((int(x) & 0xFFFFFF).to_bytes(3, "little") for x in tail)
+      self.zlib_256 = 100.0 * len(zlib.compress(raw, 1)) / len(raw)
+      if self.zlib_256 < self.min_zlib_256: self.min_zlib_256 = self.zlib_256
 
   def sync(self, generated:Sequence[int]) -> tuple[float, float]:
     n = len(generated)
@@ -202,7 +174,7 @@ class _LoopGuard:
       for i in range(self.seen_len, n): self._observe_one(int(generated[i]))
       self.seen_len = n
     if self.shadow or not self.in_think: return (0.0, 1.0)
-    return _LOOP_LEVELS[self.level]
+    return self.pressure_penalties()
 
 def _effective_penalties(req:SchedulerRequest) -> tuple[float, float, set[int]|None, list[int]|None]:
   base_pp = getattr(req, "presence_penalty", 0.0)
@@ -227,7 +199,7 @@ def _effective_penalties(req:SchedulerRequest) -> tuple[float, float, set[int]|N
     req.loop_guard_hit_tokens = guard.last_hit_tokens
     req.loop_guard_shadow_zone = guard.shadow_zone
     if base_pp != 0.0: pen_tokens = set(req.generated) if req.generated else None
-    elif eff_pp != 0.0: pen_tokens = set(guard.recent_tokens(256))
+    elif eff_pp != 0.0: pen_tokens = guard.repeated_tokens()
     else: pen_tokens = None
     rep_tokens = _rep_window(req.ids, req.generated) if eff_rp != 1.0 else None
     return eff_pp, eff_rp, pen_tokens, rep_tokens
@@ -3085,7 +3057,7 @@ class LLMRunner:
               d1_np = _fast_host_numpy(d1_out)
               dyn_pp, dyn_rp = gen_lg.sync(tokens[prompt_len:]) if gen_lg is not None else (0.0, 1.0)
               eff_pp, eff_rp = max(presence_penalty, dyn_pp), max(repetition_penalty, dyn_rp)
-              g_pen = (set(tokens[prompt_len:]) if presence_penalty != 0.0 else (set(gen_lg.recent_tokens(256)) if gen_lg is not None and eff_pp != 0.0 else None))
+              g_pen = (set(tokens[prompt_len:]) if presence_penalty != 0.0 else (gen_lg.repeated_tokens() if gen_lg is not None and eff_pp != 0.0 else None))
               g_rep = tokens[-_PENALTY_LAST_N:] if eff_rp != 1.0 else None
               if is_greedy:
                 d1_tok = _cands_argmax_pen(d1_np, eff_pp, eff_rp, g_pen, g_rep)
@@ -3140,7 +3112,7 @@ class LLMRunner:
             ver_np = [_fast_host_numpy(o) for o in ver_out] if isinstance(ver_out, (tuple, list)) else _fast_host_numpy(ver_out)
             dyn_pp_v, dyn_rp_v = gen_lg.sync(tokens[prompt_len:]) if gen_lg is not None else (0.0, 1.0)
             eff_pp_v, eff_rp_v = max(presence_penalty, dyn_pp_v), max(repetition_penalty, dyn_rp_v)
-            cur_pen = (set(tokens[prompt_len:]) if presence_penalty != 0.0 else (set(gen_lg.recent_tokens(256)) if gen_lg is not None and eff_pp_v != 0.0 else None))
+            cur_pen = (set(tokens[prompt_len:]) if presence_penalty != 0.0 else (gen_lg.repeated_tokens() if gen_lg is not None and eff_pp_v != 0.0 else None))
             cur_rep = list(tokens[-_PENALTY_LAST_N:]) if eff_rp_v != 1.0 else None
             if is_greedy:
               for j in range(depth):
@@ -3329,7 +3301,7 @@ class LLMRunner:
           else:
             dyn_pp_p, dyn_rp_p = gen_lg.sync(tokens[prompt_len:]) if gen_lg is not None else (0.0, 1.0)
             eff_pp_p, eff_rp_p = max(presence_penalty, dyn_pp_p), max(repetition_penalty, dyn_rp_p)
-            p_toks = (set(tokens[prompt_len:]) if presence_penalty != 0.0 else (set(gen_lg.recent_tokens(256)) if gen_lg is not None and eff_pp_p != 0.0 else None))
+            p_toks = (set(tokens[prompt_len:]) if presence_penalty != 0.0 else (gen_lg.repeated_tokens() if gen_lg is not None and eff_pp_p != 0.0 else None))
             step = [sample_logits(_fast_host_numpy(out), temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
                                   presence_penalty=eff_pp_p, repetition_penalty=eff_rp_p,
                                   pen_tokens=p_toks,

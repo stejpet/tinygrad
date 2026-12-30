@@ -87,8 +87,9 @@ def format_event(ev:dict[str, typing.Any], req_sessions:dict[str, str]) -> str:
     return f"{ts} {'prefill_done':14s}{rid_tag}{sid_tag} [slot {ev.get('slot')}] cached={ev.get('cached_tokens')} new={ev.get('new_in')} prompt={ev.get('prompt_ms')}ms pp={ev.get('pp_tok_s')}t/s{' (media)' if ev.get('media') else ''}"
 
   if name == "loop_guard":
+    pv = f" P={ev['pressure']} vel={ev['vel_128']}%" if ev.get("pressure") is not None else ""
     snip = f" snippet={ev['snippet']!r}" if ev.get("snippet") else ""
-    return f"{ts} {'loop_guard':14s}{rid_tag}{sid_tag} [slot {ev.get('slot')}] level={ev.get('level')} pp={ev.get('pp')} rp={ev.get('rp')} reason={ev.get('reason')} out={ev.get('out_tokens')} triggers={ev.get('triggers')}{snip}"
+    return f"{ts} {'loop_guard':14s}{rid_tag}{sid_tag} [slot {ev.get('slot')}] level={ev.get('level')} pp={ev.get('pp')} rp={ev.get('rp')}{pv} reason={ev.get('reason')} out={ev.get('out_tokens')} triggers={ev.get('triggers')}{snip}"
 
   if name == "loop_shadow":
     snip = f" snippet={ev['snippet']!r}" if ev.get("snippet") else ""

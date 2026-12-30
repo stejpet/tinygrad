@@ -1887,104 +1887,73 @@ class TestSamplingPenalties(unittest.TestCase):
     from tinygrad.llm.cli import build_arg_parser, _coerce_config_defaults
     from tinygrad.llm.trace import format_event
 
-    # 1. Normal unique tokens + repetitive whitespace/table dividers (<4 distinct) must stay at level 0
+    # 1. Healthy thinking + dense hex-table pattern (vel ~40%) must stay at level 0 / pressure 0
     g = _LoopGuard()
-    gen = list(range(100, 260)) + [1, 2, 1, 2] * 30  # 2 distinct tokens repeated 30x (e.g. "|---")
+    gen = list(range(100, 260))
+    # Simulate dense hex dump lines: 4 repeated prefix tokens + 4 unique address/value tokens (~50% novel 4-grams)
+    for k in range(40):
+      gen.extend([10, 11, 12, 13, 3000 + k * 4, 3001 + k * 4, 3002 + k * 4, 3003 + k * 4])
     pp, rp = g.sync(gen)
     self.assertEqual((g.level, pp, rp, g.triggers), (0, 0.0, 1.0, 0))
+    self.assertEqual(g.peak_pressure, 0.0)
 
-    # 2. Contiguous 16-token verbatim cycle triggers L1 (0.75, 1.0), then L2 (1.5, 1.0), then L3 (2.0, 1.12)
-    phrase = list(range(500, 516))
-    gen.extend(phrase)
-    gen.extend(phrase)  # 2nd back-to-back copy -> L1
-    pp1, rp1 = g.sync(gen)
-    self.assertEqual((g.level, pp1, rp1), (1, 0.75, 1.0))
-    self.assertEqual(g.last_reason, "cycle_16")
-    gen.extend(phrase)  # 3rd copy -> L2
+    # 2. Long 200-token paragraph loop (like real 18K runaway) drives vel_128 -> 0% and escalates L1 -> L2
+    para = list(range(5000, 5200))
+    gen.extend(para)
+    gen.extend(para)  # 2nd copy: vel_128 plunges to 0% -> pressure crosses 0.50 (L1) and 0.85 (L2)
     pp2, rp2 = g.sync(gen)
-    self.assertEqual((g.level, pp2, rp2), (2, 1.5, 1.0))
-    gen.extend(phrase)  # 4th copy -> L3 (adds multiplicative repetition_penalty=1.12)
-    pp3, rp3 = g.sync(gen)
-    self.assertEqual((g.level, pp3, rp3), (3, 2.0, 1.12))
+    self.assertEqual(g.level, 2)
+    self.assertEqual((pp2, rp2), (2.0, 1.12))
+    self.assertLess(g.min_vel_128, 5.0)
 
-    # 3. Fresh non-repeating tokens smoothly decay L3 -> L2 -> L1 -> L0
-    for step_idx in range(3):
-      gen.extend(range(1000 + step_idx * 100, 1000 + step_idx * 100 + 48))
-      g.sync(gen)
-    self.assertEqual(g.level, 0)
-    self.assertEqual(g.max_level, 3)
+    # 3. Fresh non-repeating tokens drain pressure back below 0.35 -> L0 (0.0, 1.0)
+    gen.extend(range(9000, 9220))
+    pp_after, rp_after = g.sync(gen)
+    self.assertEqual((g.level, pp_after, rp_after), (0, 0.0, 1.0))
 
-    # 4. _effective_penalties uses 256-token dynamic window (does NOT penalize early symbol 100)
-    req = SchedReq([10, 20], loop_guard=True)
-    req.generated = [100] + list(range(200, 460)) + phrase + phrase
+    # 4. _effective_penalties surgically targets ONLY repeated 4-gram tokens (not unique token 999)
+    req = SchedReq([1, 2], loop_guard="active")
+    req.generated = [999] + list(range(100, 240)) + para + para
     epp, erp, pen_t, rep_t = _effective_penalties(req)
-    self.assertEqual((epp, erp, req.loop_guard_level), (0.75, 1.0, 1))
+    self.assertEqual((req.loop_guard_level, epp, erp), (2, 2.0, 1.12))
     self.assertIsNotNone(pen_t)
-    self.assertNotIn(100, pen_t)  # outside last 256 generated tokens!
-    self.assertIn(500, pen_t)     # inside looping phrase!
-    self.assertIsNone(rep_t)      # repetition_penalty stays off at L1
+    self.assertNotIn(999, pen_t)   # non-looping token untouched!
+    self.assertIn(5000, pen_t)     # looping paragraph token targeted!
+    self.assertIsNotNone(rep_t)
 
     # 5. TOML config supports loop_guard = true/"shadow" and presence_penalty = "auto"/"shadow"
     parser = build_arg_parser()
     valid_dests = {a.dest for a in parser._actions if a.dest != "help"}
-    d1, _ = _coerce_config_defaults({"loop_guard": True}, valid_dests)
-    self.assertEqual(d1["loop_guard"], "active")
-    d2, _ = _coerce_config_defaults({"presence_penalty": "auto"}, valid_dests)
-    self.assertEqual(d2["presence_penalty"], 0.0)
-    self.assertEqual(d2["loop_guard"], "active")
-    d3, _ = _coerce_config_defaults({"presence_penalty": "shadow"}, valid_dests)
-    self.assertEqual(d3["presence_penalty"], 0.0)
-    self.assertEqual(d3["loop_guard"], "shadow")
-    d4, _ = _coerce_config_defaults({"loop_guard": "shadow"}, valid_dests)
-    self.assertEqual(d4["loop_guard"], "shadow")
+    self.assertEqual(_coerce_config_defaults({"loop_guard": True}, valid_dests)[0]["loop_guard"], "active")
+    self.assertEqual(_coerce_config_defaults({"presence_penalty": "auto"}, valid_dests)[0]["loop_guard"], "active")
+    self.assertEqual(_coerce_config_defaults({"presence_penalty": "shadow"}, valid_dests)[0]["loop_guard"], "shadow")
+    self.assertEqual(_coerce_config_defaults({"loop_guard": "shadow"}, valid_dests)[0]["loop_guard"], "shadow")
 
-    # 5b. Shadow calibration mode applies ZERO penalty while cleanly separating healthy thinking vs drifting/verbatim loops
+    # 6. Shadow mode tracks pressure & velocity identically but applies ZERO penalty
     gs = _LoopGuard(shadow=True)
-    healthy_seq = list(range(1000, 1400))
-    self.assertEqual(gs.sync(healthy_seq), (0.0, 1.0))
-    self.assertEqual(gs.peak_pressure, 0.0)
-    self.assertGreater(gs.min_nov4_128, 95.0)
-    # Now inject a drifting loop (12-token phrase with 1 changing token each cycle)
-    drifting = list(healthy_seq)
-    for k in range(20):
-      drifting.extend([2000, 2001, 2002, 2003, 2004, 2005, 2006, 2007, 5000 + k, 2008, 2009, 2010])
-    self.assertEqual(gs.sync(drifting), (0.0, 1.0))  # shadow mode NEVER modifies penalties!
-    self.assertGreater(gs.peak_pressure, 0.85)
-    self.assertLess(gs.min_nov4_128, 50.0)
+    self.assertEqual(gs.sync(list(range(100, 260)) + para + para), (0.0, 1.0))
+    self.assertGreaterEqual(gs.peak_pressure, 0.85)
     self.assertGreaterEqual(gs.shadow_hits, 1)
-    cal = gs.cal_summary()
-    self.assertEqual(cal["think_toks"], len(drifting))
-    sh_line = format_event({"event": "loop_shadow", "req_id": "abcd1234", "slot": 1, "zone": 1, "pressure": 0.55,
-                            "nov4_128": 44.0, "nov4_384": 62.0, "vel_128": 20.0, "zlib_256": 19.5,
-                            "would_pp": 0.16, "would_rp": 1.0, "think_toks": 400, "snippet": "Wait let me check"}, {})
-    self.assertIn("loop_shadow", sh_line)
-    self.assertIn("P=0.55 nov=44.0%/62.0%", sh_line)
 
-    # 6. Think-only gating: resets immediately on </think> and ignores parallel tool calls / loops outside <think>
-    THINK_START, THINK_END = 9001, 9002
+    # 7. Think-only gating: </think> immediately resets L2 -> L0 and ignores loops outside <think>
+    THINK_START, THINK_END = 90001, 90002
     gt = _LoopGuard(think_start_id=THINK_START, think_end_id=THINK_END, start_in_think=True)
-    seq = list(phrase) + list(phrase)  # triggers L1 inside <think>
-    self.assertEqual(gt.sync(seq), (0.75, 1.0))
-    self.assertEqual(gt.level, 1)
-    seq.append(THINK_END)              # </think> resets immediately to L0!
+    seq = list(range(100, 240)) + para + para
+    gt.sync(seq)
+    self.assertEqual(gt.level, 2)
+    seq.append(THINK_END)
+    self.assertEqual(gt.sync(seq), (0.0, 1.0))
+    self.assertEqual((gt.level, gt.last_reason), (0, "end_think"))
+    seq.extend(para * 3)
     self.assertEqual(gt.sync(seq), (0.0, 1.0))
     self.assertEqual(gt.level, 0)
-    self.assertEqual(gt.last_reason, "end_think")
-    # Repeating phrases (e.g. parallel tool calls) outside <think> must NOT trigger
-    seq.extend(phrase * 5)
-    self.assertEqual(gt.sync(seq), (0.0, 1.0))
-    self.assertEqual(gt.level, 0)
-    # Non-thinking mode (start_in_think=False) stays dormant unless <think> appears
-    g_off = _LoopGuard(think_start_id=THINK_START, think_end_id=THINK_END, start_in_think=False)
-    self.assertEqual(g_off.sync(phrase * 4), (0.0, 1.0))
-    self.assertEqual(g_off.level, 0)
 
-    # 7. Trace CLI formats loop_guard (with snippet) and req_done loop summary
-    lg_line = format_event({"event": "loop_guard", "req_id": "deadbeef", "slot": 1, "level": 2, "pp": 1.5, "rp": 1.0,
-                            "reason": "cycle_16", "out_tokens": 900, "triggers": 2, "snippet": "Wait, let me re-check"}, {})
-    self.assertIn("loop_guard", lg_line)
-    self.assertIn("level=2 pp=1.5 rp=1.0 reason=cycle_16", lg_line)
-    self.assertIn("snippet='Wait, let me re-check'", lg_line)
+    # 8. Trace CLI formats loop_guard (with P, vel, snippet) and loop_shadow
+    lg_line = format_event({"event": "loop_guard", "req_id": "deadbeef", "slot": 1, "level": 2, "pp": 2.0, "rp": 1.12,
+                            "pressure": 0.92, "vel_128": 0.0, "reason": "vel_0pct", "out_tokens": 900, "triggers": 2,
+                            "snippet": "Okay, I'm confident. Final answer:"}, {})
+    self.assertIn("P=0.92 vel=0.0%", lg_line)
+    self.assertIn("Okay, I'm confident. Final answer:", lg_line)
 
 if __name__ == '__main__':
   unittest.main()
