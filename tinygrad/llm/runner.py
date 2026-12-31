@@ -4413,25 +4413,103 @@ class RunnerAdapter:
     if not self.active: return True
     pm = self.runner.page_manager
     if pm is None: return True
-    req_pages = pm.logical_pages_for_tokens(len(req_ids) + 4)
+    req_pages = pm.logical_pages_for_tokens(len(req_ids) + self.decode_page_lookahead)
     res_active = self._reserved_active_pages(exclude_slot=0)
     watermark = max(1, len(self.active))
     avail = pm.num_free_pages + self._reclaimable_free_slot_pages()
     return avail >= req_pages + res_active + watermark
 
+  def _find_peer_cow_match_for_slot0(self, req_ids:list[int], max_len:int) -> tuple[int, int, list[list[memoryview]]|None]:
+    """Finds the longest safe copy-on-write pure-text prefix match across peer slots (1..n_slots-1), both idle and active."""
+    pm = self.runner.page_manager
+    if pm is None or self.n_slots <= 1 or max_len <= 0: return -1, 0, None
+    best_slot, best_n, best_snap = -1, 0, None
+    for s in range(1, self.n_slots):
+      sr = self.runner.slot_runners[s]
+      if sr._cached_media: continue
+      src_tbl = pm.get_block_table(s)
+      if not src_tbl: continue
+      is_active = s in self.active
+      if is_active:
+        src_req = self.active[s]
+        if getattr(src_req, "_live_managed", False) or getattr(src_req, "image_specs", None): continue
+        safe_lim = min(max_len, src_req.n, len(src_tbl) * pm.page_size)
+      else:
+        safe_lim = min(max_len, len(sr._cached_tokens), len(src_tbl) * pm.page_size)
+      if safe_lim <= best_n: continue
+      if sr.recurrent:
+        hwm = max(sr._ring_hwm, self.active[s].n if is_active else len(sr._cached_tokens))
+        if not is_active:
+          cl_cur = len(sr._cached_tokens)
+          if best_n < cl_cur <= safe_lim and req_ids[:cl_cur] == sr._cached_tokens:
+            cp_hit = next((snap for t, m, snap in reversed(sr._checkpoints) if len(t) == cl_cur and m == ()), None)
+            best_slot, best_n, best_snap = s, cl_cur, cp_hit
+        for cp_toks, cp_media, cp_snap in sr._checkpoints:
+          clen = len(cp_toks)
+          if best_n < clen <= safe_lim and cp_media == () and req_ids[:clen] == cp_toks:
+            if not sr.ring or hwm <= sr.ring or hwm - clen <= sr.ring - sr.sw + 1:
+              best_slot, best_n, best_snap = s, clen, cp_snap
+      else:
+        src_toks = self.active[s].history if is_active else sr._cached_tokens
+        lim = min(safe_lim, len(src_toks))
+        lcp = 0
+        while lcp < lim and req_ids[lcp] == src_toks[lcp]: lcp += 1
+        if lcp > best_n: best_slot, best_n, best_snap = s, lcp, None
+    return best_slot, best_n, best_snap
+
   def prepare_slot0_for_media(self, req_ids:list[int], media_spans:tuple[MediaSpan, ...]=()) -> tuple[int, str]:
-    """Prepares slot 0 for a multimodal request: checks VRAM & RamPrefixCache (incl. disk-preloaded system prompts)
-    and ensures KV page capacity so image sessions share the exact same prefix cache as text sessions."""
+    """Prepares slot 0 for a multimodal request: checks slot 0 VRAM, peer slots (zero-copy COW fork for text prefix
+    before the first image), and RamPrefixCache so image turns reuse the full live session KV cache from any slot."""
     sr0 = self.runner.slot_runners[0]
     sr0._flush_mtp_rollback()
     pm = self.runner.page_manager
     vram_n = sr0.get_start_pos(req_ids, media_spans=media_spans)
     limit = max(0, len(req_ids) - 1)
+    first_img_off = min((off for off, *_ in media_spans), default=len(req_ids))
+    peer_lim = min(limit, first_img_off)
+    cow_slot, cow_n, cow_snap = self._find_peer_cow_match_for_slot0(req_ids, peer_lim)
     ram_entry, ram_n = (self.ram_cache.find_longest_match(req_ids, media_spans, max_len=limit, recurrent=sr0.recurrent)
                         if self.ram_cache.enabled and limit > 0 else (None, 0))
-    req_pages = pm.logical_pages_for_tokens(len(req_ids) + 4) if pm is not None else 0
+    req_pages = pm.logical_pages_for_tokens(len(req_ids) + self.decode_page_lookahead) if pm is not None else 0
     res_active = self._reserved_active_pages(exclude_slot=0) if pm is not None else 0
     watermark = (max(1, len(self.active)) if self.active else 0) if pm is not None else 0
+    if cow_slot >= 0 and cow_n > vram_n and cow_n >= ram_n and pm is not None:
+      sr_src = self.runner.slot_runners[cow_slot]
+      if sr0.recurrent and cow_snap is None:
+        sr_src._flush_mtp_rollback()
+        cow_snap = _snapshot_states(sr_src._get_recurrent_states())
+      base_dst = self._slot_rec_states(sr0)
+      mtp_dst = self._slot_mtp_rec_states(sr0)
+      n_base = len(base_dst)
+      mtp_ok = (sr0.mtp is not None and self._slot_mtp_valid[cow_slot] and self._slot_mtp_pos[cow_slot] >= cow_n
+                and (not sr0.recurrent or (cow_snap is not None and len(cow_snap) >= n_base + len(mtp_dst))))
+      src_tbl = list(pm.get_block_table(cow_slot))
+      share_pages = pm.logical_pages_for_tokens(cow_n)
+      tail_toks = cow_n % pm.page_size
+      if sr0._cached_tokens: self._offload_slot_to_ram(0)
+      if len(pm.get_block_table(0)) > 0: pm.free_slot(0)
+      sr0._cached_tokens, sr0._cached_media, sr0._ring_hwm = [], (), 0
+      sr0._checkpoints.clear()
+      # Share peer prefix pages first (0 free pages) so they remain pinned even if eviction reclaims cow_slot.
+      if share_pages > 0: pm.share_prefix_pages(0, src_tbl[:share_pages])
+      needed_extra = max(0, req_pages - share_pages) + (1 if tail_toks > 0 else 0)
+      if needed_extra > 0: self._evict_idle_pages(0, needed_extra + res_active, watermark=watermark)
+      self._slot_mtp_valid[0] = mtp_ok
+      self._slot_mtp_pos[0] = cow_n if mtp_ok else 0
+      if tail_toks > 0: self._ensure_private_tail_page(0, cow_n)
+      if sr0.recurrent and cow_snap is not None:
+        _restore_states(base_dst, cow_snap[:n_base])
+        if mtp_ok and mtp_dst and len(cow_snap) >= n_base + len(mtp_dst):
+          _restore_states(mtp_dst, cow_snap[n_base:n_base + len(mtp_dst)])
+      if (inv := getattr(sr0._sync_slot_bt_fn, "invalidate", None)) is not None: inv()
+      sr0._cached_tokens = list(req_ids[:cow_n])
+      sr0._cached_media = ()
+      sr0._ring_hwm = cow_n
+      if sr0.recurrent: sr0._save_checkpoint(sr0._cached_tokens, ())
+      if self.ram_cache.enabled and len(req_ids) >= cow_n:
+        self.ram_cache.mark_reused(req_ids[:cow_n], ())
+      self.cow_forks += 1
+      return cow_n, "COW"
     if ram_entry is not None and ram_n > vram_n:
       if sr0._cached_tokens: self._offload_slot_to_ram(0)
       if pm is not None:

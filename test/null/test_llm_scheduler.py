@@ -750,5 +750,79 @@ class SchedulerRandomizedOwnershipTest(unittest.TestCase):
     pm.allocate_for_range(1, 0, 65)
     self.assertEqual(len(pm.get_block_table(1)), 2)
 
+  def test_prepare_slot0_for_media_cow_forks_peer_slots(self):
+    """Media request on slot 0 zero-copy COW-forks a longer text prefix from idle or active peer slots (1..n-1)."""
+    from types import SimpleNamespace
+    from tinygrad import Tensor
+    from tinygrad.llm.kv_pool import PageManager
+    from tinygrad.llm.runner import RunnerAdapter, _snapshot_states
+
+    pm = PageManager(num_pages=10, page_size=64, max_pages_per_seq=8)
+    def _mk_sr(slot_idx:int):
+      st = Tensor.full((1, 2, 4), float(slot_idx + 1), device="CPU").realize()
+      sr = SimpleNamespace(
+        _slot_idx=slot_idx, page_manager=pm, max_context=512, recurrent=True, ring=0, sw=0,
+        mtp=None, _kv_cache_specs=[], _mtp_kv_cache_specs=[], _n_mtp_rec_states=0,
+        _cached_tokens=[], _cached_media=(), _checkpoints=[], _ring_hwm=0, _max_checkpoints=6,
+        _mtp_rec_slot=0, _sync_slot_bt_fn=None, _flush_mtp_rollback=lambda: None,
+        _get_recurrent_states=lambda s=st: [s],
+        get_start_pos=lambda toks, media_spans=(): 0,
+      )
+      sr._save_checkpoint = lambda toks, ms=(), _sr=sr: _sr._checkpoints.append((list(toks), ms, _snapshot_states(_sr._get_recurrent_states())))
+      return sr
+
+    srs = [_mk_sr(i) for i in range(4)]
+    fake_runner = SimpleNamespace(
+      n_slots=4, slot_runners=srs, page_manager=pm, max_context=512, max_batch_decode=4,
+      batch_mtp=None, recurrent=True, ram_cache=None, mtp=None, _kv_cache_specs=[],
+    )
+    adapter = RunnerAdapter(fake_runner, ram_cache_bytes=0)
+
+    # Case 1: Idle slot 3 holds 150 tokens (2 full pages + 22-tok tail) with exact checkpoint + distinct recurrent state (4.0)
+    toks_150 = list(range(1000, 1150))
+    pm.allocate_for_range(3, 0, 150)
+    srs[3]._cached_tokens = list(toks_150)
+    srs[3]._ring_hwm = 150
+    srs[3]._save_checkpoint(toks_150[:128])
+    srs[3]._save_checkpoint(toks_150)
+    s3_pages_before = list(pm.get_block_table(3))
+
+    # Media request extends toks_150 with tool output + image at pos 160
+    req_ids = toks_150 + list(range(2000, 2050))
+    n_hit, src = adapter.prepare_slot0_for_media(req_ids, media_spans=((160, 2, 2, "imgsha1"),))
+    self.assertEqual((n_hit, src), (150, "COW"))
+    self.assertEqual(adapter.cow_forks, 1)
+    s0_pages = pm.get_block_table(0)
+    self.assertEqual(s0_pages[:2], s3_pages_before[:2])       # Full pages 0, 1 zero-copy shared!
+    self.assertNotEqual(s0_pages[2], s3_pages_before[2])     # Partial tail page 2 COW-split privately!
+    self.assertEqual(pm.refcount[s0_pages[0]], 2)
+    self.assertEqual(pm.refcount[s0_pages[2]], 1)
+    self.assertEqual(srs[0]._cached_tokens, toks_150)
+    self.assertAlmostEqual(float(srs[0]._get_recurrent_states()[0].numpy().flat[0]), 4.0)
+
+    # Case 2: First-image clamping — if image starts at pos 140, must NOT match slot 3's 150-tok checkpoint; uses 128-tok cp!
+    pm.free_slot(0)
+    srs[0]._cached_tokens, srs[0]._checkpoints = [], []
+    n_hit2, src2 = adapter.prepare_slot0_for_media(req_ids, media_spans=((140, 2, 2, "imgsha2"),))
+    self.assertEqual((n_hit2, src2), (128, "COW"))
+    self.assertEqual(pm.get_block_table(0), s3_pages_before[:2])
+
+    # Case 3: Active peer slot 2 COW fork when slot 3 is cleared
+    pm.free_slot(0); pm.free_slot(3)
+    srs[0]._cached_tokens, srs[0]._checkpoints = [], []
+    srs[3]._cached_tokens, srs[3]._checkpoints = [], []
+    toks_130 = list(range(3000, 3130))
+    pm.allocate_for_range(2, 0, 130)
+    srs[2]._cached_tokens = list(toks_130)
+    srs[2]._ring_hwm = 130
+    srs[2]._save_checkpoint(toks_130)
+    active_req = Request(ids=toks_130, max_tokens=16)
+    active_req.n = 130
+    adapter.free_slots.remove(2)
+    adapter.active[2] = active_req
+    n_hit3, src3 = adapter.prepare_slot0_for_media(toks_130 + list(range(4000, 4030)), media_spans=((140, 2, 2, "imgsha3"),))
+    self.assertEqual((n_hit3, src3), (130, "COW"))
+    self.assertAlmostEqual(float(srs[0]._get_recurrent_states()[0].numpy().flat[0]), 3.0)
+
 if __name__ == "__main__":
   unittest.main()
