@@ -1639,6 +1639,45 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       live.update(req, _format_req_line(req, meta, t1, done=False))
       return am
 
+    def _trace_loop_guard(req:Request, meta:_ParallelReqMeta) -> None:
+      if req.loop_guard_level != meta.last_lg_level:
+        meta.last_lg_level = req.loop_guard_level
+        def _lg_ev(r=req, m=meta):
+          snip = ""
+          if r.loop_guard_hit_tokens:
+            try: snip = self.tok.decode(list(r.loop_guard_hit_tokens))[-120:]
+            except Exception: snip = ""
+          g = getattr(r, "_loop_guard_state", None)
+          d = {"req_id": r.req_id, "slot": m.slot, "level": r.loop_guard_level,
+               "pp": r.loop_guard_pp, "rp": r.loop_guard_rp, "reason": r.loop_guard_reason,
+               "pressure": round(g.pressure, 3) if g is not None else 0.0,
+               "vel_128": round(g.vel_128, 1) if g is not None else 100.0,
+               "think_toks": g.think_tokens if g is not None else 0,
+               "out_tokens": len(r.generated), "triggers": r.loop_guard_triggers}
+          if snip: d["snippet"] = snip
+          return d
+        self.trace.emit_lazy("loop_guard", _lg_ev)
+      if req.loop_guard_mode == "shadow" and req.loop_guard_shadow_zone != meta.last_lg_shadow_zone:
+        meta.last_lg_shadow_zone = req.loop_guard_shadow_zone
+        def _lgs_ev(r=req, m=meta):
+          g = getattr(r, "_loop_guard_state", None)
+          w_pp, w_rp = g.shadow_would_penalties() if g is not None else (0.0, 1.0)
+          snip = ""
+          if g is not None and g.buf:
+            try: snip = self.tok.decode(list(g.buf[-48:]))[-140:]
+            except Exception: snip = ""
+          d = {"req_id": r.req_id, "slot": m.slot, "zone": r.loop_guard_shadow_zone,
+               "think_toks": g.think_tokens if g is not None else 0,
+               "pressure": round(g.pressure, 3) if g is not None else 0.0,
+               "nov4_128": round(g.nov4_128, 1) if g is not None else 100.0,
+               "nov4_384": round(g.nov4_384, 1) if g is not None else 100.0,
+               "vel_128": round(g.vel_128, 1) if g is not None else 100.0,
+               "zlib_256": round(g.zlib_256, 1) if g is not None else 100.0,
+               "would_pp": w_pp, "would_rp": w_rp, "out_tokens": len(r.generated)}
+          if snip: d["snippet"] = snip
+          return d
+        self.trace.emit_lazy("loop_shadow", _lgs_ev)
+
     def _step_media_burst(am:_ActiveMedia, max_toks:int, max_s:float, restore_after:bool) -> _ActiveMedia|None:
       if am.req.disconnected():
         _finish_media(am)
@@ -1673,6 +1712,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       if live.tty and now - am.meta.last_live_t >= 0.25:
         am.meta.last_live_t = now
         live.update(am.req, _format_req_line(am.req, am.meta, now, done=False))
+      _trace_loop_guard(am.req, am.meta)
       _trace_progress(am.req, am.meta, now)
       return am
 
@@ -1703,43 +1743,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
             req.predicted_ms = (now - meta.pt) * 1e3
             if not meta.tg_hist or req.predicted_n > meta.tg_hist[-1][1]:
               meta.tg_hist.append((now, req.predicted_n))
-        if req.loop_guard_level != meta.last_lg_level:
-          meta.last_lg_level = req.loop_guard_level
-          def _lg_ev(r=req, m=meta):
-            snip = ""
-            if r.loop_guard_hit_tokens:
-              try: snip = self.tok.decode(list(r.loop_guard_hit_tokens))[-120:]
-              except Exception: snip = ""
-            g = getattr(r, "_loop_guard_state", None)
-            d = {"req_id": r.req_id, "slot": m.slot, "level": r.loop_guard_level,
-                 "pp": r.loop_guard_pp, "rp": r.loop_guard_rp, "reason": r.loop_guard_reason,
-                 "pressure": round(g.pressure, 3) if g is not None else 0.0,
-                 "vel_128": round(g.vel_128, 1) if g is not None else 100.0,
-                 "think_toks": g.think_tokens if g is not None else 0,
-                 "out_tokens": len(r.generated), "triggers": r.loop_guard_triggers}
-            if snip: d["snippet"] = snip
-            return d
-          self.trace.emit_lazy("loop_guard", _lg_ev)
-        if req.loop_guard_mode == "shadow" and req.loop_guard_shadow_zone != meta.last_lg_shadow_zone:
-          meta.last_lg_shadow_zone = req.loop_guard_shadow_zone
-          def _lgs_ev(r=req, m=meta):
-            g = getattr(r, "_loop_guard_state", None)
-            w_pp, w_rp = g.shadow_would_penalties() if g is not None else (0.0, 1.0)
-            snip = ""
-            if g is not None and g.buf:
-              try: snip = self.tok.decode(list(g.buf[-48:]))[-140:]
-              except Exception: snip = ""
-            d = {"req_id": r.req_id, "slot": m.slot, "zone": r.loop_guard_shadow_zone,
-                 "think_toks": g.think_tokens if g is not None else 0,
-                 "pressure": round(g.pressure, 3) if g is not None else 0.0,
-                 "nov4_128": round(g.nov4_128, 1) if g is not None else 100.0,
-                 "nov4_384": round(g.nov4_384, 1) if g is not None else 100.0,
-                 "vel_128": round(g.vel_128, 1) if g is not None else 100.0,
-                 "zlib_256": round(g.zlib_256, 1) if g is not None else 100.0,
-                 "would_pp": w_pp, "would_rp": w_rp, "out_tokens": len(r.generated)}
-            if snip: d["snippet"] = snip
-            return d
-          self.trace.emit_lazy("loop_shadow", _lgs_ev)
+        _trace_loop_guard(req, meta)
         if not req.done and meta.slot is not None: busy.add(meta.slot)
         if not req.done and meta.stop_dec is not None and len(req.generated) > meta.stop_checked:
           for tid in req.generated[meta.stop_checked:]:
@@ -1894,6 +1898,16 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       if isinstance(ms, dict) and ms.get("drafts", 0) > 0:
         req.draft_n, req.draft_n_accepted, req.draft_steps = int(ms["drafts"]), int(ms.get("accepted", 0)), int(ms.get("steps", 0))
         if ms.get("last_depth"): req.mtp_depth = int(ms["last_depth"])
+      lg = getattr(stats_src, "_last_loop_guard", None)
+      if lg is not None:
+        req._loop_guard_state = lg
+        req.loop_guard_level = lg.level
+        req.loop_guard_triggers = lg.triggers
+        req.loop_guard_max_level = lg.max_level
+        req.loop_guard_pp, req.loop_guard_rp = lg.pressure_penalties()
+        req.loop_guard_reason = lg.last_reason
+        req.loop_guard_hit_tokens = lg.last_hit_tokens
+        req.loop_guard_shadow_zone = lg.shadow_zone
     gen_kwargs: dict[str, typing.Any] = {"temperature": req.temperature, "top_k": req.top_k, "top_p": req.top_p,
                                          "min_p": req.min_p, "presence_penalty": req.presence_penalty,
                                          "repetition_penalty": req.repetition_penalty, "loop_guard": req.loop_guard_mode,
