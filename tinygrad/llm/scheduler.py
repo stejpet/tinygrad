@@ -292,7 +292,8 @@ class Scheduler:
     rows = [r for r in decode_rows if not r.done] if do_decode else []
     decode_count = 0
     if rows and cap_fn is not None:
-      pre_d = cap_fn(rows, {r: r.n + 4 for r in rows}, [*self.decoding, *self.filling])
+      la = max(4, int(getattr(self.adapter, "decode_page_lookahead", 6)))
+      pre_d = cap_fn(rows, {r: r.n + la for r in rows}, [*self.decoding, *self.filling])
       if pre_d:
         _apply_preemptions(pre_d, rows)
         changed = True
