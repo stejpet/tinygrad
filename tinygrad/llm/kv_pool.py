@@ -260,6 +260,7 @@ class RamPrefixEntry:
   persisted: bool = False
   mtp_kv_blobs: list[list[memoryview]] = field(default_factory=list)
   mtp_rec_blobs: list[list[memoryview]] = field(default_factory=list)
+  kv_codec: dict[str, Any]|None = None
 
 
 class _CorruptCacheFile(Exception):
@@ -511,6 +512,7 @@ class DiskPrefixStore:
           persisted=True,
           mtp_kv_blobs=mtp_kv_blobs,
           mtp_rec_blobs=mtp_rec_blobs,
+          kv_codec=meta.get("kv_codec"),
         )
         return "loaded", entry
     except _CorruptCacheFile as e:
@@ -607,6 +609,7 @@ class DiskPrefixStore:
       "rec_shapes": rec_shapes,
       **({"mtp_kv_shapes": mkv_shapes} if mkv_shapes else {}),
       **({"mtp_rec_shapes": mrec_shapes} if mrec_shapes else {}),
+      **({"kv_codec": entry.kv_codec} if entry.kv_codec is not None else {}),
       "data_bytes": data_bytes,
       "data_sha256": h.hexdigest(),
       "last_used": time.time(),

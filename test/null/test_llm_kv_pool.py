@@ -335,5 +335,74 @@ class TestPagedQSAParityAndELF(unittest.TestCase):
         self.assertEqual(len(flat_ops), 0, f"{name} emitted flat ops: {flat_ops[:4]}")
 
 
+
+class TestKvVideoCompression(unittest.TestCase):
+  def test_parse_kv_compress_and_nv12_pack_roundtrip(self):
+    import numpy as np
+    from tinygrad.llm.kv_video import parse_kv_compress, _pack_chunks_nv12, _unpack_nv12_chunks
+    self.assertEqual(parse_kv_compress(None), ("", 0))
+    self.assertEqual(parse_kv_compress("off"), ("", 0))
+    self.assertEqual(parse_kv_compress("hevc"), ("hevc_vaapi", 26))
+    self.assertEqual(parse_kv_compress("hevc:30"), ("hevc_vaapi", 30))
+    self.assertEqual(parse_kv_compress("h264:24"), ("h264_vaapi", 24))
+    self.assertEqual(parse_kv_compress("hevc_cpu:28"), ("hevc_cpu", 28))
+    with self.assertRaises(ValueError): parse_kv_compress("hevc:99")
+    with self.assertRaises(ValueError): parse_kv_compress("vp9:20")
+
+    rng = np.random.default_rng(123)
+    chunks = rng.integers(1, 255, size=(18, 512, 256), dtype=np.uint8)
+    packed = _pack_chunks_nv12(chunks, 512)
+    unpacked = _unpack_nv12_chunks(packed, 3, 512)
+    self.assertTrue(np.array_equal(chunks, unpacked))
+
+  def test_compress_decompress_and_disk_persistence(self):
+    import shutil, tempfile, numpy as np
+    from tinygrad.llm.kv_pool import DiskPrefixStore, RamPrefixCache, RamPrefixEntry
+    from tinygrad.llm.kv_video import compress_kv_blobs, decompress_kv_blobs
+    if shutil.which("ffmpeg") is None:
+      self.skipTest("ffmpeg not installed")
+
+    # Build correlated int8 KV blobs (2 layers x 4 planes x 1024 tokens x 256 dim = 2.1 MB) + 1 untouched FP16 blob
+    n_pages, page_size = 16, 64  # 1024 rows/plane
+    rng = np.random.default_rng(7)
+    def _corr_kv():
+      x = rng.normal(0, 35, size=(4, n_pages * page_size, 256)).astype(np.float32)
+      # AR(1) token smoothness (r ~ 0.7) matching real Qwen4 Q8 KV
+      for t in range(1, x.shape[1]): x[:, t] = 0.7 * x[:, t - 1] + 0.714 * x[:, t]
+      return np.clip(np.round(x), -127, 127).astype(np.int8)
+    b0, b1 = _corr_kv(), _corr_kv()
+    fp16_scales = rng.normal(0, 1, size=(4, n_pages * page_size, 8)).astype(np.float16).tobytes()
+    kv_blobs = [[memoryview(bytearray(b0.tobytes()))], [memoryview(bytearray(b1.tobytes()))], [memoryview(bytearray(fp16_scales))]]
+
+    comp_blobs, codec, raw_b, comp_b, enc_ms = compress_kv_blobs(
+      kv_blobs, [0, 1], n_pages=n_pages, page_size=page_size, mode="hevc_cpu", qp=26, min_bytes=1024 * 1024)
+    self.assertIsNotNone(codec)
+    self.assertEqual(raw_b, b0.nbytes + b1.nbytes)
+    self.assertLess(comp_b, raw_b * 0.75)
+    self.assertEqual(comp_blobs[1], [])
+    self.assertEqual(bytes(comp_blobs[2][0]), fp16_scales)  # FP16 blob untouched!
+
+    # Persist compressed entry via DiskPrefixStore and reload across restart
+    with tempfile.TemporaryDirectory() as td:
+      store = DiskPrefixStore(td, "fp_test_hevc", max_bytes=64 * 1024 * 1024, min_hits=1, min_tokens=64)
+      entry = RamPrefixEntry(tokens=tuple(range(1024)), media_spans=(), n_pages=n_pages,
+                             kv_blobs=comp_blobs, rec_blobs=[], nbytes=comp_b + len(fp16_scales),
+                             pinned=True, hits=2, kv_codec=codec)
+      self.assertTrue(store._write_entry_sync(store.entry_key(entry.tokens), entry))
+      ram2 = RamPrefixCache(max_bytes=64 * 1024 * 1024, disk_store=store)
+      loaded, matching, _, _ = store.preload_into(ram2)
+      self.assertEqual((loaded, matching), (1, 1))
+      reloaded, hit_n = ram2.find_longest_match(list(range(1024)))
+      self.assertIsNotNone(reloaded)
+      self.assertEqual(hit_n, 1024)
+      self.assertIsNotNone(reloaded.kv_codec)
+      restored_blobs, dec_ms = decompress_kv_blobs(reloaded.kv_blobs, reloaded.kv_codec)
+      self.assertEqual(bytes(restored_blobs[2][0]), fp16_scales)
+      r0 = np.frombuffer(restored_blobs[0][0], dtype=np.int8).reshape(b0.shape)
+      r1 = np.frombuffer(restored_blobs[1][0], dtype=np.int8).reshape(b1.shape)
+      rmse = float(np.sqrt(0.5 * (np.mean((r0.astype(np.float32) - b0.astype(np.float32))**2) +
+                                  np.mean((r1.astype(np.float32) - b1.astype(np.float32))**2))))
+      self.assertLess(rmse, 6.0)
+
 if __name__ == "__main__":
   unittest.main()

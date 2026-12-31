@@ -13,6 +13,7 @@ from tinygrad.nn.state import get_state_dict
 from tinygrad.uop.ops import Ops
 from tinygrad.llm.kv_pool import (DiskPrefixStore, KVCacheSliceSpec, PageManager, RamPrefixCache, RamPrefixEntry,
                                     coalesce_page_runs, compute_disk_cache_fingerprint)
+from tinygrad.llm.kv_video import compress_kv_blobs, decompress_kv_blobs, parse_kv_compress
 from tinygrad.llm.scheduler import Request as SchedulerRequest, StepResult
 
 PIPE_OVERLAP = ContextVar("PIPE_OVERLAP", 1)
@@ -3439,7 +3440,7 @@ class RunnerAdapter:
                disk_cache_ttl_days:float=14.0, disk_cache_min_hits:int|None=None,
                disk_cache_min_tokens:int|None=None, disk_cache_all:bool|None=None,
                model_path:str|os.PathLike[str]|None=None, lora_specs:Sequence[Any]|None=None,
-               reserve_slot0_for_media:bool=False):
+               reserve_slot0_for_media:bool=False, kv_compress:str|None=None):
     self.runner = runner
     self.n_slots = runner.n_slots
     self.reserve_slot0_for_media: bool = bool(reserve_slot0_for_media and runner.n_slots > 1)
@@ -3460,6 +3461,14 @@ class RunnerAdapter:
     self.mtp_slot_swaps: int = 0
     self.preemptions: int = 0
     self.cow_forks: int = 0
+    kvc_raw = os.environ.get("KV_COMPRESS", "") if kv_compress is None else kv_compress
+    self._kv_compress_mode, self._kv_compress_qp = parse_kv_compress(kvc_raw)
+    self.kv_video_raw_bytes: int = 0
+    self.kv_video_comp_bytes: int = 0
+    self.kv_video_enc_calls: int = 0
+    self.kv_video_enc_ms: float = 0.0
+    self.kv_video_dec_calls: int = 0
+    self.kv_video_dec_ms: float = 0.0
     self.mtp_rearms: int = 0
     mtp_adaptive = bool(MTP_ADAPTIVE.value) and not bool(getenv("MTP_FIXED", 0))
     self._batch2_mtp_ctrl: _JointAdaptiveMTP|None = (
@@ -3494,7 +3503,18 @@ class RunnerAdapter:
   def ram_cache_hits(self) -> int: return self.ram_cache.hits
   @property
   def ram_cache_saves(self) -> int: return self.ram_cache.saves
-  def ram_cache_stats(self) -> dict[str, int]: return self.ram_cache.stats()
+  def ram_cache_stats(self) -> dict[str, Any]:
+    st: dict[str, Any] = dict(self.ram_cache.stats())
+    if self._kv_compress_mode or self.kv_video_dec_calls > 0:
+      st["kv_compress"] = f"{self._kv_compress_mode}:qp{self._kv_compress_qp}" if self._kv_compress_mode else "off"
+      st["kv_video_raw_bytes"] = self.kv_video_raw_bytes
+      st["kv_video_comp_bytes"] = self.kv_video_comp_bytes
+      st["kv_video_ratio"] = round(self.kv_video_raw_bytes / self.kv_video_comp_bytes, 2) if self.kv_video_comp_bytes > 0 else 0.0
+      st["kv_video_enc_calls"] = self.kv_video_enc_calls
+      st["kv_video_enc_ms"] = round(self.kv_video_enc_ms, 1)
+      st["kv_video_dec_calls"] = self.kv_video_dec_calls
+      st["kv_video_dec_ms"] = round(self.kv_video_dec_ms, 1)
+    return st
 
   def _slot_kv_specs(self, sr:LLMRunner) -> list[KVCacheSliceSpec]:
     if sr._kv_cache_specs: return sr._kv_cache_specs
@@ -3546,11 +3566,12 @@ class RunnerAdapter:
     if mtp_kv_specs or mtp_rec_states:
       est_bytes += _estimate_ram_entry_bytes(mtp_kv_specs, mtp_rec_states, n_tokens=n_toks, n_pages=len(pages))
     if est_bytes <= 0: return False
-    if est_bytes > self.ram_cache.max_bytes:
+    max_raw_est = int(self.ram_cache.max_bytes * 2.5) if self._kv_compress_mode else self.ram_cache.max_bytes
+    if est_bytes > max_raw_est:
       self.ram_cache.skipped_oversize += 1
       return False
-    # Evict LRU entries BEFORE allocating host bytearrays so peak RAM stays <= max_bytes.
-    if not self.ram_cache.evict_for(est_bytes, allow_pinned=pinned): return False
+    # Evict LRU entries BEFORE allocating host bytearrays when uncompressed so peak RAM stays <= max_bytes.
+    if not self._kv_compress_mode and not self.ram_cache.evict_for(est_bytes, allow_pinned=pinned): return False
     kv_blobs, kv_bytes = _read_kv_slices(kv_specs, n_tokens=n_toks, pages=pages)
     mtp_kv_blobs, mtp_kv_bytes = (_read_kv_slices(mtp_kv_specs, n_tokens=n_toks, pages=pages) if mtp_kv_specs else ([], 0))
     rec_blobs: list[list[memoryview]] = []
@@ -3576,10 +3597,34 @@ class RunnerAdapter:
         mtp_rec_blobs = snapped[len(rec_states):]
       rec_bytes = sum(mv.nbytes for row in rec_blobs for mv in row)
       mtp_rec_bytes = sum(mv.nbytes for row in mtp_rec_blobs for mv in row)
+    kv_codec: dict[str, Any]|None = None
+    if self._kv_compress_mode and kv_specs and kv_blobs and pm is not None and len(pages) > 0:
+      int8_idxs = [i for i, sp in enumerate(kv_specs) if sp.tensor.dtype == dtypes.int8]
+      if int8_idxs:
+        # Quiesce all KFD GPU queues before invoking hardware VCE/VA-API video encode.
+        _sync_devices([*(s.tensor for s in kv_specs), *rec_states])
+        try:
+          kv_blobs, kv_codec, raw_b, comp_b, enc_ms = compress_kv_blobs(
+            kv_blobs, int8_idxs, n_pages=len(pages), page_size=pm.page_size,
+            mode=self._kv_compress_mode, qp=self._kv_compress_qp)
+          if kv_codec is not None:
+            kv_bytes = kv_bytes - raw_b + comp_b
+            self.kv_video_raw_bytes += raw_b
+            self.kv_video_comp_bytes += comp_b
+            self.kv_video_enc_calls += 1
+            self.kv_video_enc_ms += enc_ms
+        except Exception as e:
+          sys.stderr.write(f"warning: kv_compress ({self._kv_compress_mode}) failed, storing uncompressed: {e}\n")
+          kv_codec = None
+    final_bytes = kv_bytes + rec_bytes + mtp_kv_bytes + mtp_rec_bytes
+    if final_bytes > self.ram_cache.max_bytes:
+      self.ram_cache.skipped_oversize += 1
+      return False
+    if self._kv_compress_mode and not self.ram_cache.evict_for(final_bytes, allow_pinned=pinned): return False
     entry = RamPrefixEntry(tokens=tok_t, media_spans=m_pref, n_pages=len(pages),
                            kv_blobs=kv_blobs, rec_blobs=rec_blobs,
-                           nbytes=kv_bytes + rec_bytes + mtp_kv_bytes + mtp_rec_bytes, pinned=pinned,
-                           mtp_kv_blobs=mtp_kv_blobs, mtp_rec_blobs=mtp_rec_blobs)
+                           nbytes=final_bytes, pinned=pinned,
+                           mtp_kv_blobs=mtp_kv_blobs, mtp_rec_blobs=mtp_rec_blobs, kv_codec=kv_codec)
     return self.ram_cache.put(entry)
 
   def _offload_slot_to_ram(self, slot:int) -> bool:
@@ -3600,9 +3645,14 @@ class RunnerAdapter:
     all_ts = [*(s.tensor for s in kv_specs), *rec_states,
               *(s.tensor for s in (mtp_kv_specs if can_mtp else ())), *(mtp_rec_states if can_mtp else ())]
     if all_ts: _sync_devices(all_ts)
+    kv_blobs_to_write = entry.kv_blobs
+    if entry.kv_codec is not None and kv_specs and entry.kv_blobs:
+      kv_blobs_to_write, dec_ms = decompress_kv_blobs(entry.kv_blobs, entry.kv_codec)
+      self.kv_video_dec_calls += 1
+      self.kv_video_dec_ms += dec_ms
     by_dev: dict[Any, list[tuple[Buffer, int, memoryview, int]]] = {}
-    if kv_specs and entry.kv_blobs:
-      _write_kv_slices(kv_specs, entry.kv_blobs, entry_tokens=len(entry.tokens), entry_pages=entry.n_pages,
+    if kv_specs and kv_blobs_to_write:
+      _write_kv_slices(kv_specs, kv_blobs_to_write, entry_tokens=len(entry.tokens), entry_pages=entry.n_pages,
                        restore_tokens=restore_n, dst_pages=dst_pages, by_dev=by_dev, sync=False)
     if rec_states and entry.rec_blobs:
       _restore_states(rec_states, entry.rec_blobs, by_dev=by_dev)

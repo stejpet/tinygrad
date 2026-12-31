@@ -1150,7 +1150,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
                mmproj:Qwen3VLVisionEncoder|None=None, image_pad_id:int|None=None, cache_ram_mb:int|None=None,
                cache_dir:str|os.PathLike[str]|None=None, cache_disk_mb:int=4096, cache_disk_ttl_days:float=14.0,
                model_path:str|os.PathLike[str]|None=None, lora_specs:typing.Sequence[typing.Any]|None=None,
-               trace_sock:str|os.PathLike[str]|None=None):
+               trace_sock:str|os.PathLike[str]|None=None, kv_compress:str|None=None):
     self.model, self.model_name, self.tok, self.template = model, model_name, tok, template
     self.default_temp, self.default_top_p, self.default_top_k, self.default_min_p = default_temp, default_top_p, default_top_k, default_min_p
     self.default_presence_penalty, self.default_repetition_penalty = default_presence_penalty, default_repetition_penalty
@@ -1190,6 +1190,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     else:
       ram_mb = max(0, int(cache_ram_mb))
     self.cache_ram_bytes: int = ram_mb * 1024 * 1024
+    self.kv_compress: str|None = kv_compress
     self._adapter: typing.Any = None
     self._slot_busy = [False] * self.n_slots
     self.waiting: queue.Queue[Request|None] = queue.Queue()
@@ -1203,7 +1204,9 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       pm = gen_m.page_manager
       kv_tag = f"{pm.num_pages * pm.page_size:,} paged" if pm is not None else f"{gen_m.max_context:,}"
       sum_parts.append(f"ctx: {kv_tag}")
-      if self.cache_ram_bytes > 0: sum_parts.append(f"ram cache: {self.cache_ram_bytes // (1024 * 1024)} MB")
+      if self.cache_ram_bytes > 0:
+        kvc_tag = f" ({self.kv_compress})" if self.kv_compress and self.kv_compress.lower() not in ("off", "0", "false", "none") else ""
+        sum_parts.append(f"ram cache: {self.cache_ram_bytes // (1024 * 1024)} MB{kvc_tag}")
       if self.mmproj is not None: sum_parts.append(f"mmproj: {self.mmproj.device}")
       stderr_log(f"*** {'  |  '.join(sum_parts)}\n")
       if self.lora_specs:
@@ -1232,7 +1235,8 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
                                   disk_cache_dir=self.cache_dir, disk_cache_bytes=self.cache_disk_bytes,
                                   disk_cache_ttl_days=self.cache_disk_ttl_days,
                                   model_path=self.model_path, lora_specs=self.lora_specs,
-                                  reserve_slot0_for_media=(self.mmproj is not None)))
+                                  reserve_slot0_for_media=(self.mmproj is not None),
+                                  kv_compress=self.kv_compress))
     self._adapter = adapter
     if getattr(adapter, "disk_store", None) is not None and getattr(adapter, "disk_preload_summary", None) is not None:
       loaded, matching, loaded_bytes, pruned = adapter.disk_preload_summary

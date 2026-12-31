@@ -651,6 +651,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
   parser.add_argument("--chat_template_kwargs", default=None, help="JSON object of extra kwargs passed to chat template.render()")
   parser.add_argument("--reasoning_effort", default=None, help="Default reasoning_effort passed to chat template (e.g. xhigh, high, low, off)")
   parser.add_argument("--kv_quant", choices=("f16", "q8_0"), default=None, help="KV cache quantization (f16 or q8_0; overrides KV_Q8)")
+  parser.add_argument("--kv_compress", "--kv-compress", dest="kv_compress", default=None, metavar="MODE[:QP]",
+                      help="Video-codec KV prefix cache compression (off, hevc[:26], h264[:26], hevc_cpu[:26]; overrides KV_COMPRESS)")
   parser.add_argument("--lora", action="append", default=None, metavar="PATH[:SCALE]",
                       help="LoRA adapter GGUF file or PEFT dir, optionally with :scale (repeatable or comma-separated)")
   parser.add_argument("--parallel", "-np", type=int, default=1,
@@ -839,7 +841,7 @@ def main():
                     n_slots=args.parallel, mmproj=mmproj, cache_ram_mb=args.cache_ram,
                     cache_dir=args.cache_dir, cache_disk_mb=args.cache_disk_mb,
                     cache_disk_ttl_days=args.cache_disk_ttl_days, model_path=str(path), lora_specs=loras,
-                    trace_sock=tsock)
+                    trace_sock=tsock, kv_compress=args.kv_compress)
     signal.signal(signal.SIGTERM, lambda *_: srv.shutdown())
     try:
       srv.serve_forever()
