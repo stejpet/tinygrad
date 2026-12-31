@@ -1897,6 +1897,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       ms = getattr(stats_src, "mtp_stats", None)
       if isinstance(ms, dict) and ms.get("drafts", 0) > 0:
         req.draft_n, req.draft_n_accepted, req.draft_steps = int(ms["drafts"]), int(ms.get("accepted", 0)), int(ms.get("steps", 0))
+        if ms.get("last_depth"): req.mtp_depth = int(ms["last_depth"])
     gen_kwargs: dict[str, typing.Any] = {"temperature": req.temperature, "top_k": req.top_k, "top_p": req.top_p,
                                          "min_p": req.min_p, "presence_penalty": req.presence_penalty,
                                          "repetition_penalty": req.repetition_penalty, "loop_guard": req.loop_guard_mode,
