@@ -3183,6 +3183,7 @@ class LLMRunner:
           self.mtp_stats["accepted"] += n_acc
           self.mtp_stats["tokens"] += len(step)
           self.mtp_stats[f"depth{depth}"] = self.mtp_stats.get(f"depth{depth}", 0) + 1
+          self.mtp_stats["last_depth"] = depth
           if full_v: self.mtp_stats["full_vocab_steps"] = self.mtp_stats.get("full_vocab_steps", 0) + 1
           if mtp_vocab_win is not None: mtp_vocab_win.observe(step)
           # Save accepted drafts for next step's blk.40 KV catch-up
