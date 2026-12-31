@@ -3618,15 +3618,31 @@ class RunnerAdapter:
         except Exception as e:
           sys.stderr.write(f"warning: kv_compress ({self._kv_compress_mode}) failed, storing uncompressed: {e}\n")
           kv_codec = None
-    final_bytes = kv_bytes + rec_bytes + mtp_kv_bytes + mtp_rec_bytes
+    extra_cps: list[tuple[int, tuple[Any, ...], list[list[memoryview]]]] = []
+    cp_bytes = 0
+    if sr.recurrent and rec_states and sr._checkpoints and not pinned:
+      n_base_rec = len(rec_states)
+      for cp_toks, cp_media, cp_snap in sr._checkpoints:
+        clen = len(cp_toks)
+        if 0 < clen < n_toks and len(cp_snap) >= n_base_rec and tuple(cp_toks) == tok_t[:clen] and cp_media == _media_in_prefix(m_pref, clen):
+          base_cp = cp_snap[:n_base_rec]
+          extra_cps.append((clen, cp_media, base_cp))
+          cp_bytes += sum(mv.nbytes for row in base_cp for mv in row)
+      extra_cps.sort(key=lambda x: x[0])
+    final_bytes = kv_bytes + rec_bytes + cp_bytes + mtp_kv_bytes + mtp_rec_bytes
     if final_bytes > self.ram_cache.max_bytes:
-      self.ram_cache.skipped_oversize += 1
-      return False
+      # Drop extra intermediate checkpoints first if they alone pushed us over max_bytes.
+      if extra_cps and (final_bytes - cp_bytes) <= self.ram_cache.max_bytes:
+        extra_cps, cp_bytes, final_bytes = [], 0, final_bytes - cp_bytes
+      else:
+        self.ram_cache.skipped_oversize += 1
+        return False
     if self._kv_compress_mode and not self.ram_cache.evict_for(final_bytes, allow_pinned=pinned): return False
     entry = RamPrefixEntry(tokens=tok_t, media_spans=m_pref, n_pages=len(pages),
                            kv_blobs=kv_blobs, rec_blobs=rec_blobs,
                            nbytes=final_bytes, pinned=pinned,
-                           mtp_kv_blobs=mtp_kv_blobs, mtp_rec_blobs=mtp_rec_blobs, kv_codec=kv_codec)
+                           mtp_kv_blobs=mtp_kv_blobs, mtp_rec_blobs=mtp_rec_blobs,
+                           kv_codec=kv_codec, rec_checkpoints=extra_cps)
     return self.ram_cache.put(entry)
 
   def _offload_slot_to_ram(self, slot:int) -> bool:
@@ -3656,8 +3672,12 @@ class RunnerAdapter:
     if kv_specs and kv_blobs_to_write:
       _write_kv_slices(kv_specs, kv_blobs_to_write, entry_tokens=len(entry.tokens), entry_pages=entry.n_pages,
                        restore_tokens=restore_n, dst_pages=dst_pages, by_dev=by_dev, sync=False)
-    if rec_states and entry.rec_blobs:
-      _restore_states(rec_states, entry.rec_blobs, by_dev=by_dev)
+    if rec_states:
+      rec_to_restore = entry.rec_blobs
+      if restore_n < len(entry.tokens) and entry.rec_checkpoints:
+        rec_to_restore = next((snap for clen, _, snap in entry.rec_checkpoints if clen == restore_n), entry.rec_blobs)
+      if rec_to_restore:
+        _restore_states(rec_states, rec_to_restore, by_dev=by_dev)
     if can_mtp:
       if mtp_kv_specs and entry.mtp_kv_blobs:
         _write_kv_slices(mtp_kv_specs, entry.mtp_kv_blobs, entry_tokens=len(entry.tokens), entry_pages=entry.n_pages,
@@ -3666,6 +3686,9 @@ class RunnerAdapter:
         _restore_states(mtp_rec_states, entry.mtp_rec_blobs, by_dev=by_dev)
     if by_dev: _run_batch_copy_host(by_dev, to_device=True)
     if all_ts: _sync_devices(all_ts)
+    if sr.recurrent and sr._max_checkpoints > 0 and entry.rec_checkpoints:
+      restored_cps = [(list(entry.tokens[:clen]), cm, snap) for clen, cm, snap in entry.rec_checkpoints if clen < restore_n]
+      if restored_cps: sr._checkpoints = restored_cps[-(max(1, sr._max_checkpoints - 1)):]
     if self.runner.page_manager is not None and sr._sync_slot_bt_fn is not None:
       if (inv := getattr(sr._sync_slot_bt_fn, "invalidate", None)) is not None: inv()
       sr._sync_slot_bt_fn(slot, dst_pages)

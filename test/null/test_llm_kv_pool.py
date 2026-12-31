@@ -404,5 +404,39 @@ class TestKvVideoCompression(unittest.TestCase):
                                   np.mean((r1.astype(np.float32) - b1.astype(np.float32))**2))))
       self.assertLess(rmse, 6.0)
 
+  def test_ram_cache_put_preserves_kv_codec_and_multi_checkpoint_rewind(self):
+    from tinygrad.llm.kv_pool import RamPrefixCache, RamPrefixEntry
+    ram = RamPrefixCache(max_bytes=64 * 1024 * 1024)
+    cp1_snap = [[memoryview(b"cp1_state")]]
+    cp2_snap = [[memoryview(b"cp2_state")]]
+    tip_snap = [[memoryview(b"tip_state")]]
+    codec = {"v": 1, "mode": "hevc_vaapi", "qp": 26}
+    toks = tuple(range(1000, 1200))  # 200 tokens
+    # Brand-new entry starts with hits=0 -> put() bumps hits=1 via dataclasses.replace and MUST preserve kv_codec & rec_checkpoints!
+    e = RamPrefixEntry(tokens=toks, media_spans=(), n_pages=4,
+                       kv_blobs=[[memoryview(b"hevc_stream")]], rec_blobs=tip_snap, nbytes=1024,
+                       hits=0, kv_codec=codec, rec_checkpoints=[(64, (), cp1_snap), (150, (), cp2_snap)])
+    self.assertTrue(ram.put(e))
+
+    # 1. Exact tip match (len >= 200) -> returns full 200 and preserves kv_codec!
+    hit, n = ram.find_longest_match(list(toks) + [9999], recurrent=True)
+    self.assertIsNotNone(hit)
+    self.assertEqual(n, 200)
+    self.assertEqual(hit.kv_codec, codec)
+
+    # 2. Diverges at token 160 (<think> stripped on user turn!) -> rewinds to intermediate checkpoint 150!
+    diverged = list(toks[:160]) + [8888, 8889, 8890]
+    hit2, n2 = ram.find_longest_match(diverged, recurrent=True)
+    self.assertIsNotNone(hit2)
+    self.assertEqual(n2, 150)
+    self.assertEqual(hit2.kv_codec, codec)
+    self.assertEqual(next(s for cl, _, s in hit2.rec_checkpoints if cl == n2), cp2_snap)
+
+    # 3. Diverges at token 100 -> rewinds to earlier checkpoint 64!
+    diverged2 = list(toks[:100]) + [7777]
+    hit3, n3 = ram.find_longest_match(diverged2, recurrent=True)
+    self.assertIsNotNone(hit3)
+    self.assertEqual(n3, 64)
+
 if __name__ == "__main__":
   unittest.main()

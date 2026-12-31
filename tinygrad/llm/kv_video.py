@@ -47,12 +47,13 @@ def detect_vaapi_devices() -> list[str]:
   _VAAPI_DEVS_CACHE = ok
   return list(ok)
 
-def _pack_chunks_nv12(chunks:np.ndarray, chunk_h:int) -> bytes:
-  """Packs `(6*N, chunk_h, 256)` uint8 chunks into `N` full NV12 `(chunk_h, 1024)` frames (Y+U+V = 100% utilized)."""
+def _pack_chunks_nv12(chunks:np.ndarray, chunk_h:int, *, xor_sign:bool=False) -> bytes:
+  """Packs `(6*N, chunk_h, 256)` uint8/int8 chunks into `N` full NV12 `(chunk_h, 1024)` frames (Y+U+V = 100% utilized)."""
   N = len(chunks) // 6
   if N <= 0: return b""
   # Y: (N, 4, chunk_h, 256) -> transpose(0, 2, 1, 3) -> (N, chunk_h, 1024)
-  ch = chunks[:N * 6].reshape(N, 6, chunk_h, 256)
+  ch = chunks[:N * 6].view(np.uint8).reshape(N, 6, chunk_h, 256)
+  if xor_sign: ch = np.bitwise_xor(ch, np.uint8(0x80))
   y = np.ascontiguousarray(ch[:, :4].transpose(0, 2, 1, 3).reshape(N, chunk_h, 1024))
   # U, V: each gets 1 chunk of (chunk_h, 256) reshaped to (2, chunk_h//2, 256) -> (chunk_h//2, 512)
   half_h = chunk_h // 2
@@ -144,20 +145,20 @@ def compress_kv_blobs(kv_blobs:list[list[memoryview]], int8_indices:Sequence[int
   chunks_per_plane = (rows_per_plane + chunk_h - 1) // chunk_h
   padded_rows = chunks_per_plane * chunk_h
 
-  # Gather all (n_planes, padded_rows, 256) uint8 chunks (int8 + 128 -> [1, 255])
-  all_chunks: list[np.ndarray] = []
+  # Gather all (n_planes, padded_rows, 256) raw int8 views (defer XOR 0x80 shift into parallel worker threads, zero int16!)
+  total_chunks = sum(n_planes * chunks_per_plane for _, n_planes, _ in eligible)
+  n_frames = (total_chunks + 5) // 6
+  chunks_cat = np.zeros((n_frames * 6, chunk_h, 256), dtype=np.int8)  # 0 in int8 == 128 after ^0x80!
+  cur_ch = 0
   for idx, n_planes, _ in eligible:
     arr = np.frombuffer(kv_blobs[idx][0], dtype=np.int8).reshape(n_planes, rows_per_plane, 256)
-    u8 = (arr.astype(np.int16) + 128).astype(np.uint8)
-    if padded_rows > rows_per_plane:
-      pad = np.full((n_planes, padded_rows - rows_per_plane, 256), 128, dtype=np.uint8)
-      u8 = np.concatenate([u8, pad], axis=1)
-    all_chunks.append(u8.reshape(n_planes * chunks_per_plane, chunk_h, 256))
-  chunks_cat = np.concatenate(all_chunks, axis=0)
-  total_chunks = len(chunks_cat)
-  n_frames = (total_chunks + 5) // 6
-  if n_frames * 6 > total_chunks:
-    chunks_cat = np.concatenate([chunks_cat, np.full((n_frames * 6 - total_chunks, chunk_h, 256), 128, dtype=np.uint8)], axis=0)
+    cnt = n_planes * chunks_per_plane
+    if padded_rows == rows_per_plane:
+      chunks_cat[cur_ch : cur_ch + cnt] = arr.reshape(cnt, chunk_h, 256)
+    else:
+      dst = chunks_cat[cur_ch : cur_ch + cnt].reshape(n_planes, padded_rows, 256)
+      dst[:, :rows_per_plane, :] = arr
+    cur_ch += cnt
 
   # Split frames evenly across available GPUs (or 1 worker for CPU mode)
   n_workers = min(len(devs), n_frames) if devs else 1
@@ -171,7 +172,7 @@ def compress_kv_blobs(kv_blobs:list[list[memoryview]], int8_indices:Sequence[int
 
   def _run_enc(w:int) -> bytes:
     a, b = splits[w]
-    raw_nv12 = _pack_chunks_nv12(chunks_cat[a * 6 : b * 6], chunk_h)
+    raw_nv12 = _pack_chunks_nv12(chunks_cat[a * 6 : b * 6], chunk_h, xor_sign=True)
     return _encode_slice(raw_nv12, chunk_h=chunk_h, mode=mode, qp=qp, dev=devs[w] if use_vaapi else None)
 
   if n_workers == 1:
@@ -240,7 +241,9 @@ def decompress_kv_blobs(kv_blobs:list[list[memoryview]], codec_meta:dict[str, An
       parts = list(ex.map(_run_dec, range(n_workers)))
 
   rec_u8 = np.concatenate(parts, axis=0)[:total_chunks]
-  rec_i8 = np.clip(rec_u8.astype(np.int16) - 128, -127, 127).astype(np.int8)
+  np.maximum(rec_u8, np.uint8(1), out=rec_u8)
+  np.bitwise_xor(rec_u8, np.uint8(0x80), out=rec_u8)
+  rec_i8 = rec_u8.view(np.int8)
 
   out_kv: list[list[memoryview]] = list(kv_blobs)
   cur = 0

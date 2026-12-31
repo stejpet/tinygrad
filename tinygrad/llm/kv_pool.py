@@ -1,7 +1,7 @@
 from __future__ import annotations
 import array, hashlib, json, os, queue, struct, sys, threading, time
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Sequence
 
 DISK_CACHE_MAGIC = b"TGKV"
@@ -261,6 +261,7 @@ class RamPrefixEntry:
   mtp_kv_blobs: list[list[memoryview]] = field(default_factory=list)
   mtp_rec_blobs: list[list[memoryview]] = field(default_factory=list)
   kv_codec: dict[str, Any]|None = None
+  rec_checkpoints: list[tuple[int, tuple[Any, ...], list[list[memoryview]]]] = field(default_factory=list)
 
 
 class _CorruptCacheFile(Exception):
@@ -835,9 +836,7 @@ class RamPrefixCache:
         self._total_bytes += old.nbytes
       return False
     if pinned != entry.pinned or hits != entry.hits or persisted != entry.persisted:
-      entry = RamPrefixEntry(entry.tokens, entry.media_spans, entry.n_pages, entry.kv_blobs, entry.rec_blobs,
-                             entry.nbytes, pinned=pinned, hits=hits, persisted=persisted,
-                             mtp_kv_blobs=entry.mtp_kv_blobs, mtp_rec_blobs=entry.mtp_rec_blobs)
+      entry = replace(entry, pinned=pinned, hits=hits, persisted=persisted)
     self._entries[key] = entry
     self._total_bytes += entry.nbytes
     if count_save: self.saves += 1
@@ -855,13 +854,20 @@ class RamPrefixCache:
     best_n = 0
     h0 = history[0]
     if recurrent:
-      # For recurrent GDN/PLE models, states cannot be rolled back mid-sequence: ONLY exact prefix match is valid!
+      # For recurrent GDN/PLE models, match either the exact entry tip OR any saved intermediate spaced GDN checkpoint.
       for key, entry in self._entries.items():
         e_toks = entry.tokens
         n = len(e_toks)
-        if n < best_n or n == 0 or n > limit or e_toks[0] != h0: continue
-        if all(a == b for a, b in zip(e_toks, history)) and _media_prefix(media_spans, n) == entry.media_spans:
+        if n == 0 or e_toks[0] != h0: continue
+        if n >= best_n and n <= limit and all(a == b for a, b in zip(e_toks, history)) and _media_prefix(media_spans, n) == entry.media_spans:
           best_key, best_entry, best_n = key, entry, n
+          continue
+        if entry.rec_checkpoints:
+          for cp_len, cp_media, _ in reversed(entry.rec_checkpoints):
+            if cp_len <= best_n or cp_len > limit or cp_len >= n: continue
+            if all(e_toks[i] == history[i] for i in range(cp_len)) and _media_prefix(media_spans, cp_len) == cp_media:
+              best_key, best_entry, best_n = key, entry, cp_len
+              break
     else:
       for key, entry in self._entries.items():
         e_toks = entry.tokens
