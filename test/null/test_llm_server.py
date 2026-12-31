@@ -1887,15 +1887,22 @@ class TestSamplingPenalties(unittest.TestCase):
     from tinygrad.llm.cli import build_arg_parser, _coerce_config_defaults
     from tinygrad.llm.trace import format_event
 
-    # 1. Healthy thinking + dense hex-table pattern (vel ~40%) must stay at level 0 / pressure 0
+    # 1. Healthy thinking + dense /proc/maps hex-range listing (6 repeated prefix/suffix tokens + 2 unique digits per 8-tok record)
+    # Previously fooled 4-gram vel (~12%), but 8-gram vel stays high with zero pressure!
     g = _LoopGuard()
     gen = list(range(100, 260))
-    # Simulate dense hex dump lines: 4 repeated prefix tokens + 4 unique address/value tokens (~50% novel 4-grams)
-    for k in range(40):
-      gen.extend([10, 11, 12, 13, 3000 + k * 4, 3001 + k * 4, 3002 + k * 4, 3003 + k * 4])
+    for k in range(60):
+      gen.extend([10, 11, 12, 13, 14, 15, 3000 + k * 2, 3001 + k * 2])
     pp, rp = g.sync(gen)
     self.assertEqual((g.level, pp, rp, g.triggers), (0, 0.0, 1.0, 0))
     self.assertEqual(g.peak_pressure, 0.0)
+    self.assertGreater(g.min_vel_128, 90.0)
+
+    # 1b. Short 5-token phrase loop STILL gets caught by 8-gram velocity -> L2
+    g_short = _LoopGuard()
+    short_seq = list(range(100, 240)) + [701, 702, 703, 704, 705] * 40
+    self.assertEqual(g_short.sync(short_seq), (2.0, 1.12))
+    self.assertTrue(g_short.last_reason.startswith("vel8_"))
 
     # 2. Long 200-token paragraph loop (like real 18K runaway) drives vel_128 -> 0% and escalates L1 -> L2
     para = list(range(5000, 5200))
@@ -1905,6 +1912,7 @@ class TestSamplingPenalties(unittest.TestCase):
     self.assertEqual(g.level, 2)
     self.assertEqual((pp2, rp2), (2.0, 1.12))
     self.assertLess(g.min_vel_128, 5.0)
+    self.assertTrue(g.last_reason.startswith("vel8_"))
 
     # 3. Fresh non-repeating tokens drain pressure back below 0.35 -> L0 (0.0, 1.0)
     gen.extend(range(9000, 9220))

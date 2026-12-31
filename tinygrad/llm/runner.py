@@ -22,13 +22,14 @@ MTP_COST_RATIO = ContextVar("MTP_COST_RATIO", 0.0)
 MTP_BATCH2 = ContextVar("MTP_BATCH2", 1)
 
 _PENALTY_LAST_N = 64
-_LOOP_VEL_THRESH = 25.0  # Calibrated on live Qwen4 <think>: healthy >=56%, hex-dump 38%, real 18K loop 0.0%
+_LOOP_VEL_THRESH = 25.0  # 8-gram new-thought velocity over last 128 <think> tokens vs 1024-tok horizon
+_LOOP_VEL_NGRAM = 8
 
 class _LoopGuard:
-  """Calibrated per-request <think> loop guard driven by new-thought velocity (vel_128 vs 1024-tok horizon) + leaky-bucket pressure."""
-  def __init__(self, vel_thresh:float=_LOOP_VEL_THRESH, min_think_tokens:int=128,
+  """Calibrated per-request <think> loop guard driven by 8-gram new-thought velocity (vel_128 vs 1024-tok horizon) + leaky-bucket pressure."""
+  def __init__(self, vel_thresh:float=_LOOP_VEL_THRESH, min_think_tokens:int=128, vel_ngram:int=_LOOP_VEL_NGRAM,
                think_start_id:int|None=None, think_end_id:int|None=None, start_in_think:bool=True, shadow:bool=False):
-    self.vel_thresh, self.min_think_tokens = float(vel_thresh), int(min_think_tokens)
+    self.vel_thresh, self.min_think_tokens, self.vel_ngram = float(vel_thresh), int(min_think_tokens), int(vel_ngram)
     self.think_start_id, self.think_end_id, self.shadow = think_start_id, think_end_id, bool(shadow)
     self.in_think: bool = bool(start_in_think)
     self.buf: list[int] = []
@@ -43,8 +44,8 @@ class _LoopGuard:
     self._c128: dict[tuple[int, int, int, int], int] = {}
     self._w384: collections.deque[tuple[int, int, int, int]] = collections.deque()
     self._c384: dict[tuple[int, int, int, int], int] = {}
-    self._seen1k: collections.deque[tuple[int, int, int, int]] = collections.deque()
-    self._cseen1k: dict[tuple[int, int, int, int], int] = {}
+    self._seen1k: collections.deque[tuple[int, ...]] = collections.deque()
+    self._cseen1k: dict[tuple[int, ...], int] = {}
     self._vel128: collections.deque[int] = collections.deque()
     self._vel_sum: int = 0
     self.nov4_128: float = 100.0
@@ -64,7 +65,7 @@ class _LoopGuard:
   def recent_tokens(self, n:int=256) -> list[int]: return self.buf[-n:]
 
   def repeated_tokens(self) -> set[int]:
-    """Surgical target set: only tokens participating in repeated 4-grams within the active <think> horizon."""
+    """Surgical target set: only tokens participating in repeated vel_ngram-grams (8-grams) within the active <think> horizon."""
     out: set[int] = set()
     for ng, cnt in self._cseen1k.items():
       if cnt >= 2 and len(set(ng)) >= 2: out.update(ng)
@@ -123,11 +124,7 @@ class _LoopGuard:
     n_buf = len(buf)
     if n_buf >= 4:
       ng4 = (buf[-4], buf[-3], buf[-2], buf[-1])
-      is_rep = (len(set(ng4)) >= 2) and (self._cseen1k.get(ng4, 0) > 0)
-      vbit = 0 if is_rep else 1
-      self._vel128.append(vbit); self._vel_sum += vbit
-      if len(self._vel128) > 128: self._vel_sum -= self._vel128.popleft()
-      for dq, mp, lim in ((self._w128, self._c128, 128), (self._w384, self._c384, 384), (self._seen1k, self._cseen1k, 1024)):
+      for dq, mp, lim in ((self._w128, self._c128, 128), (self._w384, self._c384, 384)):
         dq.append(ng4)
         mp[ng4] = mp.get(ng4, 0) + 1
         if len(dq) > lim:
@@ -137,9 +134,22 @@ class _LoopGuard:
       if n_buf >= self.min_think_tokens:
         self.nov4_128 = 100.0 * len(self._c128) / len(self._w128)
         self.nov4_384 = 100.0 * len(self._c384) / len(self._w384)
-        self.vel_128 = 100.0 * self._vel_sum / len(self._vel128)
         if self.nov4_128 < self.min_nov4_128: self.min_nov4_128 = self.nov4_128
         if self.nov4_384 < self.min_nov4_384: self.min_nov4_384 = self.nov4_384
+    if n_buf >= self.vel_ngram:
+      ng = tuple(buf[-self.vel_ngram:])
+      is_rep = (len(set(ng)) >= 2) and (self._cseen1k.get(ng, 0) > 0)
+      vbit = 0 if is_rep else 1
+      self._vel128.append(vbit); self._vel_sum += vbit
+      if len(self._vel128) > 128: self._vel_sum -= self._vel128.popleft()
+      self._seen1k.append(ng)
+      self._cseen1k[ng] = self._cseen1k.get(ng, 0) + 1
+      if len(self._seen1k) > 1024:
+        old = self._seen1k.popleft()
+        if (c := self._cseen1k.get(old, 0)) <= 1: self._cseen1k.pop(old, None)
+        else: self._cseen1k[old] = c - 1
+      if n_buf >= self.min_think_tokens:
+        self.vel_128 = 100.0 * self._vel_sum / len(self._vel128)
         if self.vel_128 < self.min_vel_128: self.min_vel_128 = self.vel_128
         if self.vel_128 < self.vel_thresh:
           self.pressure = min(1.0, self.pressure + (self.vel_thresh - self.vel_128) / 1000.0)
@@ -157,7 +167,7 @@ class _LoopGuard:
           if new_zone > prev_lvl:
             self.triggers += 1
             if new_zone > self.max_level: self.max_level = new_zone
-            self.last_reason = f"vel_{self.vel_128:.0f}pct"
+            self.last_reason = f"vel{self.vel_ngram}_{self.vel_128:.0f}pct"
             self.last_hit_tokens = list(buf[-48:])
           else:
             self.last_reason = "decay"
