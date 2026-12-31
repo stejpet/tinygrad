@@ -239,7 +239,7 @@ def mrope_delta(image_spans:Sequence[tuple[int, int, int]]) -> int:
 
 class Qwen3VLVisionEncoder:
   BUCKETS: tuple[int, ...] = (256, 512, 1024, 2048, 4096, 4608, 8192)
-  CACHE_SIZE: int = 4
+  CACHE_SIZE: int = 32
 
   def __init__(self, cfg:VisionConfig, weights:dict[str, Tensor], pos_emb_np:np.ndarray,
                device:str, min_tokens:int=1024, max_tokens:int=1120,

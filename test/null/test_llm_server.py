@@ -1881,5 +1881,38 @@ class TestSamplingPenalties(unittest.TestCase):
     finally:
       srv.shutdown(); th.join(5); srv.server_close()
 
+  def test_cached_images_skip_vision_encode(self):
+    """Images strictly before cache_start_pos must NOT call mmproj.encode_preprocessed; only new images past cache_start_pos are encoded."""
+    from types import SimpleNamespace
+    from tinygrad.llm.serve import LLMServer, Request
+
+    enc_calls: list[str] = []
+    mmproj = SimpleNamespace(
+      cfg=SimpleNamespace(spatial_merge_size=2),
+      encode_preprocessed=lambda patches, gh, gw, sha=None: (enc_calls.append(sha) or ("EMB", gh // 2, gw // 2)),
+    )
+    gen_seen_images: list = []
+    class _FakeModel:
+      max_context = 512
+      def get_start_pos(self, ids, media_spans=()): return 120
+      def generate(self, ids, **kw):
+        gen_seen_images.append(kw.get("images"))
+        yield 99
+    tok = SimpleNamespace(is_end=lambda x: x == 99)
+    srv = SimpleNamespace(_adapter=None, model=_FakeModel(), mmproj=mmproj, tok=tok, n_slots=1)
+
+    # Image 1 ends at 10 + 4*4 = 26 <= 120 (cached!), Image 2 ends at 140 + 4*4 = 156 > 120 (new!)
+    req = Request(
+      ids=list(range(200)), disconnected=lambda: False, max_tokens=4,
+      image_specs=[(10, "p1", 8, 8, "sha_cached"), (140, "p2", 8, 8, "sha_new")],
+    )
+    out = list(LLMServer.generate(srv, req))
+    self.assertEqual(out, [])
+    self.assertEqual(enc_calls, ["sha_new"])
+    self.assertEqual(len(gen_seen_images), 1)
+    self.assertIsNone(gen_seen_images[0][0][1])       # cached image passed emb=None
+    self.assertEqual(gen_seen_images[0][1][1], "EMB") # new image was encoded
+    self.assertEqual(req._media_mrope_spans, [(10, 4, 4), (140, 4, 4)])
+
 if __name__ == '__main__':
   unittest.main()
