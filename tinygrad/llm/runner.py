@@ -3011,6 +3011,7 @@ class LLMRunner:
     out, prompt_len, saved_prefill_cp, ple_written_to, pipe_in_flight = None, len(tokens), False, start_pos, False
     lg_m = (loop_guard.strip().lower() if isinstance(loop_guard, str) else ('active' if loop_guard else 'off'))
     gen_lg = _LoopGuard(think_start_id=think_start_id, think_end_id=think_end_id, start_in_think=start_in_think, shadow=(lg_m == 'shadow')) if lg_m != 'off' else None
+    self._last_loop_guard = gen_lg
     temp_pf = Tensor([temperature], device=self._pipe_out_dev).realize() if (
       self._pipe_out_dev is not None and (prompt_len - start_pos > 1 or not self._caches)) else temp
     default_dev = Device.canonicalize(Device.DEFAULT)
