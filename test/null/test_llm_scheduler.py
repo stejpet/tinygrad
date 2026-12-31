@@ -972,5 +972,84 @@ class SchedulerRandomizedOwnershipTest(unittest.TestCase):
     self.assertEqual((n4, src4), (0, "miss"))
     self.assertIn(0, offloads)
 
+  def test_prepare_slot0_for_media_deep_divergence_parks_instead_of_clobbering(self):
+    """When Session B shares only a short system prompt with Session A on slot 0, park Session A in VRAM + COW-share system prompt."""
+    from types import SimpleNamespace
+    from tinygrad import Tensor
+    from tinygrad.llm.kv_pool import PageManager
+    from tinygrad.llm.runner import RunnerAdapter, _media_in_prefix, _snapshot_states
+
+    pm = PageManager(num_pages=64, page_size=64, max_pages_per_seq=40)
+    def _mk_sr(slot_idx:int):
+      st = Tensor.full((1, 2, 4), float(slot_idx + 1), device="CPU").realize()
+      sr = SimpleNamespace(
+        _slot_idx=slot_idx, page_manager=pm, max_context=4096, recurrent=True, ring=0, sw=0,
+        mtp=SimpleNamespace(max_draft=3, draft_jits={}, verify_jits={}, deferred_rollback=False) if slot_idx < 2 else None,
+        _kv_cache_specs=[], _mtp_kv_cache_specs=[], _n_mtp_rec_states=0,
+        _cached_tokens=[], _cached_media=(), _checkpoints=[], _ring_hwm=0, _max_checkpoints=6,
+        _mtp_rec_slot=0, _sync_slot_bt_fn=None, _flush_mtp_rollback=lambda: None,
+        _get_recurrent_states=lambda s=st: [s],
+      )
+      def _find_rec(toks, media_spans=(), max_len=None, _sr=sr):
+        lim = len(toks) - 1 if max_len is None else min(max_len, len(toks))
+        best_n, best_snap = 0, None
+        cl = len(_sr._cached_tokens)
+        if 0 < cl <= lim and toks[:cl] == _sr._cached_tokens and _media_in_prefix(media_spans, cl) == _sr._cached_media:
+          best_n = cl
+        for cp_toks, cp_media, cp_snap in _sr._checkpoints:
+          n = len(cp_toks)
+          if best_n < n <= lim and toks[:n] == cp_toks and _media_in_prefix(media_spans, n) == cp_media:
+            best_n, best_snap = n, cp_snap
+        return best_n, best_snap
+      sr._find_recurrent_match = _find_rec
+      sr.get_start_pos = lambda toks, media_spans=(), _f=_find_rec: _f(toks, media_spans)[0]
+      sr._save_checkpoint = lambda toks, ms=(), _sr=sr: _sr._checkpoints.append((list(toks), ms, _snapshot_states(_sr._get_recurrent_states())))
+      return sr
+
+    srs = [_mk_sr(i) for i in range(4)]
+    fake_runner = SimpleNamespace(
+      n_slots=4, slot_runners=srs, page_manager=pm, max_context=4096, max_batch_decode=4,
+      batch_mtp=None, recurrent=True, ram_cache=None, mtp=srs[0].mtp, _kv_cache_specs=[],
+    )
+    adapter = RunnerAdapter(fake_runner, ram_cache_bytes=0)
+    offloads: list[int] = []
+    adapter._offload_slot_to_ram = lambda s: (offloads.append(s) or False)
+    adapter.free_slots.remove(0)
+
+    SYS = list(range(100, 240))  # 140 tokens (2 full pages + 12-tok tail)
+    toks_a = SYS + list(range(1000, 2300))  # 1440 tokens total
+    media_a = ((200, 2, 2, "sha_a"),)
+    toks_b = SYS + list(range(5000, 6200))  # 1340 tokens total, shares ONLY SYS!
+    media_b = ((200, 2, 2, "sha_b"),)
+
+    # Populate Session A on slot 0 with a checkpoint at SYS (state=5.0) and final state=11.0
+    pm.allocate_for_range(0, 0, len(toks_a))
+    pages_a = list(pm.get_block_table(0))
+    Tensor.realize(srs[0]._get_recurrent_states()[0].assign(Tensor.full((1, 2, 4), 5.0, device="CPU")))
+    srs[0]._save_checkpoint(SYS, ())
+    Tensor.realize(srs[0]._get_recurrent_states()[0].assign(Tensor.full((1, 2, 4), 11.0, device="CPU")))
+    srs[0]._cached_tokens, srs[0]._cached_media, srs[0]._ring_hwm = list(toks_a), media_a, len(toks_a)
+    srs[0]._save_checkpoint(toks_a, media_a)
+
+    # Session B arrives sharing only SYS (140 vs 1440): MUST park Session A in a peer slot & COW-share SYS onto slot 0!
+    n_b, src_b = adapter.prepare_slot0_for_media(toks_b, media_b)
+    self.assertEqual((n_b, src_b), (len(SYS), "VRAM"))
+    self.assertEqual(offloads, [])
+    park_a = next(s for s in (2, 3) if srs[s]._cached_media == media_a)
+    self.assertEqual(pm.get_block_table(park_a), pages_a)
+    self.assertAlmostEqual(float(srs[park_a]._get_recurrent_states()[0].numpy().flat[0]), 11.0)
+    self.assertEqual(pm.get_block_table(0)[:2], pages_a[:2])       # SYS full pages COW-shared!
+    self.assertNotEqual(pm.get_block_table(0)[2], pages_a[2])      # Partial tail page privately split!
+    self.assertAlmostEqual(float(srs[0]._get_recurrent_states()[0].numpy().flat[0]), 5.0)
+
+    # Finish Session B on slot 0, then Session A returns -> 100% VRAM hit via zero-copy swap!
+    pm.allocate_for_range(0, 0, len(toks_b))
+    srs[0]._cached_tokens, srs[0]._cached_media, srs[0]._ring_hwm = list(toks_b), media_b, len(toks_b)
+    Tensor.realize(srs[0]._get_recurrent_states()[0].assign(Tensor.full((1, 2, 4), 22.0, device="CPU")))
+    n_a2, src_a2 = adapter.prepare_slot0_for_media(toks_a + [9001, 9002], media_a)
+    self.assertEqual((n_a2, src_a2), (len(toks_a), "VRAM"))
+    self.assertEqual(pm.get_block_table(0), pages_a)
+    self.assertAlmostEqual(float(srs[0]._get_recurrent_states()[0].numpy().flat[0]), 11.0)
+
 if __name__ == "__main__":
   unittest.main()
