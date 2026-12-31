@@ -3231,6 +3231,10 @@ class LLMRunner:
                 st_jits = stage_slots[s]
                 tok_b = v_toks[pipe_cs].bind(pipe_cs)
                 if overlaps:
+                  # Drain in-flight pipeline before cross-GPU vision embedding copy (mmproj -> stage 0) and es0 to avoid AB-BA HCQ deadlock.
+                  if Device.DEFAULT == "AMD":
+                    Device[self._pipe_out_dev or Device.DEFAULT].synchronize()
+                    Device[Device.DEFAULT].synchronize()
                   assert embd_s0_slots is not None
                   x0 = self._build_chunk_x0(tokens, start_pos, pipe_cs, pipe_cs, overlaps)
                   es0 = embd_s0_slots[s]
@@ -3251,6 +3255,8 @@ class LLMRunner:
                 for sj in st_jits[1:-1]:
                   state = sj(*(state if isinstance(state, tuple) else (state,)), sp_b, tok_b)
                 out = st_jits[-1](*(state if isinstance(state, tuple) else (state,)), temp_pf, sp_b, tok_b).realize()
+                if overlaps and Device.DEFAULT == "AMD":
+                  Device[self._pipe_out_dev or Device.DEFAULT].synchronize()
                 if s == 0 and not will_replay:
                   if overlaps and embd_s0_slots is not None and embd_s0_slots[0].cnt >= 2: self._sync_single_slot_clones(embd_s0_slots)
                   elif not overlaps and st_jits[0].cnt >= 2: self._sync_pipe_stage_clones(stage_slots)
@@ -4588,6 +4594,7 @@ class RunnerAdapter:
         sr_i._sync_slot_bt_fn(s_i, list(pm.get_block_table(s_i)))
     s0_non_empty, sp_non_empty = bool(sr0._cached_tokens), bool(srp._cached_tokens)
     if s0_states:
+      _sync_devices(s0_states)
       if s0_non_empty and sp_non_empty:
         tmp = [t.clone().realize() for t in sp_states]
         Tensor.realize(*[d.assign(st) for d, st in zip(sp_states, s0_states)])
@@ -4596,6 +4603,7 @@ class RunnerAdapter:
         Tensor.realize(*[d.assign(st) for d, st in zip(sp_states, s0_states)])
       elif sp_non_empty:
         Tensor.realize(*[d.assign(st) for d, st in zip(s0_states, sp_states)])
+      _sync_devices(s0_states)
     if s0_mtp_states and len(s0_mtp_states) == len(sp_mtp_states):
       if s0_non_empty and sp_non_empty:
         tmp_m = [t.clone().realize() for t in sp_mtp_states]
