@@ -824,5 +824,50 @@ class SchedulerRandomizedOwnershipTest(unittest.TestCase):
     self.assertEqual((n_hit3, src3), (130, "COW"))
     self.assertAlmostEqual(float(srs[0]._get_recurrent_states()[0].numpy().flat[0]), 3.0)
 
+  def test_slot0_media_decode_capacity_evicts_idle_and_preempts_text_slots(self):
+    """Regression: slot 0 media decode bypasses scheduler.step() and must evict idle / preempt active text slots when free==0."""
+    from types import SimpleNamespace
+    from tinygrad.llm.kv_pool import PageManager
+    from tinygrad.llm.runner import RunnerAdapter, _SlotLease
+
+    pm = PageManager(num_pages=4, page_size=64, max_pages_per_seq=4)
+    def _mk_sr(slot_idx:int):
+      return SimpleNamespace(
+        _slot_idx=slot_idx, page_manager=pm, max_context=256, recurrent=False,
+        mtp=SimpleNamespace(max_draft=3, draft_jits={}, verify_jits={}, deferred_rollback=False) if slot_idx < 2 else None,
+        _kv_cache_specs=[], _mtp_kv_cache_specs=[], _cached_tokens=[], _cached_media=(), _checkpoints=[],
+        _ring_hwm=0, _mtp_rec_slot=0, _sync_slot_bt_fn=None, _flush_mtp_rollback=lambda: None,
+      )
+    srs = [_mk_sr(i) for i in range(3)]
+    fake_runner = SimpleNamespace(
+      n_slots=3, slot_runners=srs, page_manager=pm, max_context=256, max_batch_decode=3,
+      batch_mtp=None, recurrent=False, ram_cache=None, mtp=srs[0].mtp, _kv_cache_specs=[],
+    )
+    adapter = RunnerAdapter(fake_runner, ram_cache_bytes=0)
+
+    # Slot 0 holds 1 page (media), slot 1 is active text (2 pages), slot 2 is idle cached (1 page) -> 0 free pages!
+    pm.allocate_for_range(0, 0, 64)
+    pm.allocate_for_range(1, 0, 128)
+    pm.allocate_for_range(2, 0, 64)
+    srs[2]._cached_tokens = list(range(64))
+    req1 = Request(ids=list(range(128)), max_tokens=16); req1.n = 128
+    req1.state = _SlotLease(slot=1, base_checkpoints=0)
+    adapter.free_slots = [2]
+    adapter.active = {1: req1}
+    self.assertEqual(pm.num_free_pages, 0)
+
+    # Need 1 page for slot 0 (end_pos=65): evicts idle slot 2 first, does NOT preempt active slot 1!
+    pre = adapter.ensure_slot0_media_capacity(65, [req1])
+    self.assertEqual(pre, [])
+    self.assertEqual(pm.num_free_pages, 1)
+    pm.allocate_for_range(0, 0, 65)
+    self.assertEqual(pm.num_free_pages, 0)
+
+    # Need another page (end_pos=129) with no idle pages left: preempts active text slot 1!
+    pre2 = adapter.ensure_slot0_media_capacity(129, [req1])
+    self.assertEqual(pre2, [req1])
+    self.assertGreaterEqual(pm.num_free_pages, 1)
+    pm.allocate_for_range(0, 0, 129)
+
 if __name__ == "__main__":
   unittest.main()
