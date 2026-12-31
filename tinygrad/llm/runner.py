@@ -4142,9 +4142,20 @@ class RunnerAdapter:
         if victim in surviving: surviving.remove(victim)
     return preempted
 
+  @property
+  def decode_page_lookahead(self) -> int:
+    la = 2
+    for sr in self.runner.slot_runners:
+      if sr.mtp is not None: la = max(la, sr.mtp.max_draft + 2)
+    if self.runner.batch_mtp is not None:
+      la = max(la, self.runner.batch_mtp.max_draft + 2)
+    return la
+
   def decode(self, reqs:list[SchedulerRequest]) -> list[StepResult]:
     if (pm := self.runner.page_manager) is not None:
-      need_new = sum(1 for r in reqs if pm.logical_pages_for_tokens(r.n + 4) > len(pm.get_block_table(r.state.slot)))
+      la = self.decode_page_lookahead
+      need_new = sum(max(0, pm.logical_pages_for_tokens(min(r.n + la, self.max_context)) - len(pm.get_block_table(r.state.slot)))
+                     for r in reqs)
       if need_new > 0 and pm.num_free_pages < need_new:
         self._evict_idle_pages(-1, need_new, watermark=0)
     # Dynamic B=1 MTP fast path:
@@ -4477,10 +4488,20 @@ class RunnerAdapter:
     if keep and req.n > 0:
       committed_len = req.n
       if lease.mtp_steps > 0 and lease.mtp_ready and sr.mtp is not None:
-        emitted_from_step = max(0, len(req.history) - (lease.mtp_last_pos + 1))
-        keep_acc = sr.sync_mtp_on_exit(lease.mtp_last_pos, lease.mtp_last_depth, lease.mtp_prev_acc,
-                                       lease.mtp_prev_toks, emitted_from_step, temperature=req.temperature)
-        committed_len = min(len(req.history), lease.mtp_last_pos + keep_acc + 1)
+        pm = self.runner.page_manager
+        sync_need = lease.mtp_last_pos + max(lease.mtp_prev_acc, lease.mtp_last_depth) + 2
+        if pm is not None:
+          miss = max(0, pm.logical_pages_for_tokens(sync_need) - len(pm.get_block_table(slot)))
+          if miss > pm.num_free_pages: self._evict_idle_pages(-1, miss, watermark=0)
+        can_sync = (pm is None or pm.logical_pages_for_tokens(sync_need) <= len(pm.get_block_table(slot)) + pm.num_free_pages)
+        if can_sync:
+          emitted_from_step = max(0, len(req.history) - (lease.mtp_last_pos + 1))
+          keep_acc = sr.sync_mtp_on_exit(lease.mtp_last_pos, lease.mtp_last_depth, lease.mtp_prev_acc,
+                                         lease.mtp_prev_toks, emitted_from_step, temperature=req.temperature)
+          committed_len = min(len(req.history), lease.mtp_last_pos + keep_acc + 1)
+        else:
+          sr._flush_mtp_rollback()
+          self._slot_mtp_valid[slot] = False
       committed = list(req.history[:committed_len])
       sr._cached_tokens = committed
       sr._cached_media = ()

@@ -697,5 +697,58 @@ class SchedulerRandomizedOwnershipTest(unittest.TestCase):
     sched_static = Scheduler(adapter, prefill_chunk=4096, decode_prefill_chunk=2048, decode_burst=6, adaptive_pacing=False)
     self.assertEqual(sched_static._dynamic_pacing(3, 32768), (2048, 6))
 
+  def test_decode_page_lookahead_covers_mtp_max_draft_plus_2(self):
+    """Regression: MTP d<=3 allocates start_pos + max_draft + 2 (r.n + 5), which crosses a 64-tok page at r.n % 64 == 60."""
+    from types import SimpleNamespace
+    from tinygrad.llm.kv_pool import PageManager
+    from tinygrad.llm.runner import RunnerAdapter, _SlotLease
+
+    # Build a minimal paged multi-slot adapter with 2 slots, page_size=64, 3 total pages, and MTP max_draft=3.
+    pm = PageManager(num_pages=3, page_size=64, max_pages_per_seq=4)
+    def _mk_sr(slot_idx:int):
+      return SimpleNamespace(
+        _slot_idx=slot_idx, page_manager=pm, max_context=256, recurrent=False,
+        mtp=SimpleNamespace(max_draft=3, draft_jits={}, verify_jits={}, deferred_rollback=False),
+        _mtp_kv_cache_specs=[], _cached_tokens=[], _cached_media=(), _checkpoints=[], _ring_hwm=0,
+        _mtp_rec_slot=0, _sync_slot_bt_fn=None, _flush_mtp_rollback=lambda: None,
+      )
+    sr0, sr1 = _mk_sr(0), _mk_sr(1)
+    fake_runner = SimpleNamespace(
+      n_slots=2, slot_runners=[sr0, sr1], page_manager=pm, max_context=256, max_batch_decode=2, _kv_cache_specs=[],
+      batch_mtp=None, recurrent=False, ram_cache=None, mtp=sr0.mtp,
+    )
+    adapter = RunnerAdapter(fake_runner, ram_cache_bytes=0)
+    self.assertEqual(adapter.decode_page_lookahead, 5)
+
+    # Slot 0 is idle with 2 cached pages (128 tok); slot 1 is active at r.n = 60 (1 page allocated) -> 0 free pages!
+    pm.allocate_for_range(0, 0, 128)
+    sr0._cached_tokens = list(range(128))
+    pm.allocate_for_range(1, 0, 60)
+    self.assertEqual(pm.num_free_pages, 0)
+
+    req = Request(ids=list(range(60)), max_tokens=4)
+    req.n = 60
+    req.state = _SlotLease(slot=1, base_checkpoints=0, mtp_ready=True)
+    adapter.free_slots = [0]
+    adapter.active = {1: req}
+
+    # Previously scheduler passed r.n + 4 (64 -> 1 page, need=0) while decode_mtp_step allocated r.n + 5 (65 -> 2 pages) -> MemoryError!
+    seen_targets: list[int] = []
+    orig_cap = adapter.prepare_step_capacity
+    def _spy_cap(step_reqs, target_pos, active_order):
+      seen_targets.extend(target_pos.values())
+      return orig_cap(step_reqs, target_pos, active_order)
+    adapter.prepare_step_capacity = _spy_cap  # type: ignore[method-assign]
+    adapter.decode = lambda rows: [StepResult(tokens=[99], n=rows[0].n + 1)]  # type: ignore[method-assign]
+
+    sched = Scheduler(adapter, prefill_chunk=64)
+    sched.decoding.append(req)
+    sched.step()
+    self.assertIsNone(req.error)
+    self.assertEqual(seen_targets, [65])  # r.n (60) + decode_page_lookahead (5)
+    # Idle slot 0 was evicted so slot 1 can allocate page 2 for [0, 65) without MemoryError!
+    pm.allocate_for_range(1, 0, 65)
+    self.assertEqual(len(pm.get_block_table(1)), 2)
+
 if __name__ == "__main__":
   unittest.main()
