@@ -472,7 +472,7 @@ class Qwen3VLVisionEncoder:
       vp = UOp.variable("valid_patches", 1, P_pad).bind(n_patches)
       vm = UOp.variable("valid_merged", 1, P_pad // (m * m)).bind(n_merged)
       out_pad = self._get_jit(P_pad)(t_patches, t_pos, t_cos, t_sin, vp, vm)
-      emb = (out_pad[:, :n_merged, :].contiguous() if n_merged < int(out_pad.shape[1]) else out_pad).realize()
+      emb = (out_pad[:, :n_merged, :].contiguous() if n_merged < int(out_pad.shape[1]) else out_pad.clone()).realize()
     else:
       t_patches = Tensor(patches[None, :, :], dtype=dtypes.half, device=self.device)
       t_pos = Tensor(pos_np[None, :, :], dtype=dtypes.float32, device=self.device)
