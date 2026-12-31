@@ -4568,13 +4568,14 @@ class RunnerAdapter:
       if n_p > best_n: best_slot, best_n = s, n_p
     return best_slot, best_n
 
-  def _park_slot0_in_idle_slot(self, req_pages:int, res_active:int, watermark:int, *, exclude_slot:int=-1) -> bool:
-    """Zero-copy parks slot 0's warm KV pages in an idle peer slot when VRAM can hold both it and the incoming turn."""
+  def _park_slot0_in_idle_slot(self, req_pages:int, res_active:int, watermark:int, *, exclude_slot:int=-1) -> int:
+    """Zero-copy parks slot 0's warm KV pages in an idle peer slot when VRAM can hold both it and the incoming turn.
+    Returns the peer slot index (>=1) if parked, or -1 if parking was not possible."""
     pm = self.runner.page_manager
     sr0 = self.runner.slot_runners[0]
-    if pm is None or not sr0._cached_tokens or not pm.get_block_table(0): return False
+    if pm is None or not sr0._cached_tokens or not pm.get_block_table(0): return -1
     candidates = [s for s in self.free_slots if s != 0 and s != exclude_slot]
-    if not candidates: return False
+    if not candidates: return -1
     sim_rc: dict[int, int] = {}
     reclaim_other = 0
     for s in candidates:
@@ -4582,7 +4583,7 @@ class RunnerAdapter:
         rc = sim_rc.get(pg, pm.refcount[pg]) - 1
         sim_rc[pg] = rc
         if rc == 0: reclaim_other += 1
-    if pm.num_free_pages + reclaim_other < req_pages + res_active + watermark: return False
+    if pm.num_free_pages + reclaim_other < req_pages + res_active + watermark: return -1
     def _park_rank(s:int) -> tuple[int, int, int, int, int]:
       sr_p = self.runner.slot_runners[s]
       is_empty = 0 if (not sr_p._cached_tokens and len(pm.get_block_table(s)) == 0) else 1
@@ -4596,14 +4597,14 @@ class RunnerAdapter:
     if sr_d._cached_tokens or pm.get_block_table(dst):
       dst_in_ram = bool(self.ram_cache.enabled and sr_d._cached_tokens
                         and self.ram_cache.contains(sr_d._cached_tokens, sr_d._cached_media))
-      if not dst_in_ram and not sr0._cached_media: return False
+      if not dst_in_ram and not sr0._cached_media: return -1
       if sr_d._cached_tokens: self._offload_slot_to_ram(dst)
       if pm.get_block_table(dst): pm.free_slot(dst)
       sr_d._cached_tokens, sr_d._cached_media, sr_d._ring_hwm = [], (), 0
       sr_d._checkpoints.clear()
       self._slot_mtp_valid[dst] = (sr_d.mtp is not None)
       self._slot_mtp_pos[dst] = 0
-    return self._swap_idle_slot_with_slot0(dst)
+    return dst if self._swap_idle_slot_with_slot0(dst) else -1
 
   def prepare_slot0_for_media(self, req_ids:list[int], media_spans:tuple[MediaSpan, ...]=()) -> tuple[int, str]:
     """Prepares slot 0 for a multimodal request: checks slot 0 VRAM, parked multimodal peer slots (zero-copy VRAM swap),
@@ -4638,7 +4639,7 @@ class RunnerAdapter:
       share_pages = pm.logical_pages_for_tokens(cow_n)
       tail_toks = cow_n % pm.page_size
       needed_extra = max(0, req_pages - share_pages) + (1 if tail_toks > 0 else 0)
-      if sr0._cached_tokens and not self._park_slot0_in_idle_slot(needed_extra, res_active, watermark, exclude_slot=cow_slot):
+      if sr0._cached_tokens and self._park_slot0_in_idle_slot(needed_extra, res_active, watermark, exclude_slot=cow_slot) < 0:
         self._offload_slot_to_ram(0)
       if len(pm.get_block_table(0)) > 0: pm.free_slot(0)
       sr0._cached_tokens, sr0._cached_media, sr0._ring_hwm = [], (), 0
@@ -4664,7 +4665,7 @@ class RunnerAdapter:
       self._touch_slot(0)
       return cow_n, "COW"
     elif ram_entry is not None and ram_n > vram_n:
-      if sr0._cached_tokens and not self._park_slot0_in_idle_slot(req_pages, res_active, watermark):
+      if sr0._cached_tokens and self._park_slot0_in_idle_slot(req_pages, res_active, watermark) < 0:
         self._offload_slot_to_ram(0)
       if pm is not None:
         if len(pm.get_block_table(0)) > 0: pm.free_slot(0)
@@ -4687,13 +4688,48 @@ class RunnerAdapter:
       self._touch_slot(0)
       return ram_n, "RAM"
     if vram_n == 0 and sr0._cached_tokens:
-      if not self._park_slot0_in_idle_slot(req_pages, res_active, watermark):
+      if self._park_slot0_in_idle_slot(req_pages, res_active, watermark) < 0:
         self._offload_slot_to_ram(0)
       if pm is not None and len(pm.get_block_table(0)) > 0: pm.free_slot(0)
       sr0._cached_tokens, sr0._cached_media, sr0._ring_hwm = [], (), 0
       sr0._checkpoints.clear()
       self._slot_mtp_valid[0] = (sr0.mtp is not None)
       self._slot_mtp_pos[0] = 0
+    elif (0 < vram_n < len(sr0._cached_tokens) and vram_n * 2 < len(sr0._cached_tokens)
+          and len(sr0._cached_tokens) - vram_n >= 1024):
+      # Incoming media request only shares a short prefix (e.g. system prompt) with a much longer cached session on slot 0.
+      # Preserve slot 0's full session via zero-copy VRAM park + COW-fork of the shared prefix (or RAM offload if tight)!
+      div_snap: list[list[memoryview]]|None = None
+      if sr0.recurrent: _, div_snap = sr0._find_recurrent_match(req_ids, media_spans)
+      share_pages = pm.logical_pages_for_tokens(vram_n) if pm is not None else 0
+      tail_toks = (vram_n % pm.page_size) if pm is not None else 0
+      needed_extra = max(0, req_pages - share_pages) + (1 if tail_toks > 0 else 0)
+      parked_dst = (self._park_slot0_in_idle_slot(needed_extra, res_active, watermark)
+                    if (pm is not None and (not sr0.recurrent or div_snap is not None)) else -1)
+      if parked_dst >= 0 and pm is not None:
+        src_tbl = list(pm.get_block_table(parked_dst))
+        if share_pages > 0: pm.share_prefix_pages(0, src_tbl[:share_pages])
+        if needed_extra > 0: self._evict_idle_pages(0, needed_extra + res_active, watermark=watermark)
+        if tail_toks > 0: self._ensure_private_tail_page(0, vram_n)
+        base_dst = self._slot_rec_states(sr0)
+        mtp_dst = self._slot_mtp_rec_states(sr0)
+        n_base = len(base_dst)
+        mtp_ok = (sr0.mtp is not None and self._slot_mtp_valid[parked_dst]
+                  and (not sr0.recurrent or (div_snap is not None and len(div_snap) >= n_base + len(mtp_dst))))
+        if sr0.recurrent and div_snap is not None:
+          _restore_states(base_dst, div_snap[:n_base])
+          if mtp_ok and mtp_dst and len(div_snap) >= n_base + len(mtp_dst):
+            _restore_states(mtp_dst, div_snap[n_base:n_base + len(mtp_dst)])
+        if (inv := getattr(sr0._sync_slot_bt_fn, "invalidate", None)) is not None: inv()
+        sr0._cached_tokens = list(req_ids[:vram_n])
+        sr0._cached_media = _media_in_prefix(media_spans, vram_n)
+        sr0._ring_hwm = vram_n
+        sr0._checkpoints = ([(list(sr0._cached_tokens), sr0._cached_media, div_snap)]
+                            if (sr0.recurrent and div_snap is not None and sr0._max_checkpoints > 0) else [])
+        self._slot_mtp_valid[0] = mtp_ok
+        self._slot_mtp_pos[0] = vram_n if mtp_ok else 0
+      else:
+        self._offload_slot_to_ram(0)
     if pm is not None:
       if 0 < vram_n < len(sr0._cached_tokens):
         pm.truncate_slot(0, vram_n)
