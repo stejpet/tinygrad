@@ -6,7 +6,7 @@ from tinygrad.llm.tokenizer import SimpleTokenizer
 from dataclasses import dataclass, field
 from tinygrad.llm.mmproj import Qwen3VLVisionEncoder, decode_image_with_hash, preprocess_image
 from tinygrad.llm.model import Transformer
-from tinygrad.llm.runner import LLMRunner, RunnerAdapter
+from tinygrad.llm.runner import LLMRunner, RunnerAdapter, _LoopGuard
 from tinygrad.llm.scheduler import Request as SchedulerRequest, Scheduler
 
 DSML = "\uff5cDSML\uff5c"  # the DeepSeek tool call tags, between fullwidth bars
@@ -996,10 +996,25 @@ class Handler(VizHandler):
       pre_images: list[tuple[typing.Any, int, int, str]] = []
       if image_urls:
         assert mmproj is not None
+        pre_cache = getattr(mmproj, "_pre_cache", None)
+        pre_lock = getattr(mmproj, "_pre_cache_lock", None)
+        if pre_cache is None:
+          pre_cache, pre_lock = collections.OrderedDict(), threading.Lock()
+          mmproj._pre_cache, mmproj._pre_cache_lock = pre_cache, pre_lock
         for url in image_urls:
-          img, sha = decode_image_with_hash(url, allow_file=False)
-          patches, gh, gw = preprocess_image(img, mmproj.cfg, mmproj.min_tokens, mmproj.max_tokens)
-          pre_images.append((patches, gh, gw, sha))
+          ukey = (hashlib.sha256(url.encode("utf-8")).hexdigest(), mmproj.min_tokens, mmproj.max_tokens)
+          with pre_lock:
+            hit = pre_cache.get(ukey)
+            if hit is not None: pre_cache.move_to_end(ukey)
+          if hit is None:
+            img, sha = decode_image_with_hash(url, allow_file=False)
+            patches, gh, gw = preprocess_image(img, mmproj.cfg, mmproj.min_tokens, mmproj.max_tokens)
+            hit = (patches, gh, gw, sha)
+            with pre_lock:
+              pre_cache[ukey] = hit
+              pre_cache.move_to_end(ukey)
+              while len(pre_cache) > 16: pre_cache.popitem(last=False)
+          pre_images.append(hit)
       try:
         rendered = self.server.template.render(messages=messages, tools=tools, add_generation_prompt=add_gen_prompt, **tmpl_kwargs)
       except Exception:
@@ -1859,17 +1874,21 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
     media_spans: tuple = ()
     if req.image_specs:
       assert self.mmproj is not None
-      images = []
-      for off, patches, gh, gw, sha in req.image_specs:
-        emb, ny, nx = self.mmproj.encode_preprocessed(patches, gh, gw, sha=sha)
-        images.append((off, emb, ny, nx, sha))
-      media_spans = tuple((off, ny, nx, sha) for off, _, ny, nx, sha in images)
+      m_merge = self.mmproj.cfg.spatial_merge_size
+      media_spans = tuple((off, gh // m_merge, gw // m_merge, sha) for off, _, gh, gw, sha in req.image_specs)
       if adapter is not None and isinstance(gen_model, LLMRunner):
         cache_start_pos, cache_src = adapter.prepare_slot0_for_media(req.ids, media_spans)
       else:
         cache_start_pos = (gen_model.get_start_pos(req.ids, media_spans=media_spans)
                            if isinstance(gen_model, LLMRunner) else gen_model.get_start_pos(req.ids))
         cache_src = "VRAM" if cache_start_pos > 0 else "miss"
+      images = []
+      for (off, patches, gh, gw, sha), (_, ny, nx, _) in zip(req.image_specs, media_spans):
+        if off + ny * nx <= cache_start_pos:
+          emb = None
+        else:
+          emb, ny, nx = self.mmproj.encode_preprocessed(patches, gh, gw, sha=sha)
+        images.append((off, emb, ny, nx, sha))
     else:
       cache_start_pos = gen_model.get_start_pos(req.ids)
       cache_src = "VRAM" if cache_start_pos > 0 else "miss"
@@ -1913,7 +1932,7 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
         req.draft_n, req.draft_n_accepted, req.draft_steps = int(ms["drafts"]), int(ms.get("accepted", 0)), int(ms.get("steps", 0))
         if ms.get("last_depth"): req.mtp_depth = int(ms["last_depth"])
       lg = getattr(stats_src, "_last_loop_guard", None)
-      if lg is not None:
+      if isinstance(lg, _LoopGuard):
         req._loop_guard_state = lg
         req.loop_guard_level = lg.level
         req.loop_guard_triggers = lg.triggers
