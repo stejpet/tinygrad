@@ -1618,6 +1618,16 @@ class LLMServer(socketserver.ThreadingMixIn, TCPServerWithReuse):
       burst_st = time.perf_counter()
       produced = 0
       while produced < max_toks:
+        if isinstance(adapter, RunnerAdapter) and (pm_m := adapter.runner.page_manager) is not None:
+          end_need = min(len(am.req.ids) + len(am.req.generated) + adapter.decode_page_lookahead + 1, adapter.max_context)
+          if pm_m.logical_pages_for_tokens(end_need) > len(pm_m.get_block_table(0)) + pm_m.num_free_pages:
+            _media_restore_1d(am)
+            pre_m = adapter.ensure_slot0_media_capacity(end_need, [*sched.decoding, *sched.filling])
+            for pr in pre_m:
+              if pr in sched.decoding: sched.decoding.remove(pr)
+              if pr in sched.filling: sched.filling.remove(pr)
+              sched.pending.appendleft(pr)
+            _media_apply_mrope(am, window=64 if restore_after else 512)
         prev_n = len(am.req.generated)
         try:
           tok = next(am.gen)

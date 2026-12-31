@@ -4212,6 +4212,22 @@ class RunnerAdapter:
         i += 1
     return [r for r in results if r is not None]
 
+  def ensure_slot0_media_capacity(self, end_pos:int, active_order:list[SchedulerRequest]) -> list[SchedulerRequest]:
+    """Ensures enough free KV pages for slot 0 media decode up to `end_pos`: evicts idle slots first, then LIFO-preempts active text slots."""
+    pm = self.runner.page_manager
+    if pm is None: return []
+    need_tot = pm.logical_pages_for_tokens(min(max(end_pos, 1), self.max_context))
+    need = max(0, need_tot - len(pm.get_block_table(0)))
+    if need <= pm.num_free_pages: return []
+    self._evict_idle_pages(0, need, watermark=0)
+    if need <= pm.num_free_pages: return []
+    preempted: list[SchedulerRequest] = []
+    candidates = [r for r in active_order if r.state is not None and not r.done and r.state.slot != 0]
+    while candidates and pm.num_free_pages < need:
+      victim = candidates.pop()
+      if self.preempt(victim): preempted.append(victim)
+    return preempted
+
   def can_run_media_on_slot0(self, req_ids:list[int]) -> bool:
     """Returns True when slot 0 is free and the KV pool has enough capacity (after idle eviction) to run a media
     request on slot 0 without starving any currently active text slots."""
