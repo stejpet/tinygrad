@@ -3459,7 +3459,10 @@ class RunnerAdapter:
     self.batch_mtp_decode_calls: int = 0
     self._slot_mtp_valid: list[bool] = [sr.mtp is not None for sr in runner.slot_runners]
     self._slot_mtp_pos: list[int] = [0] * runner.n_slots
+    self._slot_use_seq: int = 0
+    self._slot_last_used: list[int] = [0] * runner.n_slots
     self.mtp_slot_swaps: int = 0
+    self.media_slot_swaps: int = 0
     self.preemptions: int = 0
     self.cow_forks: int = 0
     self.mtp_rearms: int = 0
@@ -3496,7 +3499,18 @@ class RunnerAdapter:
   def ram_cache_hits(self) -> int: return self.ram_cache.hits
   @property
   def ram_cache_saves(self) -> int: return self.ram_cache.saves
-  def ram_cache_stats(self) -> dict[str, int]: return self.ram_cache.stats()
+  def ram_cache_stats(self) -> dict[str, int]:
+    st = dict(self.ram_cache.stats())
+    if self.media_slot_swaps > 0: st["media_slot_swaps"] = self.media_slot_swaps
+    return st
+
+  def _touch_slot(self, slot:int) -> None:
+    self._slot_use_seq += 1
+    self._slot_last_used[slot] = self._slot_use_seq
+
+  def _touch_slot(self, slot:int) -> None:
+    self._slot_use_seq += 1
+    self._slot_last_used[slot] = self._slot_use_seq
 
   def _slot_kv_specs(self, sr:LLMRunner) -> list[KVCacheSliceSpec]:
     if sr._kv_cache_specs: return sr._kv_cache_specs
@@ -3623,12 +3637,13 @@ class RunnerAdapter:
 
   def _pick_victim_free_slot(self) -> int:
     pm = self.runner.page_manager
-    def _rank(s:int) -> tuple[int, int, int, int]:
+    def _rank(s:int) -> tuple[int, int, int, int, int, int]:
       sr = self.runner.slot_runners[s]
+      has_media = 1 if sr._cached_media else 0
       is_non_empty = 0 if (not sr._cached_tokens and (pm is None or len(pm.get_block_table(s)) == 0)) else 1
       no_mtp = 0 if sr.mtp is not None else 1
       reserve0 = 1 if (self.reserve_slot0_for_media and s == 0) else 0
-      return (no_mtp, reserve0, is_non_empty, s)
+      return (has_media, no_mtp, reserve0, is_non_empty, self._slot_last_used[s], s)
     return min(self.free_slots, key=_rank)
 
   def _reclaimable_free_slot_pages(self, *, exclude_slot:int|None=None) -> int:
@@ -3698,6 +3713,7 @@ class RunnerAdapter:
       sr._checkpoints = ([(list(req.history[:ram_n]), sr._cached_media, cp_blobs)]
                          if sr._max_checkpoints > 0 and cp_blobs else [])
     self._slot_mtp_valid[slot] = mtp_restored
+    self._slot_mtp_pos[slot] = ram_n if mtp_restored else 0
     lease.mtp_ready = mtp_restored and (sr.mtp is not None)
     mtp_adaptive = bool(MTP_ADAPTIVE.value) and not bool(getenv("MTP_FIXED", 0))
     lease.mtp_ctrl = (_AdaptiveMTP(sr.mtp.max_draft, enabled=mtp_adaptive, cost_ratio=float(MTP_COST_RATIO.value))
@@ -3724,8 +3740,8 @@ class RunnerAdapter:
     has_other_free = len(self.free_slots) > 1
     for s in sorted(self.free_slots):
       sr = self.runner.slot_runners[s]
-      # Keep warm multimodal sessions on slot 0 untouched by text requests when another free slot is available.
-      if self.reserve_slot0_for_media and s == 0 and has_other_free and sr._cached_media:
+      # Keep warm multimodal sessions (on slot 0 or parked in peer VRAM slots) untouched by text requests when another free slot exists.
+      if has_other_free and sr._cached_media and (self.reserve_slot0_for_media or s != 0):
         continue
       if sr.recurrent: n, snap = sr._find_recurrent_match(history, max_len=limit)
       else: n, snap = sr.get_start_pos(history, max_len=limit), None
@@ -3739,7 +3755,12 @@ class RunnerAdapter:
     pm = self.runner.page_manager
     if pm is None: return True
     if pm.has_capacity(needed_pages, watermark=watermark): return True
-    for s in list(self.free_slots):
+    def _evict_rank(s:int) -> tuple[int, int, int]:
+      sr_e = self.runner.slot_runners[s]
+      already_in_ram = 0 if (self.ram_cache.enabled and sr_e._cached_tokens
+                             and self.ram_cache.contains(sr_e._cached_tokens, sr_e._cached_media)) else 1
+      return (already_in_ram, self._slot_last_used[s], s)
+    for s in sorted(self.free_slots, key=_evict_rank):
       if s == keep_slot: continue
       if len(pm.get_block_table(s)) > 0:
         self._offload_slot_to_ram(s)
@@ -3750,6 +3771,7 @@ class RunnerAdapter:
         sr_ev._checkpoints.clear()
         sr_ev._ring_hwm = 0
         self._slot_mtp_valid[s] = (sr_ev.mtp is not None)
+        self._slot_mtp_pos[s] = 0
         if pm.has_capacity(needed_pages, watermark=watermark): return True
     return pm.has_capacity(needed_pages, watermark=watermark)
 
@@ -3844,6 +3866,7 @@ class RunnerAdapter:
       if (inv := getattr(sr._sync_slot_bt_fn, "invalidate", None)) is not None: inv()
       self.free_slots.remove(slot)
       self.active[slot] = req
+      self._touch_slot(slot)
       sr._cached_tokens = list(req.history[:cow_n])
       sr._cached_media = ()
       sr._ring_hwm = cow_n
@@ -3897,6 +3920,7 @@ class RunnerAdapter:
       self.ram_cache.record_hit(ram_entry)
       self.free_slots.remove(slot)
       self.active[slot] = req
+      self._touch_slot(slot)
       sr._cached_tokens = list(req.history[:ram_n])
       sr._cached_media = _media_in_prefix(media_spans, ram_n)
       sr._ring_hwm = ram_n
@@ -3905,6 +3929,7 @@ class RunnerAdapter:
         sr._checkpoints = ([(list(req.history[:ram_n]), sr._cached_media, cp_blobs)]
                            if sr._max_checkpoints > 0 and cp_blobs else [])
       self._slot_mtp_valid[slot] = mtp_restored
+      self._slot_mtp_pos[slot] = ram_n if mtp_restored else 0
       mtp_ready = mtp_restored and (sr.mtp is not None)
       mtp_adaptive = bool(MTP_ADAPTIVE.value) and not bool(getenv("MTP_FIXED", 0))
       mtp_ctrl = (_AdaptiveMTP(sr.mtp.max_draft, enabled=mtp_adaptive, cost_ratio=float(MTP_COST_RATIO.value))
@@ -3955,6 +3980,7 @@ class RunnerAdapter:
         self._offload_slot_to_ram(slot)
     self.free_slots.remove(slot)
     self.active[slot] = req
+    self._touch_slot(slot)
     if sr.recurrent:
       if snap is not None: _restore_states(sr._get_recurrent_states(), snap)
       sr._checkpoints = [cp for cp in sr._checkpoints if len(cp[0]) <= best_n and req.history[:len(cp[0])] == cp[0] and cp[1] == ()]
@@ -4056,6 +4082,7 @@ class RunnerAdapter:
     sr_src._cached_media, sr_dst._cached_media = sr_dst._cached_media, sr_src._cached_media
     sr_src._checkpoints, sr_dst._checkpoints = sr_dst._checkpoints, sr_src._checkpoints
     sr_src._ring_hwm, sr_dst._ring_hwm = sr_dst._ring_hwm, sr_src._ring_hwm
+    self._slot_last_used[src], self._slot_last_used[dst] = self._slot_last_used[dst], self._slot_last_used[src]
     sr_src._mtp_rec_slot = 0
     sr_dst._mtp_rec_slot = 0
     self._slot_mtp_valid[src] = False
@@ -4171,7 +4198,8 @@ class RunnerAdapter:
       if sr.mtp is None and self.runner.page_manager is not None and self.free_slots:
         idle_mtp = [s for s in self.free_slots if self.runner.slot_runners[s].mtp is not None]
         if idle_mtp:
-          dst = min(idle_mtp, key=lambda s: len(self.runner.slot_runners[s]._cached_tokens))
+          dst = min(idle_mtp, key=lambda s: (1 if self.runner.slot_runners[s]._cached_media else 0,
+                                             len(self.runner.slot_runners[s]._cached_tokens)))
           if self._swap_slots_for_mtp(lease.slot, dst):
             sr = self.runner.slot_runners[lease.slot]
       mtp = sr.mtp
@@ -4475,9 +4503,111 @@ class RunnerAdapter:
         if lcp > best_n: best_slot, best_n, best_snap = s, lcp, None
     return best_slot, best_n, best_snap
 
+  def _swap_idle_slot_with_slot0(self, peer:int) -> bool:
+    """Zero-copy swaps cached KV pages, recurrent states, and metadata between slot 0 and an idle peer slot."""
+    pm = self.runner.page_manager
+    if pm is None or peer == 0 or peer not in self.free_slots: return False
+    sr0, srp = self.runner.slot_runners[0], self.runner.slot_runners[peer]
+    s0_states, sp_states = self._slot_rec_states(sr0), self._slot_rec_states(srp)
+    if len(s0_states) != len(sp_states): return False
+    s0_mtp_states, sp_mtp_states = self._slot_mtp_rec_states(sr0), self._slot_mtp_rec_states(srp)
+    sr0._flush_mtp_rollback()
+    srp._flush_mtp_rollback()
+    pm.swap_slots(0, peer)
+    for s_i, sr_i in ((0, sr0), (peer, srp)):
+      if sr_i._sync_slot_bt_fn is not None:
+        if (inv := getattr(sr_i._sync_slot_bt_fn, "invalidate", None)) is not None: inv()
+        sr_i._sync_slot_bt_fn(s_i, list(pm.get_block_table(s_i)))
+    s0_non_empty, sp_non_empty = bool(sr0._cached_tokens), bool(srp._cached_tokens)
+    if s0_states:
+      if s0_non_empty and sp_non_empty:
+        tmp = [t.clone().realize() for t in sp_states]
+        Tensor.realize(*[d.assign(st) for d, st in zip(sp_states, s0_states)])
+        Tensor.realize(*[st.assign(t) for st, t in zip(s0_states, tmp)])
+      elif s0_non_empty:
+        Tensor.realize(*[d.assign(st) for d, st in zip(sp_states, s0_states)])
+      elif sp_non_empty:
+        Tensor.realize(*[d.assign(st) for d, st in zip(s0_states, sp_states)])
+    if s0_mtp_states and len(s0_mtp_states) == len(sp_mtp_states):
+      if s0_non_empty and sp_non_empty:
+        tmp_m = [t.clone().realize() for t in sp_mtp_states]
+        Tensor.realize(*[d.assign(st) for d, st in zip(sp_mtp_states, s0_mtp_states)])
+        Tensor.realize(*[st.assign(t) for st, t in zip(s0_mtp_states, tmp_m)])
+      elif s0_non_empty:
+        Tensor.realize(*[d.assign(st) for d, st in zip(sp_mtp_states, s0_mtp_states)])
+      elif sp_non_empty:
+        Tensor.realize(*[d.assign(st) for d, st in zip(s0_mtp_states, sp_mtp_states)])
+    sr0._cached_tokens, srp._cached_tokens = srp._cached_tokens, sr0._cached_tokens
+    sr0._cached_media, srp._cached_media = srp._cached_media, sr0._cached_media
+    sr0._checkpoints, srp._checkpoints = srp._checkpoints, sr0._checkpoints
+    sr0._ring_hwm, srp._ring_hwm = srp._ring_hwm, sr0._ring_hwm
+    self._slot_last_used[0], self._slot_last_used[peer] = self._slot_last_used[peer], self._slot_last_used[0]
+    sr0._mtp_rec_slot = 0
+    srp._mtp_rec_slot = 0
+    if len(s0_mtp_states) == len(sp_mtp_states):
+      self._slot_mtp_valid[0], self._slot_mtp_valid[peer] = self._slot_mtp_valid[peer], self._slot_mtp_valid[0]
+      self._slot_mtp_pos[0], self._slot_mtp_pos[peer] = self._slot_mtp_pos[peer], self._slot_mtp_pos[0]
+    else:
+      self._slot_mtp_valid[0] = False
+      self._slot_mtp_valid[peer] = False
+      self._slot_mtp_pos[0] = 0
+      self._slot_mtp_pos[peer] = 0
+    self.media_slot_swaps += 1
+    return True
+
+  def _find_parked_media_slot_for_slot0(self, req_ids:list[int], media_spans:tuple[MediaSpan, ...]) -> tuple[int, int]:
+    """Finds the longest VRAM prefix match across idle peer slots holding parked multimodal sessions."""
+    pm = self.runner.page_manager
+    if pm is None or self.n_slots <= 1 or not media_spans: return -1, 0
+    best_slot, best_n = -1, 0
+    for s in sorted(self.free_slots):
+      if s == 0: continue
+      sr_p = self.runner.slot_runners[s]
+      if not sr_p._cached_media or not sr_p._cached_tokens: continue
+      n_p = sr_p.get_start_pos(req_ids, media_spans=media_spans)
+      if n_p > best_n: best_slot, best_n = s, n_p
+    return best_slot, best_n
+
+  def _park_slot0_in_idle_slot(self, req_pages:int, res_active:int, watermark:int, *, exclude_slot:int=-1) -> bool:
+    """Zero-copy parks slot 0's warm KV pages in an idle peer slot when VRAM can hold both it and the incoming turn."""
+    pm = self.runner.page_manager
+    sr0 = self.runner.slot_runners[0]
+    if pm is None or not sr0._cached_tokens or not pm.get_block_table(0): return False
+    candidates = [s for s in self.free_slots if s != 0 and s != exclude_slot]
+    if not candidates: return False
+    sim_rc: dict[int, int] = {}
+    reclaim_other = 0
+    for s in candidates:
+      for pg in pm.get_block_table(s):
+        rc = sim_rc.get(pg, pm.refcount[pg]) - 1
+        sim_rc[pg] = rc
+        if rc == 0: reclaim_other += 1
+    if pm.num_free_pages + reclaim_other < req_pages + res_active + watermark: return False
+    def _park_rank(s:int) -> tuple[int, int, int, int, int]:
+      sr_p = self.runner.slot_runners[s]
+      is_empty = 0 if (not sr_p._cached_tokens and len(pm.get_block_table(s)) == 0) else 1
+      in_ram = 0 if (is_empty == 1 and self.ram_cache.enabled and sr_p._cached_tokens
+                     and self.ram_cache.contains(sr_p._cached_tokens, sr_p._cached_media)) else 1
+      has_media = 1 if sr_p._cached_media else 0
+      has_mtp = 1 if sr_p.mtp is not None else 0
+      return (is_empty, in_ram, has_media, has_mtp, self._slot_last_used[s])
+    dst = min(candidates, key=_park_rank)
+    sr_d = self.runner.slot_runners[dst]
+    if sr_d._cached_tokens or pm.get_block_table(dst):
+      dst_in_ram = bool(self.ram_cache.enabled and sr_d._cached_tokens
+                        and self.ram_cache.contains(sr_d._cached_tokens, sr_d._cached_media))
+      if not dst_in_ram and not sr0._cached_media: return False
+      if sr_d._cached_tokens: self._offload_slot_to_ram(dst)
+      if pm.get_block_table(dst): pm.free_slot(dst)
+      sr_d._cached_tokens, sr_d._cached_media, sr_d._ring_hwm = [], (), 0
+      sr_d._checkpoints.clear()
+      self._slot_mtp_valid[dst] = (sr_d.mtp is not None)
+      self._slot_mtp_pos[dst] = 0
+    return self._swap_idle_slot_with_slot0(dst)
+
   def prepare_slot0_for_media(self, req_ids:list[int], media_spans:tuple[MediaSpan, ...]=()) -> tuple[int, str]:
-    """Prepares slot 0 for a multimodal request: checks slot 0 VRAM, peer slots (zero-copy COW fork for text prefix
-    before the first image), and RamPrefixCache so image turns reuse the full live session KV cache from any slot."""
+    """Prepares slot 0 for a multimodal request: checks slot 0 VRAM, parked multimodal peer slots (zero-copy VRAM swap),
+    peer slots (zero-copy COW fork for text prefix before the first image), and RamPrefixCache."""
     sr0 = self.runner.slot_runners[0]
     sr0._flush_mtp_rollback()
     pm = self.runner.page_manager
@@ -4485,13 +4615,16 @@ class RunnerAdapter:
     limit = max(0, len(req_ids) - 1)
     first_img_off = min((off for off, *_ in media_spans), default=len(req_ids))
     peer_lim = min(limit, first_img_off)
+    park_slot, park_n = self._find_parked_media_slot_for_slot0(req_ids, media_spans)
     cow_slot, cow_n, cow_snap = self._find_peer_cow_match_for_slot0(req_ids, peer_lim)
     ram_entry, ram_n = (self.ram_cache.find_longest_match(req_ids, media_spans, max_len=limit, recurrent=sr0.recurrent)
                         if self.ram_cache.enabled and limit > 0 else (None, 0))
     req_pages = pm.logical_pages_for_tokens(len(req_ids) + self.decode_page_lookahead) if pm is not None else 0
     res_active = self._reserved_active_pages(exclude_slot=0) if pm is not None else 0
     watermark = (max(1, len(self.active)) if self.active else 0) if pm is not None else 0
-    if cow_slot >= 0 and cow_n > vram_n and cow_n >= ram_n and pm is not None:
+    if park_slot >= 0 and park_n > vram_n and park_n >= cow_n and park_n >= ram_n and self._swap_idle_slot_with_slot0(park_slot):
+      vram_n = park_n
+    elif cow_slot >= 0 and cow_n > vram_n and cow_n >= ram_n and pm is not None:
       sr_src = self.runner.slot_runners[cow_slot]
       if sr0.recurrent and cow_snap is None:
         sr_src._flush_mtp_rollback()
@@ -4504,13 +4637,14 @@ class RunnerAdapter:
       src_tbl = list(pm.get_block_table(cow_slot))
       share_pages = pm.logical_pages_for_tokens(cow_n)
       tail_toks = cow_n % pm.page_size
-      if sr0._cached_tokens: self._offload_slot_to_ram(0)
+      needed_extra = max(0, req_pages - share_pages) + (1 if tail_toks > 0 else 0)
+      if sr0._cached_tokens and not self._park_slot0_in_idle_slot(needed_extra, res_active, watermark, exclude_slot=cow_slot):
+        self._offload_slot_to_ram(0)
       if len(pm.get_block_table(0)) > 0: pm.free_slot(0)
       sr0._cached_tokens, sr0._cached_media, sr0._ring_hwm = [], (), 0
       sr0._checkpoints.clear()
       # Share peer prefix pages first (0 free pages) so they remain pinned even if eviction reclaims cow_slot.
       if share_pages > 0: pm.share_prefix_pages(0, src_tbl[:share_pages])
-      needed_extra = max(0, req_pages - share_pages) + (1 if tail_toks > 0 else 0)
       if needed_extra > 0: self._evict_idle_pages(0, needed_extra + res_active, watermark=watermark)
       self._slot_mtp_valid[0] = mtp_ok
       self._slot_mtp_pos[0] = cow_n if mtp_ok else 0
@@ -4527,9 +4661,11 @@ class RunnerAdapter:
       if self.ram_cache.enabled and len(req_ids) >= cow_n:
         self.ram_cache.mark_reused(req_ids[:cow_n], ())
       self.cow_forks += 1
+      self._touch_slot(0)
       return cow_n, "COW"
-    if ram_entry is not None and ram_n > vram_n:
-      if sr0._cached_tokens: self._offload_slot_to_ram(0)
+    elif ram_entry is not None and ram_n > vram_n:
+      if sr0._cached_tokens and not self._park_slot0_in_idle_slot(req_pages, res_active, watermark):
+        self._offload_slot_to_ram(0)
       if pm is not None:
         if len(pm.get_block_table(0)) > 0: pm.free_slot(0)
         self._evict_idle_pages(0, req_pages + res_active, watermark=watermark)
@@ -4539,20 +4675,29 @@ class RunnerAdapter:
         dst_pages = []
       sr0._cached_tokens, sr0._cached_media, sr0._ring_hwm = [], (), 0
       sr0._checkpoints.clear()
-      self._slot_mtp_valid[0] = self._restore_slot_from_ram(0, ram_entry, ram_n, dst_pages)
+      mtp_restored = self._restore_slot_from_ram(0, ram_entry, ram_n, dst_pages)
+      self._slot_mtp_valid[0] = mtp_restored
+      self._slot_mtp_pos[0] = ram_n if mtp_restored else 0
       self.ram_cache.touch_entry(ram_entry)
+      self.ram_cache.record_hit(ram_entry)
       sr0._cached_tokens = list(req_ids[:ram_n])
       sr0._cached_media = _media_in_prefix(media_spans, ram_n)
       sr0._ring_hwm = ram_n
       if sr0.recurrent: sr0._save_checkpoint(sr0._cached_tokens, sr0._cached_media)
+      self._touch_slot(0)
       return ram_n, "RAM"
     if vram_n == 0 and sr0._cached_tokens:
-      self._offload_slot_to_ram(0)
+      if not self._park_slot0_in_idle_slot(req_pages, res_active, watermark):
+        self._offload_slot_to_ram(0)
       if pm is not None and len(pm.get_block_table(0)) > 0: pm.free_slot(0)
       sr0._cached_tokens, sr0._cached_media, sr0._ring_hwm = [], (), 0
       sr0._checkpoints.clear()
       self._slot_mtp_valid[0] = (sr0.mtp is not None)
+      self._slot_mtp_pos[0] = 0
     if pm is not None:
+      if 0 < vram_n < len(sr0._cached_tokens):
+        pm.truncate_slot(0, vram_n)
+        if (inv := getattr(sr0._sync_slot_bt_fn, "invalidate", None)) is not None: inv()
       cur0 = pm.get_block_table(0)
       cow_extra = 1 if (vram_n > 0 and vram_n % pm.page_size != 0 and (vram_n // pm.page_size) < len(cur0) and pm.refcount[cur0[vram_n // pm.page_size]] > 1) else 0
       extra = max(0, req_pages - len(cur0)) + cow_extra
@@ -4560,6 +4705,7 @@ class RunnerAdapter:
       if vram_n > 0: self._ensure_private_tail_page(0, vram_n)
     if vram_n > 0 and self.ram_cache.enabled and len(req_ids) >= vram_n:
       self.ram_cache.mark_reused(req_ids[:vram_n], _media_in_prefix(media_spans, vram_n))
+    self._touch_slot(0)
     return vram_n, ("VRAM" if vram_n > 0 else "miss")
 
   def prefill_slot0_text_prefix(self, req_ids:list[int], start_pos:int, prefix_end:int, *, temperature:float=0.0) -> None:
@@ -4602,6 +4748,7 @@ class RunnerAdapter:
       sr._cached_tokens = committed
       sr._cached_media = ()
       if sr.recurrent: sr._save_checkpoint(committed)
+      self._touch_slot(slot)
     elif not keep:
       if self.runner.page_manager is not None: self.runner.page_manager.free_slot(slot)
       sr._cached_tokens = []
