@@ -5,8 +5,8 @@ from unittest.mock import patch
 from tinygrad import Context, Device, Tensor, UOp, dtypes, nn
 from tinygrad.helpers import prod
 from tinygrad.llm.gguf import ggml_data_to_tensor, gguf_parse
-from tinygrad.llm.lora import apply_embd_lora, apply_lora, load_loras, parse_gguf_lora, parse_lora_specs, parse_peft_lora
-from tinygrad.llm.model import Linear, Transformer, TransformerConfig
+from tinygrad.llm.lora import apply_embd_lora, apply_expert_lora, apply_lora, load_loras, parse_gguf_lora, parse_lora_specs, parse_peft_lora
+from tinygrad.llm.model import ExpertWeights, Linear, Transformer, TransformerConfig
 from tinygrad.llm.runner import LLMRunner
 from slopkernels.models import qwen4 as qwen4_mod
 
@@ -449,6 +449,109 @@ class TestLLMLora(unittest.TestCase):
         self.assertEqual(m0.output.lora[1].shape, (37, V))
         self.assertIsNotNone(m0.blk[1].attn_q.lora)
         self.assertEqual(m0.blk[1].attn_q.lora[0].shape, (7, D))
+
+  def test_expert_lora_math_parity_and_ep_cpu(self):
+    import numpy as np
+    rng = np.random.default_rng(42)
+    E, N, K, B, T, k = 6, 16, 12, 1, 3, 2
+    with Context(DEV="CPU"):
+      W = Tensor(rng.normal(0, 0.2, (E, N, K)).astype(np.float32))
+      A1 = Tensor(rng.normal(0, 0.2, (E, 2, K)).astype(np.float16))
+      B1 = Tensor(rng.normal(0, 0.2, (E, N, 2)).astype(np.float16))
+      A2 = Tensor(rng.normal(0, 0.2, (E, 3, K)).astype(np.float16))
+      B2 = Tensor(rng.normal(0, 0.2, (E, N, 3)).astype(np.float16))
+      s1, s2 = 1.5, 0.75
+      sel = Tensor(np.array([[[0, 4], [2, 5], [1, 3]]], dtype=np.int32))
+      probs = Tensor(np.array([[[0.6, 0.4], [0.3, 0.7], [0.8, 0.2]]], dtype=np.float32))
+      x_dn = Tensor(rng.normal(0, 0.5, (B, T, k, K)).astype(np.float32))
+      x_gu = Tensor(rng.normal(0, 0.5, (B, T, 1, K)).astype(np.float32))
+      with patch("tinygrad.llm.lora.parse_lora", side_effect=[
+        ({}, {"blk.0.ffn_down_exps.weight": (A1, B1, 1.0)}),
+        ({}, {"blk.0.ffn_down_exps.weight": (A2, B2, 0.5)}),
+      ]):
+        lmap = load_loras([("a.gguf", s1), ("b.gguf", s2 * 2.0)], target_shapes={"blk.0.ffn_down_exps.weight": (E, N, K)})
+      lora = lmap["blk.0.ffn_down_exps.weight"]
+      self.assertEqual(lora[0].shape, (E, 5, K))
+      self.assertEqual(lora[1].shape, (E, 5, N))
+
+      W_eff = W.numpy() + s1 * (B1.float().numpy() @ A1.float().numpy()) + s2 * (B2.float().numpy() @ A2.float().numpy())
+      sel_np, probs_np, x_dn_np, x_gu_np = sel.numpy(), probs.numpy(), x_dn.numpy(), x_gu.numpy()
+      ref_unred = np.einsum("btkj,btkij->btki", x_dn_np, W_eff[sel_np])
+      ref_red = np.sum(ref_unred * probs_np[..., None], axis=-2, keepdims=True)
+      ref_gu = np.einsum("btkj,btkij->btki", np.broadcast_to(x_gu_np, (B, T, k, K)), W_eff[sel_np])
+
+      # 1. Unreduced per-expert (down + ExpertWeights)
+      ew = ExpertWeights(E, K, N)
+      ew.weight = W
+      ew.lora = lora
+      got_ew = ew(sel, x_dn).numpy()
+      self.assertLess(float(np.max(np.abs(got_ew - ref_unred))), 2e-3)
+
+      # 2. Broadcast input x: (B, T, 1, K) (gate/up style)
+      got_gu = ew(sel, x_gu).numpy()
+      self.assertLess(float(np.max(np.abs(got_gu - ref_gu))), 2e-3)
+
+      # 3. Fused probs-reduced path (gfx900_moe_down_fused style)
+      base_red = Tensor(np.sum(np.einsum("btkj,btkij->btki", x_dn_np, W.numpy()[sel_np]) * probs_np[..., None], axis=-2, keepdims=True))
+      got_red = apply_expert_lora(sel, x_dn, base_red, lora, probs=probs).numpy()
+      self.assertLess(float(np.max(np.abs(got_red - ref_red))), 2e-3)
+
+      # 4. EP (axis=0) 2-device sharded path (both 5D and 4D out)
+      devs = ("CPU:0", "CPU:1")
+      with patch("tinygrad.llm.lora.parse_lora", side_effect=[
+        ({}, {"blk.0.ffn_down_exps.weight": (A1, B1, 1.0)}),
+        ({}, {"blk.0.ffn_down_exps.weight": (A2, B2, 0.5)}),
+      ]):
+        lmap_ep = load_loras([("a.gguf", s1), ("b.gguf", s2 * 2.0)], devices=devs,
+                             shard_map={"blk.0.ffn_down_exps.weight": 0}, target_shapes={"blk.0.ffn_down_exps.weight": (E, N, K)})
+      lora_ep = lmap_ep["blk.0.ffn_down_exps.weight"]
+      W_np = W.numpy()
+      base_ep_parts = []
+      for d in range(2):
+        lo, hi = d * (E // 2), (d + 1) * (E // 2)
+        mask = ((sel_np >= lo) & (sel_np < hi)).astype(np.float32)
+        part = np.sum(np.einsum("btkj,btkij->btki", x_dn_np, W_np[sel_np]) * (probs_np * mask)[..., None], axis=-2, keepdims=True)
+        base_ep_parts.append(part)
+      base_ep5 = Tensor(np.stack(base_ep_parts, axis=0)).shard(devs, 0).realize()
+      x_ep = Tensor(np.stack([x_dn_np, x_dn_np], axis=0)).shard(devs, 0).realize()
+      sel_sh = sel.shard(devs).realize()
+      probs_sh = probs.shard(devs).realize()
+      got_ep5 = apply_expert_lora(sel_sh, x_ep, base_ep5, lora_ep, probs=probs_sh).sum(0).numpy()
+      self.assertLess(float(np.max(np.abs(got_ep5 - ref_red))), 2e-3)
+      got_ep4 = apply_expert_lora(sel_sh, x_ep, base_ep5.squeeze(1), lora_ep, probs=probs_sh).sum(0).unsqueeze(0).numpy()
+      self.assertLess(float(np.max(np.abs(got_ep4 - ref_red))), 2e-3)
+
+  def test_expert_lora_qwen4_build_single_pipe_and_shard3_null(self):
+    kv, entries = _make_synthetic_qwen4_weights(lambda _: "NULL", n_blk=2, D=256, H=3, H_kv=1, D_h=256, E=6, K_e=2, H_e=256, H_sh=64)
+    E, D, H_e = 6, 256, 256
+    pairs = {
+      "blk.0.ffn_down_exps.weight": (Tensor.zeros((E, 2, H_e), dtype=dtypes.half, device="NULL"),
+                                     Tensor.zeros((E, D, 2), dtype=dtypes.half, device="NULL"), 1.0),
+      "blk.1.ffn_down_exps.weight": (Tensor.zeros((E, 2, H_e), dtype=dtypes.half, device="NULL"),
+                                     Tensor.zeros((E, D, 2), dtype=dtypes.half, device="NULL"), 1.0),
+      "blk.1.attn_output.weight": (Tensor.zeros((2, 3 * 256), dtype=dtypes.half, device="NULL"),
+                                   Tensor.zeros((D, 2), dtype=dtypes.half, device="NULL"), 1.0),
+    }
+    with Context(DEV="NULL", SLOP=2), patch("tinygrad.llm.ops.amd_target", return_value=(9, 0, 0)):
+      for kw, exp_dev in [({}, "NULL"), ({"pipeline": 2}, "NULL:1"), ({"shard": 3}, ("NULL", "NULL:1", "NULL:2"))]:
+        with patch("tinygrad.llm.lora.parse_lora", return_value=({}, pairs)):
+          m, _ = Transformer.from_gguf((kv, dict(entries)), max_context=64, loras=[("exp.gguf", 1.0)], **kw)
+          self.assertIsInstance(m, LLMRunner)
+          self.assertIn("__lora__.blk.1.ffn_down_exps.weight.a", m.weights)
+          self.assertEqual(m.weights["__lora__.blk.1.ffn_down_exps.weight.a"].shape, (E, 2, H_e))
+          self.assertEqual(m.weights["__lora__.blk.1.ffn_down_exps.weight.bt"].shape, (E, 2, D))
+          self.assertEqual(m.weights["__lora__.blk.1.ffn_down_exps.weight.a"].device, exp_dev)
+          step = m.jits[1].fxn
+          assert step is not None
+          out_dec = step(Tensor([[1]], dtype=dtypes.int32, device="NULL"),
+                         Tensor([0.0], device="NULL"), 0)
+          Tensor.export(out_dec)
+    with Context(DEV="NULL", SLOP=0):
+      with patch("tinygrad.llm.lora.parse_lora", return_value=({}, pairs)):
+        m0, _ = Transformer.from_gguf((kv, dict(entries)), max_context=64, loras=[("exp.gguf", 1.0)])
+        self.assertIsInstance(m0, Transformer)
+        self.assertIsNotNone(m0.blk[1].ffn_down_exps.lora)
+        self.assertEqual(m0.blk[1].ffn_down_exps.lora[0].shape, (E, 2, H_e))
 
 if __name__ == "__main__":
   unittest.main()
