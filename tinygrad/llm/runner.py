@@ -1502,6 +1502,9 @@ class LLMRunner:
 
   def _find_recurrent_match(self, tokens:list[int], media_spans:tuple[MediaSpan, ...]=(), max_len:int|None=None) -> tuple[int, list[list[memoryview]]|None]:
     limit = len(tokens) - 1 if max_len is None else min(max_len, len(tokens))
+    if self.page_manager is not None:
+      limit = min(limit, len(self.page_manager.get_block_table(self._slot_idx)) * self.page_manager.page_size)
+    if limit <= 0: return 0, None
     best_len, best_snap = 0, None
     cl_cur = len(self._cached_tokens)
     if (cl_cur and cl_cur <= limit and tokens[:cl_cur] == self._cached_tokens
@@ -2955,6 +2958,9 @@ class LLMRunner:
     if self._slot_runners is not None: return self._slot_runners[0].get_start_pos(tokens, media_spans=media_spans, max_len=max_len)
     if self.recurrent: return self._find_recurrent_match(tokens, media_spans, max_len=max_len)[0]
     limit = max(len(tokens) - 1, 0) if max_len is None else min(max_len, len(tokens))
+    if self.page_manager is not None:
+      limit = min(limit, len(self.page_manager.get_block_table(self._slot_idx)) * self.page_manager.page_size)
+    if limit <= 0: return 0
     prefix_len = sum(1 for _ in itertools.takewhile(lambda ab: ab[0] == ab[1], zip(tokens[:limit], self._cached_tokens)))
     if media_spans or self._cached_media:
       a, b = media_spans, self._cached_media
@@ -3768,13 +3774,15 @@ class RunnerAdapter:
     dst_pages: list[int] = []
     if pm is not None:
       cur_tbl = pm.get_block_table(slot)
-      if any(pm.refcount[pg] > 1 for pg in cur_tbl): pm.free_slot(slot)
+      has_shared = any(pm.refcount[pg] > 1 for pg in cur_tbl)
       need_pages = pm.logical_pages_for_tokens(max(ram_n, 1))
-      cur_pages = len(pm.get_block_table(slot))
+      cur_pages = 0 if has_shared else len(cur_tbl)
+      reclaim_self = pm.unique_pages(slot) if has_shared else 0
       extra = max(0, need_pages - cur_pages)
       res_other = self._reserved_active_pages(exclude_slot=slot)
-      if extra > 0 and not pm.has_capacity(extra + res_other):
-        if not self._evict_idle_pages(slot, extra + res_other, watermark=0): return False
+      if extra > reclaim_self and not pm.has_capacity(extra - reclaim_self + res_other):
+        if not self._evict_idle_pages(slot, extra - reclaim_self + res_other, watermark=0): return False
+      if has_shared: pm.free_slot(slot)
       pm.allocate_for_range(slot, 0, max(ram_n, 1))
       dst_pages = list(pm.get_block_table(slot))
     mtp_restored = self._restore_slot_from_ram(slot, ram_entry, ram_n, dst_pages)
@@ -3786,6 +3794,7 @@ class RunnerAdapter:
       cp_blobs = ([*ram_entry.rec_blobs, *ram_entry.mtp_rec_blobs] if mtp_restored else ram_entry.rec_blobs)
       sr._checkpoints = ([(list(req.history[:ram_n]), sr._cached_media, cp_blobs)]
                          if sr._max_checkpoints > 0 and cp_blobs else [])
+      lease.base_checkpoints = len(sr._checkpoints)
     self._slot_mtp_valid[slot] = mtp_restored
     self._slot_mtp_pos[slot] = ram_n if mtp_restored else 0
     lease.mtp_ready = mtp_restored and (sr.mtp is not None)
@@ -4026,6 +4035,8 @@ class RunnerAdapter:
     sr = self.runner.slot_runners[slot]
     if pm is not None:
       cur_tbl = pm.get_block_table(slot)
+      if best_n > 0 and len(cur_tbl) < pm.logical_pages_for_tokens(best_n):
+        best_n, snap = 0, None
       req_pages = pm.logical_pages_for_tokens(max(min(target + (1 if req.generated else 0), self.max_context), 1))
       reserved = self._reserved_active_pages()
       if best_n == 0:
@@ -4862,12 +4873,19 @@ class RunnerAdapter:
       if sr.recurrent: sr._save_checkpoint(committed)
       self._touch_slot(slot)
     elif not keep:
-      if self.runner.page_manager is not None: self.runner.page_manager.free_slot(slot)
+      if self.runner.page_manager is not None:
+        self.runner.page_manager.free_slot(slot)
+        if (inv := getattr(sr._sync_slot_bt_fn, "invalidate", None)) is not None: inv()
+        sr._checkpoints.clear()
+        sr._ring_hwm = 0
+      else:
+        sr._checkpoints = sr._checkpoints[:lease.base_checkpoints]
+        if not sr._checkpoints: sr._ring_hwm = 0
       sr._cached_tokens = []
       sr._cached_media = ()
-      sr._checkpoints = sr._checkpoints[:lease.base_checkpoints]
-      if not sr._checkpoints: sr._ring_hwm = 0
+      sr._mtp_rec_slot = 0
       self._slot_mtp_valid[slot] = (sr.mtp is not None)
+      self._slot_mtp_pos[slot] = 0
     self.active.pop(slot, None)
     if slot not in self.free_slots: self.free_slots.append(slot)
     req.state = None
