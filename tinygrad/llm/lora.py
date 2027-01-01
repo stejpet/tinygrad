@@ -93,6 +93,8 @@ def parse_gguf_lora(path:pathlib.Path|str|Tensor) -> tuple[dict, dict[str, tuple
       if len(a_shape) != 2 or len(b_shape) != 2 or a_shape[1] != b_shape[1]:
         raise ValueError(f"{path}: invalid token_embd LoRA shapes A={a_shape}, B={b_shape}")
       r = int(a_shape[1])
+    elif len(a_shape) == 3 and len(b_shape) == 3 and a_shape[0] == b_shape[0] and a_shape[1] == b_shape[2]:
+      r = int(a_shape[1])
     else:
       if len(a_shape) != 2 or len(b_shape) != 2 or a_shape[0] != b_shape[1]:
         raise ValueError(f"{path}: invalid LoRA shapes for {key}: A={a_shape}, B={b_shape}")
@@ -206,6 +208,7 @@ def load_loras(loras:list[tuple[pathlib.Path|str|Tensor, float]], *,
       if key.startswith("nextn."): continue
       raise ValueError(f"LoRA target key {key!r} not found in base model weights")
     is_embd = key == "token_embd.weight"
+    is_exp = items[0][0].ndim == 3
     work_dev = items[0][0].device
     if is_embd:
       vocab, dim = int(items[0][0].shape[0]), int(items[0][1].shape[0])
@@ -215,10 +218,19 @@ def load_loras(loras:list[tuple[pathlib.Path|str|Tensor, float]], *,
       a_cat = Tensor.cat(*[a_t.cast(dtypes.half) for a_t, _, _ in items], dim=1).contiguous()
       b_t_cat = Tensor.cat(*[b_t.T.cast(dtypes.half) for _, b_t, _ in items], dim=0).contiguous()
       s_vals = [s_i for a_t, _, s_i in items for _ in range(int(a_t.shape[1]))]
+    elif is_exp:
+      n_exp, k_dim, n_dim = int(items[0][0].shape[0]), int(items[0][0].shape[2]), int(items[0][1].shape[1])
+      for a_t, b_t, _ in items[1:]:
+        if a_t.ndim != 3 or b_t.ndim != 3 or int(a_t.shape[0]) != n_exp or int(a_t.shape[2]) != k_dim or int(b_t.shape[1]) != n_dim:
+          raise ValueError(f"mismatched expert LoRA dimensions for {key}: expected (E={n_exp}, N={n_dim}, K={k_dim}), "
+                           f"got A={a_t.shape}, B={b_t.shape}")
+      a_cat = Tensor.cat(*[a_t.cast(dtypes.half) for a_t, _, _ in items], dim=1).contiguous()
+      b_t_cat = Tensor.cat(*[b_t.transpose(1, 2).cast(dtypes.half) for _, b_t, _ in items], dim=1).contiguous()
+      s_vals = [s_i for a_t, _, s_i in items for _ in range(int(a_t.shape[1]))]
     else:
       k_dim, n_dim = int(items[0][0].shape[1]), int(items[0][1].shape[0])
       for a_t, b_t, _ in items[1:]:
-        if int(a_t.shape[1]) != k_dim or int(b_t.shape[0]) != n_dim:
+        if a_t.ndim != 2 or b_t.ndim != 2 or int(a_t.shape[1]) != k_dim or int(b_t.shape[0]) != n_dim:
           raise ValueError(f"mismatched LoRA dimensions for {key}: expected (N={n_dim}, K={k_dim}), got (N={b_t.shape[0]}, K={a_t.shape[1]})")
       a_cat = Tensor.cat(*[a_t.cast(dtypes.half) for a_t, _, _ in items], dim=0).contiguous()
       b_t_cat = Tensor.cat(*[b_t.T.cast(dtypes.half) for _, b_t, _ in items], dim=0).contiguous()
@@ -232,6 +244,15 @@ def load_loras(loras:list[tuple[pathlib.Path|str|Tensor, float]], *,
       if t_shape is not None:
         if is_embd and int(a_cat.shape[0]) < t_shape[0]:
           a_cat = a_cat.pad(((0, t_shape[0] - int(a_cat.shape[0])), None)).contiguous()
+        elif is_exp:
+          if int(a_cat.shape[0]) < t_shape[0]:
+            pad_e = t_shape[0] - int(a_cat.shape[0])
+            a_cat = a_cat.pad(((0, pad_e), None, None)).contiguous()
+            b_t_cat = b_t_cat.pad(((0, pad_e), None, None)).contiguous()
+          if int(b_t_cat.shape[2]) < t_shape[1]:
+            b_t_cat = b_t_cat.pad((None, None, (0, t_shape[1] - int(b_t_cat.shape[2])))).contiguous()
+          if int(a_cat.shape[2]) < t_shape[2]:
+            a_cat = a_cat.pad((None, None, (0, t_shape[2] - int(a_cat.shape[2])))).contiguous()
         elif not is_embd and int(b_t_cat.shape[1]) < t_shape[0]:
           b_t_cat = b_t_cat.pad((None, (0, t_shape[0] - int(b_t_cat.shape[1])))).contiguous()
       a_cat, b_t_cat, s_cat = a_cat.to(dst).contiguous(), b_t_cat.to(dst).contiguous(), s_cat.to(dst).contiguous()
@@ -249,6 +270,31 @@ def load_loras(loras:list[tuple[pathlib.Path|str|Tensor, float]], *,
           a_cat, b_t_cat, s_cat = a_cat.shard(devices).contiguous(), b_t_cat.shard(devices).contiguous(), s_cat.shard(devices).contiguous()
         else:
           raise ValueError(f"unsupported shard axis {axis} for token_embd.weight")
+      elif is_exp:
+        if axis in (None, 0):
+          # For EP (axis==0) replicate the compact low-rank expert tables on each device and mask local experts in apply_expert_lora.
+          e_cur = int(a_cat.shape[0])
+          e_tgt = max(t_shape[0] if t_shape is not None else e_cur, round_up(e_cur, n_dev) if axis == 0 else e_cur)
+          if e_cur < e_tgt:
+            a_cat = a_cat.pad(((0, e_tgt - e_cur), None, None)).contiguous()
+            b_t_cat = b_t_cat.pad(((0, e_tgt - e_cur), None, None)).contiguous()
+          a_cat, b_t_cat, s_cat = a_cat.shard(devices).contiguous(), b_t_cat.shard(devices).contiguous(), s_cat.shard(devices).contiguous()
+        elif axis == 1:
+          n_cur = int(b_t_cat.shape[2])
+          n_tgt = max(t_shape[1] if t_shape is not None else n_cur, round_up(n_cur, n_dev))
+          if n_cur < n_tgt: b_t_cat = b_t_cat.pad((None, None, (0, n_tgt - n_cur))).contiguous()
+          a_cat = a_cat.shard(devices).contiguous()
+          b_t_cat = b_t_cat.shard(devices, 2).contiguous()
+          s_cat = s_cat.shard(devices).contiguous()
+        elif axis == 2:
+          k_cur = int(a_cat.shape[2])
+          k_tgt = max(t_shape[2] if t_shape is not None else k_cur, round_up(k_cur, n_dev))
+          if k_cur < k_tgt: a_cat = a_cat.pad((None, None, (0, k_tgt - k_cur))).contiguous()
+          a_cat = a_cat.shard(devices, 2).contiguous()
+          b_t_cat = b_t_cat.shard(devices).contiguous()
+          s_cat = s_cat.shard(devices).contiguous()
+        else:
+          raise ValueError(f"unsupported shard axis {axis} for expert LoRA key {key!r}")
       elif axis is None:
         a_cat, b_t_cat, s_cat = a_cat.shard(devices).contiguous(), b_t_cat.shard(devices).contiguous(), s_cat.shard(devices).contiguous()
       elif axis == 0:
@@ -282,6 +328,15 @@ def load_loras(loras:list[tuple[pathlib.Path|str|Tensor, float]], *,
       if t_shape is not None:
         if is_embd and int(a_cat.shape[0]) < t_shape[0]:
           a_cat = a_cat.pad(((0, t_shape[0] - int(a_cat.shape[0])), None)).contiguous()
+        elif is_exp:
+          if int(a_cat.shape[0]) < t_shape[0]:
+            pad_e = t_shape[0] - int(a_cat.shape[0])
+            a_cat = a_cat.pad(((0, pad_e), None, None)).contiguous()
+            b_t_cat = b_t_cat.pad(((0, pad_e), None, None)).contiguous()
+          if int(b_t_cat.shape[2]) < t_shape[1]:
+            b_t_cat = b_t_cat.pad((None, None, (0, t_shape[1] - int(b_t_cat.shape[2])))).contiguous()
+          if int(a_cat.shape[2]) < t_shape[2]:
+            a_cat = a_cat.pad((None, None, (0, t_shape[2] - int(a_cat.shape[2])))).contiguous()
         elif not is_embd and int(b_t_cat.shape[1]) < t_shape[0]:
           b_t_cat = b_t_cat.pad((None, (0, t_shape[0] - int(b_t_cat.shape[1])))).contiguous()
       a_cat, b_t_cat, s_cat = a_cat.to(dst).contiguous(), b_t_cat.to(dst).contiguous(), s_cat.to(dst).contiguous()
@@ -339,3 +394,46 @@ def apply_embd_lora(t_in:Tensor, x0:Tensor, lora:LoraTensors) -> Tensor:
   else: h = (Tensor.arange(A_cat.shape[0]).to(A_cat.device) == t.unsqueeze(-1)).unsqueeze(-1).where(A_cat, 0).sum(-2, dtype=dtypes.float32)
   delta = (h * s_cat).matmul(B_t_cat.float(), dtype=dtypes.float32)
   return x0 + delta.cast(x0.dtype)
+
+def apply_expert_lora(sel:Tensor, x:Tensor, out:Tensor, lora:LoraTensors, *, probs:Tensor|None=None) -> Tensor:
+  """Adds 3D MoE expert LoRA delta for selected experts `sel` to `out`.
+  `A_cat: (E, r_tot, K)`, `B_t_cat: (E, r_tot, N)`, `s_cat: (r_tot,)`.
+  When `probs` is provided and `out.shape[-2] == 1`, fuses the router-probability weighted sum across the top-k dim."""
+  A_cat, B_t_cat, s_cat = lora
+  sel_c = sel.clamp(0, int(A_cat.shape[0]) - 1)
+  x_in = x
+  if int(x_in.shape[-1]) < int(A_cat.shape[2]):
+    x_in = x_in.pad((None,) * (x_in.ndim - 1) + ((0, int(A_cat.shape[2]) - int(x_in.shape[-1])),))
+  x_f = x_in if x_in.dtype == dtypes.float32 else x_in.float()
+  ep_local = (out.uop.axis == 0 and isinstance(A_cat.device, tuple)
+              and out.ndim in (sel.ndim + 1, sel.ndim + 2) and int(out.shape[0]) == len(A_cat.device))
+  a_sel = A_cat[sel_c].float()
+  b_sel = B_t_cat[sel_c].float()
+  if ep_local:
+    ndev = len(A_cat.device)
+    e_loc = int(A_cat.shape[0]) // ndev
+    dev_off = (Tensor.arange(ndev, dtype=dtypes.int32) * e_loc).shard(A_cat.device, 0).reshape(ndev, *([1] * sel.ndim))
+    sel_ep = sel_c.unsqueeze(0)
+    valid = ((sel_ep >= dev_off) & (sel_ep < (dev_off + e_loc))).float()
+    x_ep = x_f if (x_f.ndim == sel.ndim + 2 and int(x_f.shape[0]) == ndev) else x_f.unsqueeze(0)
+    h = (x_ep.unsqueeze(-2) * a_sel.unsqueeze(0)).sum(-1)
+    h = h * s_cat * valid.unsqueeze(-1)
+    if probs is not None: h = h * probs.float().unsqueeze(0).unsqueeze(-1)
+    h = h.contiguous()
+    if probs is not None and int(out.shape[-2]) == 1:
+      delta = (h.unsqueeze(-1) * b_sel.unsqueeze(0)).sum((-3, -2)).unsqueeze(-2)
+    else:
+      delta = (h.unsqueeze(-1) * b_sel.unsqueeze(0)).sum(-2)
+  else:
+    h = (x_f.unsqueeze(-2) * a_sel).sum(-1)
+    if A_cat.uop.axis == 2 and h.uop.axis is not None: h = h.sum(h.uop.axis)
+    h = h * s_cat
+    if probs is not None: h = h * probs.float().unsqueeze(-1)
+    h = h.contiguous()
+    if probs is not None and int(out.shape[-2]) == 1:
+      delta = (h.unsqueeze(-1) * b_sel).sum((-3, -2)).unsqueeze(-2)
+    else:
+      delta = (h.unsqueeze(-1) * b_sel).sum(-2)
+  if ep_local and delta.ndim == out.ndim + 1 and int(delta.shape[1]) == 1: delta = delta.squeeze(1)
+  if int(delta.shape[-1]) > int(out.shape[-1]): delta = delta[..., :int(out.shape[-1])]
+  return out + delta.cast(out.dtype)

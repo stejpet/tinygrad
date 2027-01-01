@@ -6,7 +6,7 @@ from tinygrad import Tensor, nn, UOp, TinyJit, getenv, function, dtypes, Device
 from tinygrad.llm import ops
 from tinygrad.llm.gguf import gguf_parse, gguf_shard, gguf_load_devices, gguf_pad_entry, gguf_pad_interleave_gdn, gguf_pad_interleave_qsa, GGUFPackedTable, _GGML_QUANT, find_packed
 from tinygrad.llm.hf import hf_load
-from tinygrad.llm.lora import LoraTensors, apply_embd_lora, apply_lora, load_loras
+from tinygrad.llm.lora import LoraTensors, apply_embd_lora, apply_expert_lora, apply_lora, load_loras
 from tinygrad.llm.ops import amd_custom_kernels_supported
 from tinygrad.llm.runner import LLMRunner
 from tinygrad.uop.ops import resolve, smax, ssimplify
@@ -85,6 +85,7 @@ class ExpertWeights:
   scale:Tensor|None = None
   weight_scale_inv:Tensor|None = None
   weight_block_size:tuple[int, int] = (128, 128)
+  lora:LoraTensors|None = None
   def __init__(self, num_experts:int, in_features:int, out_features:int, bias:bool=False):
     self.in_features, self.weight = in_features, Tensor.zeros(num_experts, out_features, in_features)
     if bias: self.bias = Tensor.zeros(num_experts, out_features)
@@ -102,6 +103,7 @@ class ExpertWeights:
           and (out := ops.expert_moe(self.packed, self.weight, sel, x, self.ggml_type)) is not None): ret = out
       else: ret = (x.unsqueeze(-2) @ self.weight[sel].transpose(-1, -2)).contiguous().squeeze(-2)
     if self.scale is not None: ret = ret * self.scale[sel].unsqueeze(-1)
+    if self.lora is not None: ret = apply_expert_lora(sel, x, ret, self.lora)
     return ret if not hasattr(self, 'bias') else ret + self.bias[sel]
 
 class ExpertGating(enum.IntEnum):

@@ -12,7 +12,7 @@ MTP_DRAFT_VOCAB = ContextVar("MTP_DRAFT_VOCAB", -1)
 from tinygrad.llm import ops
 from tinygrad.llm.gguf import GGUFPackedTable, find_packed
 from tinygrad.llm.kv_pool import KVCacheSliceSpec, PageManager
-from tinygrad.llm.lora import apply_embd_lora, apply_lora
+from tinygrad.llm.lora import apply_embd_lora, apply_expert_lora, apply_lora
 from tinygrad.llm.mmproj import compute_mrope_table
 from tinygrad.llm.runner import BatchMTPBundle, LLMRunner, MTPBundle, _tensor_buffers, _copy_host_to_bufs
 from tinygrad.codegen.multi import multi_pm
@@ -681,10 +681,12 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     xf = x.float()
     return (xf * (xf.square().mean(-1, keepdim=True) + c.norm_eps).rsqrt() * w.float().reshape(1, 1, C_hc, D)).cast(x.dtype)
 
-  def _moe(key:str, sel:Tensor, x:Tensor) -> Tensor:
+  def _moe(key:str, sel:Tensor, x:Tensor, *, with_lora:bool=True) -> Tensor:
     w = weights[key]
-    if (mp := moe_packed.get(key)) is not None and (o := ops.expert_moe(mp[1], w, sel, x, mp[0])) is not None: return o
-    return (x.unsqueeze(-2) @ w[sel.clamp(0, int(w.shape[0]) - 1)].transpose(-1, -2)).contiguous().squeeze(-2)
+    if (mp := moe_packed.get(key)) is not None and (o := ops.expert_moe(mp[1], w, sel, x, mp[0])) is not None: out = o
+    else: out = (x.unsqueeze(-2) @ w[sel.clamp(0, int(w.shape[0]) - 1)].transpose(-1, -2)).contiguous().squeeze(-2)
+    if with_lora and (lr := loras.get(key)) is not None: out = apply_expert_lora(sel, x, out, lr)
+    return out
 
   def _dual_dec(k0:str, k1:str, h:Tensor, out_loc:int, do_swiglu:bool, T_pad:int=1) -> tuple[Tensor, ...]|None:
     if do_swiglu and (k0 in loras or k1 in loras): return None
@@ -1028,8 +1030,9 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
     wg_t, wu_t = weights[p+"ffn_gate_exps.weight"], weights[p+"ffn_up_exps.weight"]
     use_soa = p in soa_prefixes
     ep_mo = wg_t.uop.axis == 0
+    has_gu_lora = ((p+"ffn_gate_exps.weight") in loras) or ((p+"ffn_up_exps.weight") in loras)
     moe_dual_pf = bool(getenv("GFX900_MOE_DUAL_PREFILL", 0))
-    if (T_pad in (1, 2, 3, 4, 6) and tgt == (9, 0, 0) and getenv("GFX900_MOE_SWIGLU", 1)
+    if (not has_gu_lora and T_pad in (1, 2, 3, 4, 6) and tgt == (9, 0, 0) and getenv("GFX900_MOE_SWIGLU", 1)
         and mp_g is not None and mp_u is not None and mp_g[0] == mp_u[0] and mp_g[0] in (14, 8) and D == 2048
         and wg_t.uop.axis in (None, 0) and wu_t.uop.axis == wg_t.uop.axis and D <= 2048):
       h_exp_loc, ne_loc = int(wg_t.shape[1]), int(wg_t.uop.shard_shape[0])
@@ -1038,7 +1041,7 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       (x_mid,) = ops.run_uop(k_md, (_alloc((1, T_pad, c.num_experts_per_tok, h_exp_loc), ax=0 if ep_mo else None, d=d_i),),
                              mp_g[1], mp_u[1], sel, h)
       if ep_mo: x_mid = x_mid.reshape(ndev, 1, T_pad, c.num_experts_per_tok, h_exp_loc)
-    elif ((use_soa or (T_pad >= 512 and not ep_mo)) and T_pad >= 4 and tgt == (9, 0, 0) and getenv("GFX900_FAST_PREFILL", 1)
+    elif (not has_gu_lora and (use_soa or (T_pad >= 512 and not ep_mo)) and T_pad >= 4 and tgt == (9, 0, 0) and getenv("GFX900_FAST_PREFILL", 1)
           and mp_g is not None and mp_u is not None and mp_g[0] == 14 and mp_u[0] == 14
           and (wg_t.uop.axis in (None, 0) if use_soa else wg_t.uop.axis is None) and wu_t.uop.axis == wg_t.uop.axis
           and int(wg_t.shape[2]) % 256 == 0 and int(wg_t.shape[1]) % (32 if moe_dual_pf else 128) == 0):
@@ -1170,9 +1173,11 @@ def build(kv:dict, weights:dict[str, Tensor], max_context:int|None=None, chunk_s
       else:
         ep_red = False
     else:
-      x_down = _moe(p+"ffn_down_exps.weight", sel, x_mid)
+      x_down = _moe(p+"ffn_down_exps.weight", sel, x_mid, with_lora=False)
       ep_red = x_down.ndim == 5
       if ep_red: x_down = (x_down * probs.unsqueeze(-1)).sum(-2, keepdim=True)
+    if (lr_d := loras.get(p+"ffn_down_exps.weight")) is not None:
+      x_down = apply_expert_lora(sel, x_mid, x_down, lr_d, probs=probs if ep_red else None)
     sh_dim_loc, ax_sh = shared_expert_dim // (ndev if shexp_sh else 1), (2 if shexp_sh else None)
     if T_pad in (1, 2, 3, 4) and (sw_sh := _dual_dec(p+"ffn_gate_shexp.weight", p+"ffn_up_shexp.weight", h, sh_dim_loc, True, T_pad)) is not None:
       (sh_in,) = sw_sh
