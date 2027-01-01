@@ -1051,5 +1051,59 @@ class SchedulerRandomizedOwnershipTest(unittest.TestCase):
     self.assertEqual(pm.get_block_table(0), pages_a)
     self.assertAlmostEqual(float(srs[0]._get_recurrent_states()[0].numpy().flat[0]), 11.0)
 
+  def test_release_keep_false_clears_paged_checkpoints_and_blocks_unbacked_vram_hit(self):
+    """Regression: cancelling/releasing a paged recurrent slot with keep=False must never leave orphaned
+    checkpoints pointing at freed KV pages, and _find_recurrent_match/get_start_pos/attach must refuse
+    any VRAM hit exceeding the slot's allocated physical pages."""
+    from tinygrad import Tensor, dtypes
+    from tinygrad.llm.kv_pool import PageManager
+    from tinygrad.llm.runner import LLMRunner, RunnerAdapter, _SlotLease
+
+    pm = PageManager(num_pages=16, page_size=16, max_pages_per_seq=16)
+    dummy_jit = lambda *a, **k: Tensor([0], device="CPU")
+    srs = []
+    for i in range(2):
+      st = Tensor.zeros(1, 2, 4, dtype=dtypes.float32, device="CPU").realize()
+      sr = LLMRunner({1: dummy_jit}, {}, max_context=256, recurrent=True, recurrent_states=[st],
+                     page_manager=pm, max_pages=16, slot_idx=i)
+      srs.append(sr)
+    root = LLMRunner({1: dummy_jit}, {}, max_context=256, recurrent=True, slot_runners=srs,
+                     page_manager=pm, max_pages=16)
+    adapter = RunnerAdapter(root, ram_cache_bytes=0)
+
+    prompt = list(range(10, 58))  # 48 tokens = 3 full pages
+    # 1. Simulate a warm cached session on slot 1 with a recurrent checkpoint at 48 tokens
+    pm.allocate_for_range(1, 0, len(prompt))
+    srs[1]._cached_tokens = list(prompt)
+    srs[1]._ring_hwm = len(prompt)
+    srs[1]._save_checkpoint(prompt)
+    self.assertEqual(len(srs[1]._checkpoints), 1)
+    self.assertEqual(srs[1]._find_recurrent_match(prompt + [99])[0], len(prompt))
+
+    # 2. Next turn attaches at 48 tokens (VRAM hit) and is then interrupted -> release(keep=False)
+    req_cancel = Request(prompt + [99, 100], max_tokens=4)
+    self.assertTrue(adapter.attach(req_cancel))
+    self.assertEqual(req_cancel.state.slot, 1)
+    self.assertEqual(req_cancel.n, len(prompt))
+    self.assertEqual(req_cancel.state.base_checkpoints, 1)
+    adapter.release(req_cancel, keep=False)
+
+    # Pages AND checkpoints MUST both be cleared so freed pages from other sessions can never be read as VRAM cache!
+    self.assertEqual(pm.get_block_table(1), [])
+    self.assertEqual(srs[1]._checkpoints, [])
+    self.assertEqual(srs[1]._find_recurrent_match(prompt + [99])[0], 0)
+    self.assertEqual(srs[1].get_start_pos(prompt + [99]), 0)
+
+    # 3. Defense-in-depth: even if an orphaned checkpoint is manually present with an empty block table,
+    #    _find_recurrent_match, get_start_pos, and attach() MUST refuse the unbacked VRAM hit!
+    srs[1]._checkpoints.append((list(prompt), (), [b for b in srs[1]._checkpoints] or [[memoryview(bytearray(32))]]))
+    self.assertEqual(srs[1]._find_recurrent_match(prompt + [99])[0], 0)
+    self.assertEqual(srs[1].get_start_pos(prompt + [99]), 0)
+    req_next = Request(prompt + [99, 101], max_tokens=4)
+    self.assertTrue(adapter.attach(req_next))
+    self.assertEqual(req_next.n, 0)
+    self.assertEqual(req_next.state.cache_source, "miss")
+    adapter.release(req_next, keep=False)
+
 if __name__ == "__main__":
   unittest.main()
