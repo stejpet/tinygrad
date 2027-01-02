@@ -192,5 +192,14 @@ class TestLLMTokenizer(unittest.TestCase):
     dec = tok.stream_decoder()
     self.assertEqual(dec(25677) + dec(138) + dec(), " 😊")
 
+  def test_is_end_includes_endoftext(self):
+    # Qwen GGUFs set eos_token_id=<|im_end|> and padding_token_id=<|endoftext|>; both must terminate generation.
+    tok = SimpleTokenizer({"hi": 0}, {"<|endoftext|>": 248044, "<|im_start|>": 248045, "<|im_end|>": 248046},
+                          preset="qwen4", eos_id=248046, eot_id=248046)
+    self.assertTrue(tok.is_end(248046))
+    self.assertTrue(tok.is_end(248044))
+    self.assertFalse(tok.is_end(248045))
+    self.assertFalse(tok.is_end(0))
+
 if __name__ == '__main__':
   unittest.main()
