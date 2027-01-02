@@ -47,6 +47,7 @@ class SimpleTokenizer:
     self._tok2bytes = {tid: tok for tok, tid in self._normal_tokens.items()} | {tid: tok.encode() for tok, tid in self._special_tokens.items()}
     self.preset, self.chat_template = preset, chat_template
     self.bos_id, self.add_bos, self.eos_id, self.eot_id, self.eom_id = bos_id, add_bos, eos_id, eot_id, eom_id
+    self._end_ids = frozenset(tid for tid in (eos_id, eot_id, eom_id, special_tokens.get('<|endoftext|>')) if tid is not None)
 
   @staticmethod
   def from_gguf_kv(kv:dict):
@@ -100,4 +101,4 @@ class SimpleTokenizer:
     dec = codecs.getincrementaldecoder('utf-8')('replace')
     def _decode(tid:int|None=None) -> str: return dec.decode(self._tok2bytes[tid]) if tid is not None else dec.decode(b'', final=True)
     return _decode
-  def is_end(self, token_id:int) -> bool: return token_id in (self.eos_id, self.eot_id, self.eom_id)
+  def is_end(self, token_id:int) -> bool: return token_id in self._end_ids
